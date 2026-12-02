@@ -1,0 +1,10666 @@
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <time.h>
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP_I2S.h>
+#include <math.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEClient.h>
+#include <BLEUtils.h>
+#include <BLESecurity.h>
+#if defined(CONFIG_NIMBLE_ENABLED)
+#include <host/ble_hs.h>
+#include <host/ble_gap.h>
+#include <host/ble_gatt.h>
+#endif
+
+// --- Configurazione Pin ESP32-C3 Super Mini ---
+// Canale I2C 1 (Hardware): Display OLED (0x3C: SSD1306 0.96" o SH1106 1.3") + APDS-9960 opzionale (0x39, auto-rilevato!)
+#define OLED_SDA 8
+#define OLED_SCL 9
+#define APDS_ADDR 0x39
+
+// Canale I2C 2 (Software isolato): Dedicato ESCLUSIVAMENTE al GY-521
+#define MPU_SDA 7
+#define MPU_SCL 10
+#define MPU_ADDR 0x68
+
+#define TOUCH_PIN  3  // Touch TTP223 principale (o Sinistra in modalità Doppio Touch)
+#define TOUCH2_PIN 1  // Touch TTP223 #2 opzionale (Destra in modalità Doppio Touch, INPUT_PULLDOWN anti-flottante!)
+
+// Pin Audio I2S (MAX98357A)
+#define I2S_BCLK 4
+#define I2S_LRC  5
+#define I2S_DIN  6
+#define SAMPLE_RATE 16000
+
+// --- Display OLED Duale 128x64 (SSD1306 0.96" & SH1106 1.3" nello stesso firmware!) ---
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+int oledType = 0; // 0 = SSD1306 (0.96", default), 1 = SH1106 (1.3", offset +2 px) — salvato su Preferences ("oled_type")
+void flushOledDisplay();
+void applyOledDriverConfig();
+
+// --- Doppio Touch Testa (Direzione Carezza SX <-> DX + Coccole a 2 mani) ---
+bool dualTouchEnabled = false; // Salvato su Preferences ("dual_touch") - default false per pet standard
+bool lastTouch2State = false;
+unsigned long touch1LastRiseMs = 0;
+unsigned long touch2LastRiseMs = 0;
+unsigned long lastDualSwipeMs = 0;
+int8_t dualSwipeDir = 0;       // +1 = SX->DX, -1 = DX->SX
+
+// --- Sensore Frontale APDS-9960 (Gesture UDLR + Prossimità + Luce Ambiente + RGB, 0x39 su I2C HW) ---
+bool apdsConnected = false;
+bool apdsEnabled = true;       // Salvato su Preferences ("apds_en")
+bool apdsDarkSleep = false;    // Salvato su Preferences ("apds_dark") - buio stanza -> sonno dolce
+uint8_t apdsProx = 0;
+uint16_t apdsClear = 0, apdsR = 0, apdsG = 0, apdsB = 0;
+char apdsLastGesture[12] = "-";
+unsigned long apdsLastPollMs = 0;
+unsigned long apdsLastActionMs = 0;
+unsigned long apdsDarkSinceMs = 0;
+bool apdsSleepingByDark = false;
+uint8_t apdsPrevProx = 0;
+bool initApds9960();
+void updateApds9960(unsigned long now);
+
+// --- Stato Accelerometro GY-521 (Calibrazione ritardata + anti-movimento + fisica 2D) ---
+bool mpuConnected = false;
+bool mpuCalibrated = false;
+unsigned long mpuCalibAllowTime = 0;
+float baseAx = 0.0f, baseAy = 0.0f, baseAz = 9.81f;
+float baseGx = 0.0f, baseGy = 0.0f, baseGz = 0.0f;
+float calibSumX = 0.0f, calibSumY = 0.0f, calibSumZ = 0.0f;
+float calibSumGx = 0.0f, calibSumGy = 0.0f, calibSumGz = 0.0f;
+float calibPrevX = 0.0f, calibPrevY = 0.0f, calibPrevZ = 0.0f;
+bool calibHasPrev = false;
+int calibCount = 0;
+const unsigned long MPU_BOOT_CALIB_DELAY_MS = 5000UL; // 5 secondi prima di iniziare a cercare la stabilità
+const int MPU_CALIB_SAMPLES = 64;                     // ~0.64s immobile (a 100 Hz) prima di confermare lo zero
+void requestMpuRecalibration(unsigned long delayMs);
+
+// --- Fisica Lancio & Schianto Occhi sulla Cornice (MOOD_SLAM — Fusione 6-DOF Accel + Gyro) ---
+bool gyInvertX = false;
+bool gyInvertY = false;
+int gySensitivity = 2; // 1=Bassa (4.4), 2=Normale/Media (3.5), 3=Alta (2.6)
+int gyAxisX = 0;       // 0=Auto (Z se |baseAz|<6.5), 1=Forza X, 2=Forza Z
+float gravX = 0.0f, gravY = 0.0f, gravZ = 9.81f; // Vettore gravità 3D fuso col giroscopio!
+unsigned long prevMpuSampleUs = 0;
+bool isTiltedNow = false;
+bool wasTilted = false;
+float dbgAx = 0.0f, dbgAy = 0.0f, dbgAz = 0.0f;
+float dbgDynX = 0.0f, dbgDynY = 0.0f, dbgDynZ = 0.0f;
+float dbgPeakX = 0.0f, dbgPeakY = 0.0f, dbgPeakZ = 0.0f;
+float dbgGyroMag = 0.0f;
+float gyroEnv = 0.0f;
+unsigned long lastTiltGyroTime = 0;
+float recentDynPeak = 0.0f;
+unsigned long recentDynPeakTime = 0;
+int8_t slamDir = 1;    // 1=DESTRA, 2=SINISTRA, 3=ALTO, 4=BASSO
+float slamPower = 1.0f;
+float lastSlamPeak = 0.0f;
+bool slamBonkPlayed = false;
+bool slamHardCrack = false;
+unsigned long lastSlamTriggerTime = 0;
+uint8_t testSlamCycle = 0;
+bool isPickedUp = false;
+bool pickupChillMode = false;
+unsigned long pickedUpStartTime = 0;
+unsigned long pickupCooldownUntil = 0;
+unsigned long liftImpulseTime = 0;
+unsigned long setDownImpulseTime = 0;
+uint16_t handHoldSamples = 0;
+uint16_t deskRestSamples = 0;
+uint16_t chillDeskSamples = 0;
+bool isFallenSide = false;
+int8_t fallenSideDir = 1; // +1 = caduto a DESTRA, -1 = caduto a SINISTRA
+uint16_t sideFallSamples = 0;
+uint16_t sideUprightSamples = 0;
+unsigned long lastFallenCryTime = 0;
+unsigned long lastPickupRantTime = 0;
+uint8_t pickupRantStep = 0;
+uint8_t pickupStage = 0; // 0=Sorpreso, 1=Si altera, 2=Furibondo
+void triggerEyeSlam(int8_t dir, float peakAccel);
+void enterPickedUpRage(unsigned long now);
+
+// --- Audio I2S ---
+I2SClass i2s;
+
+// --- WiFi, Web Dashboard Locale, Meteo (OpenWeatherMap) & Impostazioni ---
+Preferences preferences;
+WiFiManager wm;
+WebServer localServer(80);
+bool webServerRunning = false;
+WiFiManagerParameter custom_api_key("api_key", "OpenWeather API Key", "", 60);
+WiFiManagerParameter custom_city("city", "Citta (es. Roma, Milano)", "Roma", 40);
+WiFiManagerParameter custom_volume("volume", "Volume Audio (0-100)", "100", 4);
+WiFiManagerParameter custom_night("night_mode", "Modalita Notte (1=Si, 0=No)", "1", 2);
+
+char savedCity[40] = "Roma";
+char savedHostname[24] = "macplus"; // mDNS personalizzabile (es. macplus, macplus2)
+String savedApiKey = "";
+int savedVolume = 100;         // 0 = Muto, 100 = Massimo
+int talkLevel = 2;             // 0=Silenzioso, 1=Introverso (90s), 2=Loquace (30s), 3=Chiacchierone (15s), 4=Logorroico (7s)
+unsigned long lastChatterVoiceTime = 0;
+unsigned long lastTiltVoiceTime = 0;
+unsigned long getTalkIntervalMs();
+bool nightModeEnabled = true;
+int nightStartMin = 23 * 60;   // Default 23:00 (minuti da mezzanotte)
+int nightEndMin   = 7 * 60 + 30; // Default 07:30 (minuti da mezzanotte)
+bool nightOledOff = true;      // Spegne fisicamente l'OLED durante la notte
+bool oledIsOff = false;
+bool manualSleepOff = false;   // Spegnimento manuale OLED dalla pagina web
+bool wokeFromTouch = false;    // Evita che il tocco di risveglio scateni un doppio tap al rilascio
+void setOledPower(bool on);
+void setupLocalWebServer();
+
+// --- Rete Amici MacNet (ESP-NOW + Prossimità RSSI + Cross-Screen) ---
+enum MacNetMsgType : uint8_t {
+  MN_HEARTBEAT   = 1,
+  MN_HELLO       = 2,
+  MN_CHIRP_REPLY = 3,
+  MN_BALL_PASS   = 4,
+  MN_FLY_PASS    = 5,
+  MN_SLAM_WAVE   = 6,
+  MN_PARTY       = 7,
+  MN_YAWN        = 8,
+  MN_SNEEZE      = 9,
+  MN_PETTING     = 10,
+  MN_RPS_START   = 11,
+  MN_RPS_REPLY   = 12,
+  MN_DICE_START  = 13,
+  MN_DICE_REPLY  = 14,
+  MN_LASER_FIRE  = 15,
+  MN_LASER_HIT   = 16,
+  MN_BOMB_PASS   = 17,
+  MN_BOMB_BOOM   = 18,
+  MN_COPYCAT     = 19,
+  MN_JUKEBOX_SYNC = 20
+};
+
+struct __attribute__((packed)) MacNetPacket {
+  uint16_t magic;      // 0x4D50 ("MP")
+  uint8_t  version;    // 1
+  uint8_t  msgType;
+  uint16_t senderId;
+  uint16_t targetId;   // 0 = broadcast
+  int8_t   senderPos;  // 0=Auto, 1=Sinistra, 2=Destra
+  uint8_t  senderMood;
+  uint8_t  senderSick;
+  int16_t  arg1;
+  int16_t  arg2;
+  uint32_t seq;
+};
+
+struct MacNetRxItem {
+  MacNetPacket pkt;
+  int8_t rssi;
+};
+
+#define MACNET_RX_QUEUE_SIZE 8
+MacNetRxItem macNetRxQueue[MACNET_RX_QUEUE_SIZE];
+volatile uint8_t macNetRxHead = 0;
+volatile uint8_t macNetRxTail = 0;
+
+bool macNetReady = false;
+bool socialEnabled = true;
+bool socialProximityOnly = false; // false = ovunque in casa, true = solo se RSSI >= socialRssiMin
+int socialRssiMin = -55;          // dBm (~40 cm)
+int myDeskPos = 0;                // 0=Auto, 1=Sinistra, 2=Destra
+uint16_t myNodeId = 0;
+float myVoicePitch = 1.0f;        // Pitch vocale univoco dal MAC (0.85..1.18)
+uint32_t macNetSeq = 0;
+
+bool peerOnline = false;
+uint16_t peerNodeId = 0;
+int8_t peerDeskPos = 0;
+float peerRssiSmooth = -90.0f;
+int8_t peerLastRssi = -90;
+unsigned long peerLastSeen = 0;
+unsigned long lastHeartbeatSent = 0;
+unsigned long lastSocialChatter = 0;
+bool greetedCurrentPeer = false;
+
+// Azioni social schedulate senza bloccare loop()
+uint8_t pendingSocialAction = 0; // 1=reply_chirp, 2=yawn, 3=slam_domino, 4=rps_outcome
+unsigned long pendingSocialTime = 0;
+int16_t pendingSocialArg1 = 0;
+int16_t pendingSocialArg2 = 0;
+
+// Stato Ping-Pong & Mosca cross-screen + Giochi 2x MacNet + anti-loop
+bool ballIsHere = true;
+unsigned long ballAwaySince = 0;
+bool flyPassedAway = false;
+bool rpsBattleActive = false;
+int8_t rpsPeerChoice = -1;
+bool rpsOutcomeScheduled = false;
+bool diceBattleActive = false;
+int8_t dicePeerValue = -1;
+bool diceOutcomeScheduled = false;
+uint8_t laserRole = 0;         // 0=idle, 1=carica&sparo, 2=scudo&contrattacco, 3=colpito KO, 4=attesa risposta
+uint8_t laserVolley = 0;
+bool laserPacketSent = false;
+bool laserImpactDone = false;
+bool bombIsHere = false;
+bool bombExploded = false;
+int16_t bombFuseMs = 0;
+unsigned long bombLastTickMs = 0;
+unsigned long bombAutoTossAt = 0;
+unsigned long bombLastBeepMs = 0;
+bool bombTossingAnim = false;
+unsigned long bombTossAnimStart = 0;
+unsigned long bombWaitingSince = 0;
+uint8_t copycatRound = 0;
+uint8_t copycatTargetMood = 0;
+unsigned long lastPartySyncTime = 0;
+unsigned long lastYawnSyncTime = 0;
+unsigned long lastSlamSyncTime = 0;
+
+void setupMacNet();
+void macNetSend(uint8_t msgType, uint16_t targetId, int16_t arg1, int16_t arg2);
+void handleMacNetPacket(const struct MacNetPacket &pkt, int8_t rssi, unsigned long now);
+void updateMacNet(unsigned long now);
+bool isSocialPeerReady();
+int8_t getEffectiveSide();
+void startRpsBattleAsInitiator();
+void startDiceBattleAsInitiator();
+void startLaserDuelAsInitiator();
+void startHotPotatoAsInitiator();
+void tossHotPotatoToPeer(unsigned long now);
+void startCopycatAsInitiator();
+void startJukeboxSync2x(int8_t trackId);
+
+bool weatherValid = false;
+String weatherDesc = "ATTESA DATI";
+int weatherCode = 800;
+float weatherTemp = 0.0f;
+int weatherHum = 0;
+time_t sunriseTime = 0;
+time_t sunsetTime = 0;
+unsigned long lastWeatherFetch = 0;
+unsigned long lastWeatherCameoTime = 0;
+unsigned long nextWeatherAttempt = 0;
+bool wasWifiConnected = false;
+bool ntpConfigured = false;
+uint8_t weatherVariant = 0;
+
+// Struttura per fetch meteo asincrono (FreeRTOS non bloccante)
+struct WeatherSnapshot {
+  bool valid;
+  int code;
+  float temp;
+  int hum;
+  time_t sunrise;
+  time_t sunset;
+  char desc[24];
+};
+void fetchWeatherSync(struct WeatherSnapshot &out);
+volatile bool weatherFetchInProgress = false;
+volatile bool hasPendingWeather = false;
+WeatherSnapshot pendingWeather = {false, 800, 0.0f, 0, 0, 0, "ATTESA DATI"};
+
+const unsigned long WEATHER_INTERVAL = 10UL * 60UL * 1000UL;   // Aggiornamento API ogni 10 minuti
+const unsigned long WEATHER_RETRY_INTERVAL = 20UL * 1000UL;    // Retry rapido ogni 20s se WiFi connesso ma meteo ancora in attesa
+const unsigned long WEATHER_CAMEO_INTERVAL = 90UL * 1000UL;    // Reazione meteo del Pet ogni 90 secondi (lascia spazio a tutte le gag)
+
+// --- Pomodoro Timer (25 min lavoro / 5 min pausa) ---
+bool pomodoroActive = false;
+bool pomodoroBreak = false;
+unsigned long pomodoroEndTime = 0;
+unsigned long lastPomodoroCameo = 0;
+const unsigned long POMODORO_WORK_MS  = 25UL * 60UL * 1000UL;
+const unsigned long POMODORO_BREAK_MS = 5UL * 60UL * 1000UL;
+
+// --- Easter Egg Festività (via data NTP) ---
+unsigned long lastHolidayCameoTime = 0;
+const unsigned long HOLIDAY_CAMEO_INTERVAL = 90UL * 1000UL;
+
+// --- Motore Emotivo & Personalità stile EMO ---
+int petHappiness = 75;        // 0..100 (sale con carezze/giochi, scende se scosso o ignorato)
+int petEnergy = 85;           // 0..100 (sale dormendo, scende da sveglio)
+bool petIsSick = false;       // Raffreddore virtuale con freddo/pioggia (si cura con carezza lunga o Web)
+unsigned long lastEmotionTick = 0;
+uint8_t rpsChoice = 0;        // 0=Sasso, 1=Carta, 2=Forbice
+uint8_t diceValue = 1;        // 1..6
+
+// --- Elenco Completo Animazioni (53 stati) ---
+enum Mood {
+  MOOD_IDLE,
+  MOOD_LOOK,
+  MOOD_HAPPY,
+  MOOD_WINK,
+  MOOD_SURPRISED,
+  MOOD_SLEEPY,
+  MOOD_ASLEEP,
+  // Gag umoristiche
+  MOOD_SUSPICIOUS,
+  MOOD_EYEROLL,
+  MOOD_LOVE,
+  MOOD_DIZZY,
+  MOOD_SHIVER,
+  MOOD_FLY,
+  MOOD_SNEEZE,
+  MOOD_DERP,
+  MOOD_MATRIX,
+  MOOD_CYCLOPS,
+  MOOD_PINGPONG,
+  MOOD_COOL,
+  MOOD_STARSTRUCK,
+  MOOD_CAFFEINE,
+  MOOD_YAWN,
+  MOOD_GLITCH,
+  // Cinema
+  MOOD_STARWARS,
+  MOOD_VADER,
+  MOOD_INDY,
+  MOOD_BOULDER,
+  MOOD_JAWS,
+  // Effetti CRT, Vetro Rotto & Stranger Things
+  MOOD_CRACKED,
+  MOOD_CRT_OFF,
+  MOOD_STRANGER,
+  MOOD_ELEVEN,
+  // Esclusive Macintosh Plus + App Meteo + Orologio + Pomodoro + Festività + Pet Interattivo
+  MOOD_HAPPY_MAC,
+  MOOD_SAD_MAC,
+  MOOD_BOMB,
+  MOOD_WEATHER,
+  MOOD_WEATHER_REACT,
+  MOOD_CLOCK,
+  MOOD_POMODORO,
+  MOOD_HOLIDAY,
+  MOOD_PURR,
+  MOOD_OVERJOYED,
+  MOOD_LASER_EYES,
+  // Personalità, Attività & Mini-Giochi stile EMO
+  MOOD_MUSIC,
+  MOOD_GAMING,
+  MOOD_MAGIC,
+  MOOD_EAT,
+  MOOD_ANGRY,
+  MOOD_SHY,
+  MOOD_BORED,
+  MOOD_SICK,
+  MOOD_RPS,
+  MOOD_DICE,
+  MOOD_SLAM,
+  MOOD_NOTIFY,
+  MOOD_PICKED_UP,
+  MOOD_KNOCK,
+  MOOD_BTTF,
+  MOOD_FALLEN_SIDE,
+  MOOD_THEREMIN,
+  MOOD_ALARM,
+  MOOD_LASER_DUEL,
+  MOOD_HOT_POTATO
+};
+
+// --- Effetti Audio ---
+enum SoundEffect {
+  SND_NONE,
+  SND_MAC_CHIME,
+  SND_SAD_MAC,
+  SND_HAPPY_TRILL,
+  SND_DIZZY,
+  SND_GLASS_CRACK,
+  SND_LASER_SABER,
+  SND_BOMB_EXPLODE,
+  SND_CRT_OFF,
+  SND_GLITCH,
+  SND_PURR,
+  SND_SURPRISE,
+  SND_SNEEZE,
+  SND_YAWN,
+  SND_VADER_BREATH,
+  SND_JAWS,
+  SND_PING,
+  SND_PONG,
+  SND_SHIVER,
+  SND_POMODORO_DONE,
+  SND_EMO_BEAT,
+  SND_ARCADE,
+  SND_MAGIC,
+  SND_ANGRY,
+  SND_SHY,
+  SND_DICE_ROLL,
+  SND_BONK,
+  // Voce espressiva stile EMO/R2-D2 + suoni dedicati per tutte le animazioni
+  SND_CHATTER_HAPPY,
+  SND_CHATTER_CURIOUS,
+  SND_GIGGLE,
+  SND_SIGH,
+  SND_HMM,
+  SND_BUZZ,
+  SND_BOING,
+  SND_MATRIX,
+  SND_SCAN,
+  SND_HYPER,
+  SND_WHIP,
+  SND_RUMBLE,
+  SND_STRANGER,
+  SND_MUNCH,
+  // 8 voci parlate aggiuntive stile Wall-E / EMO / R2-D2 / Vector
+  SND_VOICE_GREET,
+  SND_VOICE_SING,
+  SND_VOICE_BABBLE,
+  SND_VOICE_EXCITED,
+  SND_VOICE_AFFECTION,
+  SND_VOICE_THINK,
+  SND_VOICE_WHISTLE,
+  SND_VOICE_GRUMBLE,
+  // Notifiche Bluetooth BLE (iPhone ANCS + Android ANS/NUS) & Nuove Animazioni
+  SND_NOTIFY_PING,
+  SND_NOTIFY_RING,
+  SND_KNOCK,
+  SND_BTTF,
+  SND_HOURLY_CHIME,
+  SND_SYNTH_NOTE
+};
+
+// --- Stato Bluetooth BLE iPhone (Apple ANCS + AMS Musica + Presenza) & Display Notifiche ---
+enum BleNotifyIcon : uint8_t {
+  NICON_BELL  = 0,
+  NICON_MSG   = 1,
+  NICON_CALL  = 2,
+  NICON_MAIL  = 3,
+  NICON_CAL   = 4,
+  NICON_HOME  = 5,
+  NICON_ALARM = 6,
+  NICON_VIP   = 7
+};
+
+struct BleNotifyItem {
+  uint8_t icon;
+  uint32_t uid;
+  uint8_t flags;
+  uint8_t catId;
+  char title[28];
+  char msg[68];
+  unsigned long durMs;
+};
+
+bool bleEnabled = true;                // Salvato su Preferences ("ble_en")
+bool blePresenceAuto = true;           // Salvato su Preferences ("ble_pres") - risparmio OLED se lontano >3 min
+char bleVipContacts[64] = "";          // Salvato su Preferences ("ble_vip") - nomi separati da virgola
+bool oledAutoAway = false;             // OLED spento automaticamente per assenza iPhone
+bool bleEverConnected = false;
+unsigned long bleDisconnectedAt = 0;
+
+volatile bool bleStackActive = false;
+volatile bool bleIphoneConnected = false;
+volatile bool bleAncsReady = false;
+volatile bool bleAmsReady = false;
+volatile bool bleAndroidMode = false;
+volatile bool bleChronosMode = false;
+volatile bool bleChronosSendInfo = false;
+volatile uint32_t bleAncsRxCount = 0;
+volatile bool bleDismissCurrentNotify = false;
+volatile bool bleWakeFromReconnect = false;
+unsigned long bleLastWelcomeTime = 0;
+char bleAndroidCmd[24] = "";
+volatile bool bleAndroidCmdPending = false;
+void sendAndroidBleTx(const char *msg);
+
+// Apple Media Service (AMS - Spotify, Apple Music, YouTube, Podcast)
+volatile bool amsPlaying = false;
+volatile bool amsTrackUpdated = false;
+unsigned long lastAmsDjCameoTime = 0;
+char amsTitle[48] = "";
+char amsArtist[40] = "";
+char amsNowPlayingDisp[96] = "";
+volatile uint8_t amsPendingCmd = 0xFF; // 0x02=Play/Pause, 0x03=Next, 0x04=Prev
+
+// Azioni ANCS verso iPhone (0=Positive/Rispondi, 1=Negative/Rifiuta o Cancella)
+volatile uint32_t ancsPendingActUid = 0;
+volatile uint8_t ancsPendingActId = 0xFF;
+
+// Badge notifiche non lette sincronizzato con iPhone
+#define ANCS_UNREAD_MAX 16
+uint32_t ancsUnreadUids[ANCS_UNREAD_MAX];
+volatile uint8_t ancsUnreadCount = 0;
+
+uint8_t notifyIcon = NICON_BELL;
+uint32_t notifyAncsUid = 0;
+uint8_t notifyAncsFlags = 0;
+uint8_t notifyAncsCat = 0;
+bool notifyHoldHandled = false;
+char notifyTitle[28] = "IPHONE";
+char notifyMsg[68] = "";
+unsigned long notifyDurMs = 8000UL;
+
+void setupBleAncs();
+void processPendingBleNotify(unsigned long now);
+void triggerBleNotify(uint8_t icon, const char *title, const char *msg, unsigned long durMs, uint32_t uid = 0, uint8_t flags = 0, uint8_t catId = 0);
+void sendAncsNotificationAction(uint32_t uid, uint8_t actionId);
+void sendAmsRemoteCommand(uint8_t cmdId);
+void ancsUnreadRemove(uint32_t uid);
+bool isVipSender(const String &sender);
+String sanitizeOledText(const String &in, int maxLen);
+
+// --- Motore Personalità: Ritmo Calmo + Gag Sonore + 8 Mini-Storie Logorroiche ---
+struct StoryStep {
+  uint8_t mood;         // cast a enum Mood
+  uint8_t voiceSnd;     // cast a enum SoundEffect (SND_NONE = usa suono naturale del mood)
+  uint16_t voiceDurMs;
+  uint16_t moodDurMs;   // 0 = usa durata naturale del mood
+};
+
+StoryStep activeStory[3];
+uint8_t storyLen = 0;
+uint8_t storyIdx = 0;
+uint8_t lastStoryPicked = 255;
+bool allowAutoSoundWindow = false;
+bool storyStepVoicePending = false;
+uint8_t pendingStoryVoiceSnd = 0;
+uint16_t pendingStoryVoiceDur = 0;
+uint16_t pendingStoryMoodDur = 0;
+unsigned long lastGagTime = 0;
+unsigned long nextStoryTime = 0;
+
+void startRandomMiniStory(unsigned long now);
+void startMorningWakeStory(unsigned long now);
+bool isPreBedtime();
+
+void triggerSound(enum SoundEffect snd, uint16_t durationMs);
+void triggerRandomChatter();
+void forceMood(enum Mood m);
+void applyMoodTargets(enum Mood m);
+const char* getMoodLabel(enum Mood m);
+void startAsyncWeatherFetch();
+bool getFastLocalTime(struct tm &timeinfo);
+bool isNightHours();
+uint8_t getActiveHoliday();
+
+Mood currentMood = MOOD_HAPPY_MAC;
+Mood nextMood = MOOD_IDLE;
+
+unsigned long stateStartTime = 0;
+unsigned long stateDuration = 4500;
+unsigned long lastBlinkTime = 0;
+unsigned long nextBlinkInterval = 2800;
+unsigned long lastIdleShiftTime = 0;
+unsigned long nextIdleShiftInterval = 1200;
+unsigned long lastFrameTime = 0;
+unsigned long lastMpuReadTime = 0;
+unsigned long lastInteractionTime = 0;
+unsigned long lastKnockTime = 0;
+
+int calmMovesSinceGag = 0;
+int requiredCalmMoves = 2;
+
+// --- Personalità e Memoria Touch TTP223 (Multi-tap + 3 livelli progressivi + anti-blocco) ---
+bool lastTouchState = false;
+bool touchWaitRelease = false;
+unsigned long touchCooldownUntil = 0;
+const unsigned long MAX_TOUCH_HOLD_MS = 5500UL;
+unsigned long touchDownTime = 0;
+unsigned long lastTapReleaseTime = 0;
+uint8_t pendingTapCount = 0;
+uint8_t holdStage = 0;
+int petStreak = 0;
+unsigned long lastPetTime = 0;
+
+// Gestione palpebre e interpolazione occhi
+float lidClose = 0.0f, targetLidClose = 0.0f;
+bool isBlinking = false;
+bool isTransitioning = false;
+
+float lookX = 0.0f, lookY = 0.0f;
+float targetX = 0.0f, targetY = 0.0f;
+float eyeW = 36.0f, targetEyeW = 36.0f;
+float eyeH = 42.0f, targetEyeH = 42.0f;
+
+// Variabili per le gag e particelle meteo
+float flyX = 64.0f, flyY = 32.0f, flyAngle = 0.0f;
+float ballX = 64.0f, ballY = 32.0f, ballVX = 3.4f, ballVY = 1.8f;
+float glassesY = -25.0f;
+uint8_t matrixCols[16];
+float sporeX[10], sporeY[10];
+float weatherDropX[12], weatherDropY[12];
+
+// =========================================================================
+// DRIVER I2C SOFTWARE ISOLATO PER GY-521 (GPIO 7 = SDA, GPIO 10 = SCL)
+// =========================================================================
+inline void swSdaHigh() { pinMode(MPU_SDA, INPUT_PULLUP); }
+inline void swSdaLow()  { pinMode(MPU_SDA, OUTPUT); digitalWrite(MPU_SDA, LOW); }
+inline void swSclHigh() { pinMode(MPU_SCL, INPUT_PULLUP); }
+inline void swSclLow()  { pinMode(MPU_SCL, OUTPUT); digitalWrite(MPU_SCL, LOW); }
+
+void swI2CInit() {
+  swSdaHigh();
+  swSclHigh();
+  delayMicroseconds(10);
+}
+
+void swI2CStart() {
+  swSdaHigh(); swSclHigh(); delayMicroseconds(5);
+  swSdaLow();  delayMicroseconds(5);
+  swSclLow();  delayMicroseconds(5);
+}
+
+void swI2CStop() {
+  swSdaLow();  delayMicroseconds(5);
+  swSclHigh(); delayMicroseconds(5);
+  swSdaHigh(); delayMicroseconds(5);
+}
+
+bool swI2CWriteByte(uint8_t data) {
+  for (uint8_t i = 0; i < 8; i++) {
+    if (data & 0x80) swSdaHigh(); else swSdaLow();
+    delayMicroseconds(4);
+    swSclHigh(); delayMicroseconds(5);
+    swSclLow();  delayMicroseconds(4);
+    data <<= 1;
+  }
+  swSdaHigh();
+  delayMicroseconds(4);
+  swSclHigh(); delayMicroseconds(5);
+  bool ack = (digitalRead(MPU_SDA) == LOW);
+  swSclLow();  delayMicroseconds(4);
+  return ack;
+}
+
+uint8_t swI2CReadByte(bool sendAck) {
+  uint8_t data = 0;
+  swSdaHigh();
+  for (uint8_t i = 0; i < 8; i++) {
+    data <<= 1;
+    swSclHigh(); delayMicroseconds(5);
+    if (digitalRead(MPU_SDA)) data |= 1;
+    swSclLow();  delayMicroseconds(4);
+  }
+  if (sendAck) swSdaLow(); else swSdaHigh();
+  delayMicroseconds(4);
+  swSclHigh(); delayMicroseconds(5);
+  swSclLow();  delayMicroseconds(4);
+  swSdaHigh();
+  return data;
+}
+
+bool mpuWriteReg(uint8_t reg, uint8_t val) {
+  swI2CStart();
+  if (!swI2CWriteByte((MPU_ADDR << 1) | 0)) { swI2CStop(); return false; }
+  swI2CWriteByte(reg);
+  swI2CWriteByte(val);
+  swI2CStop();
+  return true;
+}
+
+bool mpuReadAccelGyro(float &ax, float &ay, float &az, float &gx, float &gy, float &gz) {
+  swI2CStart();
+  if (!swI2CWriteByte((MPU_ADDR << 1) | 0)) { swI2CStop(); return false; }
+  swI2CWriteByte(0x3B);
+  swI2CStart();
+  if (!swI2CWriteByte((MPU_ADDR << 1) | 1)) { swI2CStop(); return false; }
+
+  int16_t rawAx = (swI2CReadByte(true) << 8) | swI2CReadByte(true);
+  int16_t rawAy = (swI2CReadByte(true) << 8) | swI2CReadByte(true);
+  int16_t rawAz = (swI2CReadByte(true) << 8) | swI2CReadByte(true);
+  // 2 byte temperatura (saltati)
+  swI2CReadByte(true);
+  swI2CReadByte(true);
+  int16_t rawGx = (swI2CReadByte(true) << 8) | swI2CReadByte(true);
+  int16_t rawGy = (swI2CReadByte(true) << 8) | swI2CReadByte(true);
+  int16_t rawGz = (swI2CReadByte(true) << 8) | swI2CReadByte(false);
+  swI2CStop();
+
+  ax = (rawAx / 8192.0f) * 9.81f;
+  ay = (rawAy / 8192.0f) * 9.81f;
+  az = (rawAz / 8192.0f) * 9.81f;
+  gx = rawGx / 65.5f; // °/s (±500 °/s)
+  gy = rawGy / 65.5f;
+  gz = rawGz / 65.5f;
+  return true;
+}
+
+bool initMPUIsolated() {
+  swI2CInit();
+  swI2CStart();
+  if (!swI2CWriteByte((MPU_ADDR << 1) | 0)) { swI2CStop(); return false; }
+  swI2CWriteByte(0x75);
+  swI2CStart();
+  if (!swI2CWriteByte((MPU_ADDR << 1) | 1)) { swI2CStop(); return false; }
+  uint8_t who = swI2CReadByte(false);
+  swI2CStop();
+
+  if (who != 0x68 && who != 0x70 && who != 0x72) return false;
+
+  mpuWriteReg(0x6B, 0x00);
+  delay(20);
+  mpuWriteReg(0x1C, 0x08); // Accel ±4g (8192 LSB/g)
+  mpuWriteReg(0x1B, 0x08); // Gyro ±500 °/s (65.5 LSB/(°/s))
+  mpuWriteReg(0x1A, 0x03); // DLPF ~44 Hz (bassa latenza per 100 Hz)
+  return true;
+}
+
+// =========================================================================
+// MOTORE AUDIO SINTETICO I2S (MAX98357A) CON DSP INTERO 32-BIT,
+// JUKEBOX 4 VOCI, THEREMIN 6-DOF & PIANO WEB
+// =========================================================================
+enum AudioMode : uint8_t {
+  AMODE_SFX      = 0,
+  AMODE_JUKEBOX  = 1,
+  AMODE_THEREMIN = 2
+};
+
+volatile enum AudioMode activeAudioMode = AMODE_SFX;
+volatile enum SoundEffect activeSound = SND_NONE;
+volatile enum SoundEffect pendingSoundType = SND_NONE;
+volatile uint16_t pendingSoundDurMs = 0;
+volatile bool hasPendingSound = false;
+volatile bool audioReady = false;
+volatile bool cachedNightAudio = false;
+volatile uint8_t audioVizLevel = 0;     // Ampiezza live 0..100 per equalizzatore & Theremin
+volatile uint8_t audioVizBands[7] = {0, 0, 0, 0, 0, 0, 0};
+volatile float synthNoteHz = 523.25f;   // Frequenza nota singola per Mini Tastiera Web
+TaskHandle_t audioTaskHandle = NULL;
+portMUX_TYPE audioStudioMux = portMUX_INITIALIZER_UNLOCKED;
+
+// --- Impostazioni Carillon Orario & Sveglia Classic Mac ---
+bool hourlyChimeEnabled = true;         // Salvato su Preferences ("chime_en")
+int lastChimeHour = -1;
+
+bool alarmEnabled = false;              // Salvato su Preferences ("alarm_en")
+int alarmTimeMin = 7 * 60 + 30;         // Salvato su Preferences ("alarm_min") - default 07:30
+int alarmSoundMode = 0;                 // 0=Sveglia Mac, 1=Popcorn 8B, 2=Marcia Imp., 3=Super Mario, 4=Tetris 8B, 5=Carillon Dolce
+bool alarmRepeatDaily = true;           // Salvato su Preferences ("alarm_rep")
+bool alarmRinging = false;
+bool alarmSnoozeActive = false;
+unsigned long alarmSnoozeEndMs = 0;
+unsigned long alarmStartMs = 0;
+unsigned long alarmLastSoundMs = 0;
+int lastAlarmDay = -1;
+const unsigned long ALARM_SNOOZE_MS = 5UL * 60UL * 1000UL; // 5 minuti di snooze
+const unsigned long ALARM_MAX_RING_MS = 3UL * 60UL * 1000UL; // Failsafe 3 min
+
+void triggerAlarmRing(bool isTest = false);
+void snoozeAlarm();
+void stopAlarm();
+
+// --- Jukebox Chiptune Polifonico 4 Voci (8 brani completi in Flash) ---
+struct JukeboxTrack {
+  const char *title;
+  uint16_t bpm;
+  uint8_t steps;
+  uint8_t loops;
+  const uint8_t *lead; // MIDI 48..96, 0=pausa, 255=tieni nota
+  const uint8_t *harm;
+  const uint8_t *bass;
+  const uint8_t *drum; // 0=none, 1=Kick, 2=Snare, 3=HiHat, 4=Kick+Hat
+};
+
+// LUT MIDI 48 (C3) .. 96 (C7) per zero powf() nel loop audio
+static const float MIDI_HZ_TABLE[49] = {
+  130.81f, 138.59f, 146.83f, 155.56f, 164.81f, 174.61f, 185.00f, 196.00f, 207.65f, 220.00f, 233.08f, 246.94f,
+  261.63f, 277.18f, 293.66f, 311.13f, 329.63f, 349.23f, 369.99f, 392.00f, 415.30f, 440.00f, 466.16f, 493.88f,
+  523.25f, 554.37f, 587.33f, 622.25f, 659.25f, 698.46f, 739.99f, 783.99f, 830.61f, 880.00f, 932.33f, 987.77f,
+  1046.50f,1108.73f,1174.66f,1244.51f,1318.51f,1396.91f,1479.98f,1567.98f,1661.22f,1760.00f,1864.66f,1975.53f,
+  2093.00f
+};
+
+static inline float midiToHzFast(uint8_t note) {
+  if (note < 48 || note > 96) return 0.0f;
+  return MIDI_HZ_TABLE[note - 48];
+}
+
+// 0. Marcia Imperiale (Star Wars — John Williams, Sol minore, 4/4, 64 step da 1/16, ritmo puntato 3:1 esatto!)
+static const uint8_t JB0_L[64] = {
+  67,255,255,0, 67,255,255,0, 67,255,255,0, 63,255,255,70,
+  67,255,255,0, 63,255,255,70, 67,255,255,255, 255,255,0,0,
+  74,255,255,0, 74,255,255,0, 74,255,255,0, 75,255,255,70,
+  66,255,255,0, 63,255,255,70, 67,255,255,255, 255,255,0,0
+};
+static const uint8_t JB0_H[64] = {
+  62,255,0,0, 62,255,0,0, 62,255,0,0, 58,255,0,62,
+  62,255,0,0, 58,255,0,62, 62,255,255,255, 255,0,0,0,
+  67,255,0,0, 67,255,0,0, 67,255,0,0, 67,255,0,62,
+  62,255,0,0, 58,255,0,62, 62,255,255,255, 255,0,0,0
+};
+static const uint8_t JB0_B[64] = {
+  55,255,0,0, 55,255,0,0, 55,255,0,0, 51,255,0,58,
+  55,255,0,0, 51,255,0,58, 55,255,0,0, 50,255,0,0,
+  55,255,0,0, 55,255,0,0, 55,255,0,0, 51,255,0,58,
+  54,255,0,0, 51,255,0,58, 55,255,0,0, 50,255,0,0
+};
+static const uint8_t JB0_D[64] = {
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,0,3,
+  1,0,3,0, 2,0,0,3, 1,0,2,0, 2,3,2,0,
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,0,3,
+  1,0,3,0, 2,0,0,3, 1,0,1,0, 2,0,2,0
+};
+
+// 1. Popcorn 8-Bit (Hot Butter 1972 — Fa minore originale, 142 BPM, 64 sedicesimi con staccato Moog & sincopi esatte!)
+static const uint8_t JB1_L[64] = {
+  77,0,75,0, 77,0,72,0, 68,0,72,0, 65,0,0,0,
+  77,0,75,0, 77,0,72,0, 68,0,72,0, 65,0,0,0,
+  77,0,79,0, 80,0,77,80, 0,77,80,0, 79,0,75,79,
+  0,75,79,0, 77,0,75,0, 72,0,75,0, 77,0,0,0
+};
+static const uint8_t JB1_H[64] = {
+  0,0,0,0, 0,0,68,0, 65,0,68,0, 60,0,0,0,
+  0,0,0,0, 0,0,68,0, 65,0,68,0, 60,0,0,0,
+  72,0,75,0, 75,0,0,75, 0,0,75,0, 75,0,0,75,
+  0,0,75,0, 72,0,70,0, 68,0,70,0, 72,0,0,0
+};
+static const uint8_t JB1_B[64] = {
+  53,0,0,0, 60,0,0,0, 53,0,0,0, 60,0,53,0,
+  53,0,0,0, 60,0,0,0, 53,0,0,0, 60,0,53,0,
+  56,0,0,0, 63,0,0,0, 56,0,63,0, 51,0,0,0,
+  58,0,51,0, 53,0,0,0, 51,0,58,0, 53,0,60,0
+};
+static const uint8_t JB1_D[64] = {
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,2,0, 1,0,2,0
+};
+
+// 2. Stranger Things (Sigla originale Netflix: arpeggio puro C-E-G-B-C5-B-G-E in sedicesimi con basso pulsante!)
+static const uint8_t JB2_L[64] = {
+  60,64,67,71, 72,71,67,64, 60,64,67,71, 72,71,67,64,
+  60,64,67,71, 72,71,67,64, 60,64,67,71, 72,71,67,64,
+  60,64,67,71, 72,71,67,64, 60,64,67,71, 72,71,67,64,
+  60,64,67,71, 72,71,67,64, 60,64,67,71, 72,71,67,64
+};
+static const uint8_t JB2_H[64] = {
+  72,255,255,255, 255,255,255,255, 76,255,255,255, 255,255,255,255,
+  79,255,255,255, 255,255,255,255, 76,255,255,255, 255,255,255,255,
+  72,255,255,255, 255,255,255,255, 79,255,255,255, 255,255,255,255,
+  83,255,255,255, 255,255,255,255, 79,255,255,255, 255,255,255,255
+};
+static const uint8_t JB2_B[64] = {
+  48,0,48,0, 0,0,0,0, 48,0,48,0, 0,0,0,0,
+  48,0,48,0, 0,0,0,0, 48,0,50,0, 52,0,0,0,
+  53,0,53,0, 0,0,0,0, 53,0,53,0, 0,0,0,0,
+  55,0,55,0, 0,0,0,0, 52,0,50,0, 48,0,0,0
+};
+static const uint8_t JB2_D[64] = {
+  1,0,1,0, 0,0,3,0, 1,0,1,0, 0,0,3,0,
+  1,0,1,0, 0,0,3,0, 1,0,1,0, 2,0,3,0,
+  1,0,1,0, 0,0,3,0, 1,0,1,0, 0,0,3,0,
+  1,0,1,0, 2,0,3,0, 1,0,2,0, 2,0,3,0
+};
+
+// 3. Indiana Jones (Raiders March — John Williams, Do Maggiore, ritmo puntato originale, 64 step!)
+static const uint8_t JB3_L[64] = {
+  64,255,255,65, 67,255,72,255, 255,255,255,255, 0,0,62,255,
+  255,64,65,255, 255,255,255,255, 255,255,255,255, 0,0,67,255,
+  255,69,71,255, 77,255,255,255, 255,255,0,0, 0,0,69,255,
+  255,71,72,255, 255,0,74,255, 255,0,76,255, 255,255,255,0
+};
+static const uint8_t JB3_H[64] = {
+  60,255,0,62, 64,255,67,255, 255,255,255,0, 0,0,57,255,
+  0,60,62,255, 255,255,255,255, 255,0,0,0, 0,0,62,255,
+  0,65,67,255, 71,255,255,255, 255,0,0,0, 0,0,65,255,
+  0,67,67,255, 0,0,71,255, 0,0,72,255, 255,255,0,0
+};
+static const uint8_t JB3_B[64] = {
+  48,0,0,0, 55,0,48,0, 55,0,48,0, 55,0,50,0,
+  53,0,53,0, 57,0,53,0, 57,0,53,0, 50,0,55,0,
+  55,0,59,0, 55,0,59,0, 55,0,50,0, 55,0,53,0,
+  53,0,48,0, 55,0,55,0, 59,0,48,0, 55,0,48,0
+};
+static const uint8_t JB3_D[64] = {
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,3,2,0,
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,2,0, 1,2,1,0
+};
+
+// 4. Super Mario Bros (Overworld Theme originale — Koji Kondo, Do Maggiore, 64 step!)
+static const uint8_t JB4_L[64] = {
+  76,76,0,76, 0,72,76,0, 79,0,0,0, 67,0,0,0,
+  72,0,0,67, 0,0,64,0, 0,69,0,71, 0,70,69,0,
+  67,0,76,0, 79,0,81,0, 77,79,0,76, 0,72,74,71,
+  72,0,0,67, 0,0,64,0, 0,69,0,71, 0,70,69,0
+};
+static const uint8_t JB4_H[64] = {
+  66,66,0,66, 0,66,66,0, 71,0,0,0, 59,0,0,0,
+  64,0,0,60, 0,0,55,0, 0,60,0,62, 0,61,60,0,
+  60,0,67,0, 71,0,72,0, 69,71,0,67, 0,64,65,62,
+  64,0,0,60, 0,0,55,0, 0,60,0,62, 0,61,60,0
+};
+static const uint8_t JB4_B[64] = {
+  50,50,0,50, 0,50,50,0, 55,0,0,0, 55,0,0,0,
+  55,0,0,52, 0,0,48,0, 0,53,0,55, 0,54,53,0,
+  52,0,60,0, 64,0,65,0, 62,64,0,60, 0,57,59,55,
+  55,0,0,52, 0,0,48,0, 0,53,0,55, 0,54,53,0
+};
+static const uint8_t JB4_D[64] = {
+  1,3,0,2, 0,3,1,0, 2,0,3,0, 1,0,2,0,
+  1,0,3,2, 0,3,1,0, 3,2,0,1, 0,3,2,0,
+  1,0,3,0, 2,0,3,0, 1,3,0,2, 0,3,1,2,
+  1,0,3,2, 0,3,1,0, 3,2,0,1, 0,3,2,0
+};
+
+// 5. Tetris 8-Bit (Korobeiniki — Tema A GameBoy originale, La minore, 64 step!)
+static const uint8_t JB5_L[64] = {
+  76,255,71,72, 74,255,72,71, 69,255,69,72, 76,255,74,72,
+  71,255,255,72, 74,255,76,255, 72,255,69,255, 69,255,0,0,
+  0,74,255,77, 81,255,79,77, 76,255,255,72, 76,255,74,72,
+  71,255,71,72, 74,255,76,255, 72,255,69,255, 69,255,0,0
+};
+static const uint8_t JB5_H[64] = {
+  71,255,68,69, 71,255,69,68, 64,255,64,69, 72,255,71,69,
+  68,255,255,69, 71,255,71,255, 69,255,64,255, 64,255,0,0,
+  0,69,255,74, 77,255,76,74, 72,255,255,69, 72,255,71,69,
+  68,255,68,69, 71,255,71,255, 69,255,64,255, 64,255,0,0
+};
+static const uint8_t JB5_B[64] = {
+  52,0,64,0, 52,0,64,0, 57,0,69,0, 57,0,69,0,
+  56,0,68,0, 52,0,64,0, 57,0,69,0, 57,60,64,0,
+  50,0,62,0, 50,0,62,0, 48,0,60,0, 48,0,60,0,
+  52,0,64,0, 56,0,68,0, 57,0,69,0, 57,0,52,0
+};
+static const uint8_t JB5_D[64] = {
+  1,3,2,3, 1,3,2,3, 1,3,2,3, 1,3,2,3,
+  1,3,2,3, 1,3,2,3, 1,3,2,3, 1,2,2,0,
+  1,3,2,3, 1,3,2,3, 1,3,2,3, 1,3,2,3,
+  1,3,2,3, 1,3,2,3, 1,3,2,3, 1,2,1,0
+};
+
+// 6. Jingle Bells 8-Bit (Natale originale in Do Maggiore, 64 step con C5 puntata!)
+static const uint8_t JB6_L[64] = {
+  76,0,76,0, 76,255,0,0, 76,0,76,0, 76,255,0,0,
+  76,0,79,0, 72,255,255,74, 76,255,255,255, 255,255,0,0,
+  77,0,77,0, 77,255,0,77, 77,0,76,0, 76,0,76,76,
+  76,0,74,0, 74,0,76,0, 74,255,255,0, 79,255,255,0
+};
+static const uint8_t JB6_H[64] = {
+  72,0,72,0, 72,255,0,0, 72,0,72,0, 72,255,0,0,
+  72,0,72,0, 67,255,255,71, 72,255,255,255, 255,255,0,0,
+  72,0,72,0, 72,255,0,72, 72,0,72,0, 72,0,72,72,
+  71,0,71,0, 71,0,71,0, 71,255,255,0, 74,255,255,0
+};
+static const uint8_t JB6_B[64] = {
+  48,0,0,0, 55,0,0,0, 48,0,0,0, 55,0,0,0,
+  48,0,55,0, 48,0,55,0, 48,0,52,0, 55,0,0,0,
+  53,0,0,0, 57,0,0,0, 48,0,0,0, 55,0,0,0,
+  50,0,0,0, 55,0,0,0, 55,0,50,0, 55,0,0,0
+};
+static const uint8_t JB6_D[64] = {
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,2,0, 2,3,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,3,
+  1,0,3,0, 2,0,3,0, 1,0,2,0, 1,2,2,0
+};
+
+// 7. Tanti Auguri 8-Bit (Happy Birthday originale in Do Maggiore 3/4, 64 step esatti!)
+static const uint8_t JB7_L[64] = {
+  67,0,67,69, 255,0,67,255, 0,72,255,0, 71,255,255,0,
+  67,0,67,69, 255,0,67,255, 0,74,255,0, 72,255,255,0,
+  67,0,67,79, 255,0,76,255, 0,72,255,0, 71,255,69,255,
+  77,0,77,76, 255,0,72,255, 0,74,255,0, 72,255,255,0
+};
+static const uint8_t JB7_H[64] = {
+  60,0,60,64, 255,0,64,255, 0,67,255,0, 67,255,255,0,
+  62,0,62,65, 255,0,65,255, 0,67,255,0, 64,255,255,0,
+  60,0,60,72, 255,0,72,255, 0,67,255,0, 65,255,64,255,
+  72,0,72,72, 255,0,67,255, 0,67,255,0, 64,255,255,0
+};
+static const uint8_t JB7_B[64] = {
+  48,0,0,52, 0,0,55,0, 0,48,0,0, 55,0,59,0,
+  55,0,0,59, 0,0,55,0, 0,50,0,0, 48,0,52,0,
+  48,0,0,52, 0,0,55,0, 0,53,0,0, 57,0,53,0,
+  53,0,0,48, 0,0,55,0, 0,55,0,0, 48,0,55,0
+};
+static const uint8_t JB7_D[64] = {
+  1,0,3,2, 0,3,1,0, 3,2,0,3, 1,0,2,0,
+  1,0,3,2, 0,3,1,0, 3,2,0,3, 1,0,2,0,
+  1,0,3,2, 0,3,1,0, 3,2,0,3, 1,0,2,3,
+  1,0,3,2, 0,3,1,0, 3,2,0,3, 1,2,1,0
+};
+
+#define JUKEBOX_COUNT 8
+static const JukeboxTrack jukeboxTracks[JUKEBOX_COUNT] = {
+  {"MARCIA IMPERIALE", 204, 64, 2, JB0_L, JB0_H, JB0_B, JB0_D},
+  {"POPCORN 8-BIT",    284, 64, 3, JB1_L, JB1_H, JB1_B, JB1_D},
+  {"STRANGER THINGS",  172, 64, 2, JB2_L, JB2_H, JB2_B, JB2_D},
+  {"INDIANA JONES",    248, 64, 2, JB3_L, JB3_H, JB3_B, JB3_D},
+  {"SUPER MARIO 8B",   196, 64, 2, JB4_L, JB4_H, JB4_B, JB4_D},
+  {"TETRIS 8-BIT",     152, 64, 2, JB5_L, JB5_H, JB5_B, JB5_D},
+  {"JINGLE BELLS 8B",  236, 64, 2, JB6_L, JB6_H, JB6_B, JB6_D},
+  {"TANTI AUGURI 8B",  176, 64, 2, JB7_L, JB7_H, JB7_B, JB7_D}
+};
+
+volatile int8_t jukeboxPendingId = -1;
+volatile bool jukeboxStopReq = false;
+volatile bool jukeboxPlaying = false;
+int8_t jukeboxCurrentId = 0;
+
+// --- Jukebox Automatico Periodico (es. ogni 20 min, configurabile da Web Dashboard) ---
+bool jukeboxAutoEnabled = true;          // Salvato su Preferences ("jb_auto_en")
+int jukeboxAutoMins = 20;                // Salvato su Preferences ("jb_auto_min") - 1..180 min
+unsigned long lastAutoJukeboxTime = 0;
+int8_t lastAutoJukeboxTrack = -1;
+
+// --- Theremin 6-DOF (controllato live dal Giroscopio/Inclinazione) ---
+static const float THEREMIN_SCALE_HZ[10] = {
+  261.63f, 293.66f, 329.63f, 392.00f, 440.00f, // C4, D4, E4, G4, A4
+  523.25f, 587.33f, 659.25f, 783.99f, 880.00f  // C5, D5, E5, G5, A5
+};
+static const char* const THEREMIN_NOTE_NAMES[10] = {
+  "DO 4", "RE 4", "MI 4", "SOL 4", "LA 4",
+  "DO 5", "RE 5", "MI 5", "SOL 5", "LA 5"
+};
+volatile bool thereminActive = false;
+volatile bool thereminMuted = false;
+volatile float thereminTargetHz = 523.25f;
+volatile float thereminVibDepth = 0.015f;
+volatile float thereminBright = 0.45f;
+volatile int8_t thereminNoteIdx = 5;
+
+void stopAudioStudio();
+void startJukeboxSong(int8_t trackId);
+void playWebSynthNote(float hz, uint16_t durMs);
+void enterThereminMode();
+void exitThereminMode();
+
+static int16_t sinTable[256]; // Lookup table seno 512 B: ~50x più veloce di sinf() su ESP32-C3 (no FPU!)
+
+static inline float fastSinTurns(float turns) {
+  return sinTable[((int32_t)(turns * 256.0f)) & 255] * (1.0f / 32767.0f);
+}
+
+static inline float fastFracPos(float x) {
+  return x - (float)((int32_t)x);
+}
+
+static inline float audioFastNoise(uint32_t &s) {
+  s ^= s << 13;
+  s ^= s >> 17;
+  s ^= s << 5;
+  return ((int32_t)(s & 0xFFFF) - 32768) * (1.0f / 32768.0f);
+}
+
+void triggerSound(enum SoundEffect snd, uint16_t durationMs) {
+  if (!audioReady || savedVolume <= 0) return;
+  unsigned long now = millis();
+  bool isInteractive = (now - lastInteractionTime <= 4500UL) || alarmRinging ||
+                       (snd == SND_NOTIFY_PING || snd == SND_NOTIFY_RING ||
+                        snd == SND_POMODORO_DONE || snd == SND_BONK ||
+                        snd == SND_HOURLY_CHIME || snd == SND_SYNTH_NOTE);
+
+  // Non interrompere Jukebox o Theremin con suoni autonomi di sottofondo
+  if (!isInteractive && (jukeboxPlaying || thereminActive)) {
+    return;
+  }
+  if (thereminActive && snd != SND_SYNTH_NOTE) {
+    return;
+  }
+
+  // In modalità notte silenzia tutti i suoni autonomi (lascia solo interazioni immediate)
+  if (nightModeEnabled && cachedNightAudio && !isInteractive) {
+    return;
+  }
+
+  // I suoni autonomi suonano SOLO nella finestra sonora della gag schedulata o delle mini-storie logorroiche!
+  if (!isInteractive) {
+    if (talkLevel == 0 || amsPlaying || !allowAutoSoundWindow) return;
+  }
+
+  // Interrompe eventuale jukebox/voce solo se arriva una notifica o nota piano interattiva
+  if (jukeboxPlaying && (snd == SND_NOTIFY_PING || snd == SND_NOTIFY_RING || snd == SND_BONK || snd == SND_SYNTH_NOTE)) {
+    jukeboxStopReq = true;
+  }
+
+  pendingSoundType = snd;
+  pendingSoundDurMs = durationMs;
+  activeSound = snd;
+  hasPendingSound = true;
+  if (audioTaskHandle != NULL) {
+    xTaskNotifyGive(audioTaskHandle);
+  }
+}
+
+void stopAudioStudio() {
+  portENTER_CRITICAL(&audioStudioMux);
+  jukeboxStopReq = true;
+  jukeboxPendingId = -1;
+  jukeboxPlaying = false;
+  thereminActive = false;
+  activeAudioMode = AMODE_SFX;
+  portEXIT_CRITICAL(&audioStudioMux);
+  if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
+}
+
+void playWebSynthNote(float hz, uint16_t durMs) {
+  if (!audioReady || savedVolume <= 0) return;
+  synthNoteHz = constrain(hz, 120.0f, 2200.0f);
+  lastInteractionTime = millis();
+  if (oledIsOff) setOledPower(true);
+  triggerSound(SND_SYNTH_NOTE, constrain(durMs, 90, 1200));
+}
+
+void startJukeboxSong(int8_t trackId) {
+  if (!audioReady || savedVolume <= 0) return;
+  trackId = (trackId < 0) ? (int8_t)(esp_random() % JUKEBOX_COUNT) : (trackId % JUKEBOX_COUNT);
+  jukeboxCurrentId = trackId;
+  lastAutoJukeboxTime = millis();
+  portENTER_CRITICAL(&audioStudioMux);
+  thereminActive = false;
+  jukeboxStopReq = false;
+  jukeboxPendingId = trackId;
+  jukeboxPlaying = true;
+  portEXIT_CRITICAL(&audioStudioMux);
+  if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
+
+  unsigned long now = millis();
+  lastInteractionTime = now;
+  if (oledIsOff) setOledPower(true);
+  const JukeboxTrack &tr = jukeboxTracks[trackId];
+  unsigned long stepMs = 30000UL / max<uint16_t>(60, tr.bpm);
+  unsigned long totalMs = stepMs * tr.steps * tr.loops + 500UL;
+  display.invertDisplay(false);
+  currentMood = MOOD_MUSIC;
+  nextMood = MOOD_MUSIC;
+  isTransitioning = false;
+  isBlinking = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  targetEyeW = 34;
+  targetEyeH = 34;
+  stateStartTime = now;
+  stateDuration = totalMs;
+}
+
+void enterThereminMode() {
+  unsigned long now = millis();
+  lastInteractionTime = now;
+  if (oledIsOff) setOledPower(true);
+  portENTER_CRITICAL(&audioStudioMux);
+  jukeboxPlaying = false;
+  jukeboxPendingId = -1;
+  thereminActive = true;
+  thereminMuted = false;
+  thereminNoteIdx = 5;
+  thereminTargetHz = THEREMIN_SCALE_HZ[5];
+  thereminVibDepth = 0.015f;
+  thereminBright = 0.50f;
+  portEXIT_CRITICAL(&audioStudioMux);
+  if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
+
+  isPickedUp = false;
+  pickupChillMode = false;
+  isFallenSide = false;
+  display.invertDisplay(false);
+  currentMood = MOOD_THEREMIN;
+  nextMood = MOOD_THEREMIN;
+  isTransitioning = false;
+  isBlinking = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = 60000UL;
+}
+
+void exitThereminMode() {
+  stopAudioStudio();
+  pickupCooldownUntil = millis() + 1800UL;
+  forceMood(MOOD_HAPPY);
+}
+
+static void startAlarmSoundBurst(unsigned long now) {
+  alarmLastSoundMs = now;
+  if (alarmSoundMode >= 1 && alarmSoundMode <= 4) {
+    // Suoneria Jukebox 4 voci in loop senza cambiare currentMood (resta su MOOD_ALARM!)
+    static const int8_t alarmTracks[4] = {1, 0, 4, 5}; // Popcorn, Marcia Imp., Super Mario, Tetris
+    int8_t tid = alarmTracks[alarmSoundMode - 1];
+    jukeboxCurrentId = tid;
+    portENTER_CRITICAL(&audioStudioMux);
+    thereminActive = false;
+    jukeboxStopReq = false;
+    jukeboxPendingId = tid;
+    jukeboxPlaying = true;
+    portEXIT_CRITICAL(&audioStudioMux);
+    if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
+  } else if (alarmSoundMode == 5) {
+    triggerSound(SND_HOURLY_CHIME, 1250);
+  } else {
+    triggerSound(SND_NOTIFY_RING, 1050);
+  }
+}
+
+void triggerAlarmRing(bool isTest) {
+  unsigned long now = millis();
+  if (!isTest) {
+    struct tm ti;
+    if (getFastLocalTime(ti)) lastAlarmDay = ti.tm_yday;
+    if (!alarmRepeatDaily) {
+      alarmEnabled = false;
+      preferences.begin("mac-pet", false);
+      preferences.putBool("alarm_en", false);
+      preferences.end();
+    }
+  }
+  alarmSnoozeActive = false;
+  alarmRinging = true;
+  alarmStartMs = now;
+  manualSleepOff = false;
+  oledAutoAway = false;
+  if (oledIsOff) setOledPower(true);
+  lastInteractionTime = now;
+  isPickedUp = false;
+  pickupChillMode = false;
+  isFallenSide = false;
+  display.invertDisplay(false);
+  currentMood = MOOD_ALARM;
+  nextMood = MOOD_ALARM;
+  isTransitioning = false;
+  isBlinking = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = ALARM_MAX_RING_MS;
+  startAlarmSoundBurst(now);
+}
+
+void snoozeAlarm() {
+  unsigned long now = millis();
+  alarmRinging = false;
+  alarmSnoozeActive = true;
+  alarmSnoozeEndMs = now + ALARM_SNOOZE_MS;
+  stopAudioStudio();
+  lastInteractionTime = now;
+  forceMood(MOOD_SLEEPY);
+  triggerSound(SND_SIGH, 580);
+}
+
+void stopAlarm() {
+  unsigned long now = millis();
+  alarmRinging = false;
+  alarmSnoozeActive = false;
+  stopAudioStudio();
+  lastInteractionTime = now;
+  forceMood(MOOD_HAPPY);
+  triggerSound(SND_VOICE_GREET, 560);
+}
+
+unsigned long getTalkIntervalMs() {
+  switch (talkLevel) {
+    case 1: return 90000UL; // Introverso (~90s)
+    case 2: return 30000UL; // Loquace (~30s, default)
+    case 3: return 15000UL; // Chiacchierone (~15s)
+    case 4: return 7000UL;  // Logorroico (~7s)
+    default: return 0UL;    // Silenzioso (disattivo)
+  }
+}
+
+void triggerRandomChatter() {
+  if (!audioReady || savedVolume <= 0) return;
+  if (petHappiness < 42 && random(100) < 55) {
+    SoundEffect lowPool[] = {SND_VOICE_GRUMBLE, SND_SIGH, SND_VOICE_THINK, SND_CHATTER_CURIOUS};
+    triggerSound(lowPool[random(4)], random(520, 820));
+    return;
+  }
+  SoundEffect pool[] = {
+    SND_CHATTER_HAPPY, SND_CHATTER_CURIOUS, SND_VOICE_GREET, SND_VOICE_SING,
+    SND_VOICE_BABBLE, SND_VOICE_EXCITED, SND_VOICE_AFFECTION, SND_VOICE_THINK,
+    SND_VOICE_WHISTLE, SND_GIGGLE
+  };
+  SoundEffect pick = pool[random(10)];
+  uint16_t dur = 580;
+  if (pick == SND_VOICE_BABBLE)      dur = random(820, 1150);
+  else if (pick == SND_VOICE_SING)   dur = random(900, 1250);
+  else if (pick == SND_VOICE_THINK)  dur = random(650, 900);
+  else if (pick == SND_VOICE_WHISTLE) dur = random(550, 780);
+  else if (pick == SND_VOICE_EXCITED) dur = random(580, 780);
+  else if (pick == SND_VOICE_AFFECTION) dur = random(650, 880);
+  else if (pick == SND_VOICE_GREET)  dur = random(520, 720);
+  else if (pick == SND_GIGGLE)       dur = random(550, 720);
+  else                               dur = random(420, 650);
+  triggerSound(pick, dur);
+}
+
+void audioTask(void *pvParameters) {
+  const int chunkSamples = 512; // 32 ms a 16 kHz -> zero underrun DMA anche durante OLED 60 FPS / WiFi / BLE!
+  const float INV_SR = 1.0f / (float)SAMPLE_RATE;
+  static int16_t stereoBuf[chunkSamples * 2]; // L + R identici per MAX98357A
+  static int16_t echoBuf[2048];               // 128 ms di micro-eco/riverbero caldo (4 KB RAM)
+  memset(echoBuf, 0, sizeof(echoBuf));
+  uint16_t echoIdx = 0;
+  int32_t lpStateQ15 = 0;
+
+  enum AudioMode curMode = AMODE_SFX;
+  enum SoundEffect curSound = SND_NONE;
+  uint32_t soundSampleIndex = 0;
+  uint32_t soundTotalSamples = 1;
+  float invTotalSamples = 1.0f;
+  float phase1 = 0.0f, phase2 = 0.0f, phase3 = 0.0f, phase4 = 0.0f;
+  uint32_t rngState = 0x1984A55AUL;
+  uint32_t soundSeed = 1;
+  uint8_t silenceFlush = 4; // Pulizia iniziale DMA I2S
+
+  // Stato Jukebox 4 voci (aritmetica intera 32-bit ultra-veloce: zero float nel loop + zero scatti sulle note tenute!)
+  int8_t jbTrackId = 0;
+  uint8_t jbStep = 0;
+  uint8_t jbLoop = 0;
+  uint32_t jbSampleInStep = 0;
+  uint32_t jbStepSamples = 2000;
+  uint32_t jbPhL = 0, jbPhH = 0, jbPhB = 0, jbPhK = 0;
+  uint32_t jbIncL = 0, jbIncH = 0, jbIncB = 0;
+  int32_t jbEnvL = 0, jbEnvH = 0, jbEnvB = 0; // Q15 (0..32767)
+  int32_t jbAtkL = 0;                         // Rampa morbida anti-click 2 ms
+  uint8_t jbDrumType = 0;
+
+  // Stato Theremin 6-DOF
+  float thCurHz = 523.25f;
+  float thEnv = 0.0f;
+  float thVibPhase = 0.0f;
+
+  auto hzToPhaseInc = [&](float hz) -> uint32_t {
+    if (hz < 20.0f) return 0UL;
+    return (uint32_t)(hz * (4294967296.0f / (float)SAMPLE_RATE));
+  };
+
+  auto loadJukeboxStep = [&]() {
+    const JukeboxTrack &tr = jukeboxTracks[jbTrackId];
+    uint8_t nL = tr.lead[jbStep];
+    uint8_t nH = tr.harm[jbStep];
+    uint8_t nB = tr.bass[jbStep];
+    jbDrumType = tr.drum[jbStep];
+    // Nota 0 = pausa morbida; 255 = TIENI NOTA fluida senza click/reset!; 48..96 = nuova nota
+    if (nL == 0) { jbIncL = 0; jbEnvL = 0; }
+    else if (nL != 255) { jbIncL = hzToPhaseInc(midiToHzFast(nL)); jbEnvL = 32767; jbAtkL = 0; }
+    if (nH == 0) { jbIncH = 0; jbEnvH = 0; }
+    else if (nH != 255) { jbIncH = hzToPhaseInc(midiToHzFast(nH)); jbEnvH = 32767; }
+    if (nB == 0) { jbIncB = 0; jbEnvB = 0; }
+    else if (nB != 255) { jbIncB = hzToPhaseInc(midiToHzFast(nB)); jbEnvB = 32767; }
+    jbPhK = 0;
+    jbSampleInStep = 0;
+  };
+
+  for (;;) {
+    // 1. Controlla richieste di cambio modalità (Stop / Theremin / Voce / Jukebox / SFX)
+    if (jukeboxStopReq) {
+      jukeboxStopReq = false;
+      if (curMode == AMODE_JUKEBOX) {
+        curMode = AMODE_SFX;
+        curSound = SND_NONE;
+        jukeboxPlaying = false;
+        activeAudioMode = AMODE_SFX;
+        silenceFlush = 4;
+      }
+    }
+
+    if (thereminActive) {
+      if (curMode != AMODE_THEREMIN) {
+        curMode = AMODE_THEREMIN;
+        activeAudioMode = AMODE_THEREMIN;
+        curSound = SND_NONE;
+        hasPendingSound = false;
+        thCurHz = thereminTargetHz;
+        thEnv = 0.0f;
+        silenceFlush = 0;
+      }
+    } else if (curMode == AMODE_THEREMIN) {
+      curMode = AMODE_SFX;
+      activeAudioMode = AMODE_SFX;
+      curSound = SND_NONE;
+      silenceFlush = 4;
+    }
+
+    if (jukeboxPendingId >= 0) {
+      portENTER_CRITICAL(&audioStudioMux);
+      jbTrackId = jukeboxPendingId;
+      jukeboxPendingId = -1;
+      portEXIT_CRITICAL(&audioStudioMux);
+      if (jbTrackId >= 0 && jbTrackId < JUKEBOX_COUNT) {
+        curMode = AMODE_JUKEBOX;
+        activeAudioMode = AMODE_JUKEBOX;
+        curSound = SND_NONE;
+        hasPendingSound = false;
+        jbStep = 0;
+        jbLoop = 0;
+        const JukeboxTrack &tr = jukeboxTracks[jbTrackId];
+        jbStepSamples = max<uint32_t>(800UL, ((uint32_t)SAMPLE_RATE * 30UL) / max<uint16_t>(60, tr.bpm));
+        jbPhL = jbPhH = jbPhB = jbPhK = 0;
+        jbEnvL = jbEnvH = jbEnvB = 0;
+        loadJukeboxStep();
+        silenceFlush = 0;
+      }
+    } else if (hasPendingSound && curMode != AMODE_THEREMIN) {
+      hasPendingSound = false;
+      curMode = AMODE_SFX;
+      activeAudioMode = AMODE_SFX;
+      jukeboxPlaying = false;
+      curSound = pendingSoundType;
+      soundSampleIndex = 0;
+      soundTotalSamples = ((uint32_t)SAMPLE_RATE * pendingSoundDurMs) / 1000UL;
+      if (soundTotalSamples < 1) soundTotalSamples = 1;
+      invTotalSamples = 1.0f / (float)soundTotalSamples;
+      phase1 = phase2 = phase3 = phase4 = 0.0f;
+      silenceFlush = 0;
+      rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
+      soundSeed = rngState;
+    }
+
+    bool isIdle = (curMode == AMODE_SFX && curSound == SND_NONE);
+    if (isIdle) {
+      audioVizLevel = 0;
+      for (int b = 0; b < 7; b++) audioVizBands[b] = 0;
+      if (silenceFlush > 0) {
+        if (silenceFlush == 3) {
+          memset(echoBuf, 0, sizeof(echoBuf));
+          lpStateQ15 = 0;
+        }
+        memset(stereoBuf, 0, sizeof(stereoBuf));
+        if (i2s.write((uint8_t*)stereoBuf, sizeof(stereoBuf)) == 0) {
+          vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        silenceFlush--;
+      } else {
+        // Dorme a 0% CPU finché triggerSound / Jukebox / Speech / Theremin non svegliano il task in <1 ms
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+      }
+      continue;
+    }
+
+    int32_t volQ15 = (constrain(savedVolume, 0, 100) * 96); // ~9600 a 100%
+    if (alarmRinging && savedVolume > 0 && savedVolume < 75) {
+      volQ15 = 75 * 96; // La sveglia suona sempre ben udibile (bypassa eventuale volume basso o notte!)
+    } else if (!alarmRinging && nightModeEnabled && cachedNightAudio && curMode == AMODE_SFX && curSound != SND_POMODORO_DONE) {
+      volQ15 = (volQ15 * 30) / 100; // Volume soffuso notturno se svegliato
+    }
+    float pitch = myVoicePitch;
+
+    // Parametri Master DSP in interi Q8 (0..256) -> 10x più veloce su ESP32-C3 senza FPU!
+    int32_t lpAlphaQ8 = 160; // ~0.62
+    int32_t echoMixQ8 = 36;  // ~0.14
+    int32_t echoFbQ8  = 60;  // ~0.23
+    if (curMode == AMODE_JUKEBOX) {
+      lpAlphaQ8 = 136; echoMixQ8 = 54; echoFbQ8 = 70;
+    } else if (curMode == AMODE_THEREMIN) {
+      lpAlphaQ8 = 60 + (int32_t)(thereminBright * 145.0f); echoMixQ8 = 66; echoFbQ8 = 84;
+    } else if (curSound == SND_HOURLY_CHIME || curSound == SND_MAC_CHIME || curSound == SND_SYNTH_NOTE || curSound == SND_BTTF || curSound == SND_STRANGER) {
+      lpAlphaQ8 = 152; echoMixQ8 = 64; echoFbQ8 = 82;
+    } else if (curSound == SND_KNOCK || curSound == SND_GLASS_CRACK || curSound == SND_WHIP || curSound == SND_SNEEZE) {
+      lpAlphaQ8 = 230; echoMixQ8 = 12; echoFbQ8 = 22;
+    }
+
+    uint32_t chunkEnergy = 0;
+
+    for (int i = 0; i < chunkSamples; i++) {
+      int32_t sampleQ15 = 0;
+
+      if (curMode == AMODE_JUKEBOX) {
+        // === MOTORE JUKEBOX CHIPTUNE POLIFONICO 4 VOCI IN INTERI 32-BIT (ZERO SCATTI!) ===
+        if (jbSampleInStep >= jbStepSamples) {
+          const JukeboxTrack &tr = jukeboxTracks[jbTrackId];
+          jbStep++;
+          if (jbStep >= tr.steps) {
+            jbStep = 0;
+            jbLoop++;
+            if (jbLoop >= tr.loops) {
+              curMode = AMODE_SFX;
+              activeAudioMode = AMODE_SFX;
+              jukeboxPlaying = false;
+              silenceFlush = 4;
+              stereoBuf[i * 2] = 0;
+              stereoBuf[i * 2 + 1] = 0;
+              continue;
+            }
+          }
+          loadJukeboxStep();
+        }
+
+        int32_t mix = 0;
+        // 1. Lead (Pulse 30% + Seno morbido con attack anti-click 2ms e decay continuo senza scatti!)
+        if (jbIncL > 0 && jbEnvL > 64) {
+          jbPhL += jbIncL;
+          if (jbAtkL < 32767) { jbAtkL += 960; if (jbAtkL > 32767) jbAtkL = 32767; }
+          int32_t pw = ((jbPhL >> 24) < 76) ? 19000 : -19000;
+          int32_t sn = sinTable[jbPhL >> 24];
+          int32_t wave = (pw + sn) >> 1;
+          int32_t env = (jbEnvL * jbAtkL) >> 15;
+          mix += (wave * env) >> 17; // ~0.35 max
+          if ((jbSampleInStep & 7) == 0 && jbEnvL > 9500) jbEnvL -= 18; // Decay morbido e naturale
+        }
+        // 2. Armonia (Triangolo + Seno caldi)
+        if (jbIncH > 0 && jbEnvH > 64) {
+          jbPhH += jbIncH;
+          uint8_t p8 = (uint8_t)(jbPhH >> 24);
+          int32_t tri = (p8 < 128) ? ((int32_t)p8 * 512 - 32768) : (32767 - ((int32_t)(p8 - 128) * 512));
+          int32_t wave = (tri + sinTable[p8]) >> 1;
+          mix += ((wave * jbEnvH) >> 15) * 24 >> 7; // ~0.19 max
+          if ((jbSampleInStep & 7) == 0 && jbEnvH > 7000) jbEnvH -= 26;
+        }
+        // 3. Basso (Fondamentale + 2ª armonica per corpo perfetto sul mini-speaker!)
+        if (jbIncB > 0 && jbEnvB > 64) {
+          jbPhB += jbIncB;
+          int32_t s1 = sinTable[jbPhB >> 24];
+          int32_t s2 = sinTable[(jbPhB >> 23) & 255];
+          int32_t wave = (s1 * 3 + s2 * 2) / 5;
+          mix += ((wave * jbEnvB) >> 15) * 32 >> 7; // ~0.25 max
+          if ((jbSampleInStep & 7) == 0 && jbEnvB > 6000) jbEnvB -= 32;
+        }
+        // 4. Percussioni (Kick / Snare / Hi-Hat in interi puri!)
+        if (jbDrumType > 0) {
+          if ((jbDrumType == 1 || jbDrumType == 4) && jbSampleInStep < 1280) {
+            uint32_t kEnv = 1280 - jbSampleInStep;
+            jbPhK += 16000000UL + (kEnv * 28000UL); // Sweep 195 -> 60 Hz
+            mix += ((int32_t)sinTable[jbPhK >> 24] * (int32_t)kEnv) / 3600;
+          }
+          if (jbDrumType == 2 && jbSampleInStep < 1350) {
+            rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
+            int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
+            int32_t sEnv = 1350 - (int32_t)jbSampleInStep;
+            mix += (nz * sEnv) / 4800;
+          }
+          if ((jbDrumType == 3 || jbDrumType == 4) && jbSampleInStep < 380) {
+            rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
+            int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
+            int32_t hEnv = 380 - (int32_t)jbSampleInStep;
+            mix += (nz * hEnv) / 2600;
+          }
+        }
+        sampleQ15 = mix;
+        jbSampleInStep++;
+      } else if (curMode == AMODE_THEREMIN) {
+        // === MOTORE THEREMIN 6-DOF CONTROLLATO DAL GIROSCOPIO ===
+        float targetEnv = thereminMuted ? 0.0f : 1.0f;
+        thEnv += (targetEnv - thEnv) * 0.0045f;
+        thCurHz += (thereminTargetHz - thCurHz) * 0.0038f;
+        thVibPhase += (5.2f + thereminVibDepth * 28.0f) * INV_SR;
+        if (thVibPhase >= 1.0f) thVibPhase -= 1.0f;
+        float vibHz = thCurHz * (1.0f + fastSinTurns(thVibPhase) * thereminVibDepth);
+        phase1 += vibHz * INV_SR;
+        phase2 += (vibHz * 2.0f) * INV_SR;
+        phase3 += (vibHz * 3.0f) * INV_SR;
+        float br = thereminBright;
+        float thOut = (fastSinTurns(phase1) * 0.55f + fastSinTurns(phase2) * (0.14f + br * 0.24f) + fastSinTurns(phase3) * (br * 0.14f)) * thEnv * 0.78f;
+        sampleQ15 = (int32_t)(thOut * 32767.0f);
+      } else {
+        // === MOTORE EFFETTI SONORI (54 EFFETTI SFX) ===
+        if (soundSampleIndex >= soundTotalSamples) {
+          stereoBuf[i * 2] = 0;
+          stereoBuf[i * 2 + 1] = 0;
+          if (curSound != SND_NONE) {
+            curSound = SND_NONE;
+            if (!hasPendingSound) activeSound = SND_NONE;
+            silenceFlush = 4;
+          }
+          continue;
+        }
+
+        float t = (float)soundSampleIndex * INV_SR;
+        float progress = (float)soundSampleIndex * invTotalSamples;
+        float env = (1.0f - progress);
+        float sample = 0.0f;
+
+        switch (curSound) {
+        case SND_MAC_CHIME: {
+          // Classico accordo Macintosh Startup Chime (Fa Maggiore brillante F4/A4/C5 + ottave F5/A5/C6 per mini-speaker!)
+          float attack = (t * 45.0f < 1.0f) ? (t * 45.0f) : 1.0f;
+          float decay = (progress < 0.25f) ? 1.0f : (1.0f - (progress - 0.25f) * 1.3333f);
+          if (decay < 0.0f) decay = 0.0f;
+          float chimeEnv = attack * decay * (0.45f + 0.55f * decay);
+          phase1 += 349.23f * INV_SR; // F4 (e 2x = F5 698 Hz)
+          phase2 += 440.00f * INV_SR; // A4 (e 2x = A5 880 Hz)
+          phase3 += 523.25f * INV_SR; // C5 (e 2x = C6 1046 Hz)
+          float lowChord  = fastSinTurns(phase1) * 0.22f + fastSinTurns(phase2) * 0.20f + fastSinTurns(phase3) * 0.22f;
+          float highChord = fastSinTurns(phase1 * 2.0f) * 0.20f + fastSinTurns(phase2 * 2.0f) * 0.16f + fastSinTurns(phase3 * 2.0f) * 0.18f;
+          sample = (lowChord + highChord * (0.55f + 0.45f * env)) * chimeEnv * 0.90f;
+          break;
+        }
+        case SND_SAD_MAC: {
+          float freq = 330.0f;
+          if (progress > 0.75f)      freq = 196.0f;
+          else if (progress > 0.50f) freq = 246.94f;
+          else if (progress > 0.25f) freq = 293.66f;
+          phase1 += freq * INV_SR;
+          sample = (fastFracPos(phase1) > 0.5f ? 0.35f : -0.35f) * env;
+          break;
+        }
+        case SND_HAPPY_TRILL: {
+          float freq = (650.0f + fastSinTurns(t * 7.16f) * 280.0f + progress * 350.0f) * pitch;
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.45f * env;
+          break;
+        }
+        case SND_PURR: {
+          // Fusa morbide con armoniche udibili su mini-speaker (220/330/440 Hz + leggero soffio a 26 Hz)
+          float mod = 0.35f + 0.65f * (0.5f + 0.5f * fastSinTurns(t * 26.0f));
+          float noise = audioFastNoise(rngState);
+          phase1 += (220.0f * pitch) * INV_SR;
+          phase2 += (330.0f * pitch) * INV_SR;
+          phase3 += (440.0f * pitch) * INV_SR;
+          sample = (fastSinTurns(phase1) * 0.28f + fastSinTurns(phase2) * 0.24f + fastSinTurns(phase3) * 0.16f + noise * 0.14f) * mod * 0.72f;
+          break;
+        }
+        case SND_DIZZY: {
+          float freq = 420.0f + fastSinTurns(t * 4.46f) * 220.0f;
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.4f * env;
+          break;
+        }
+        case SND_GLASS_CRACK: {
+          float noise = audioFastNoise(rngState);
+          float burst = (fastFracPos(t * 16.6667f) < 0.417f) ? 1.0f : 0.15f;
+          sample = noise * burst * env * 0.7f;
+          break;
+        }
+        case SND_LASER_SABER: {
+          float freq = 95.0f + fastSinTurns(t * 2.86f) * 8.0f;
+          phase1 += freq * INV_SR;
+          float saw = fastFracPos(phase1) * 2.0f - 1.0f;
+          sample = saw * 0.38f * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_BOMB_EXPLODE: {
+          float noise = audioFastNoise(rngState);
+          phase1 += (75.0f * (1.0f - progress * 0.6f)) * INV_SR;
+          sample = (noise * 0.6f + fastSinTurns(phase1) * 0.4f) * env * 0.8f;
+          break;
+        }
+        case SND_CRT_OFF: {
+          float freq = 4500.0f * (1.0f - progress * 0.85f);
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.35f * env;
+          break;
+        }
+        case SND_GLITCH: {
+          float freq = 120.0f + ((int)(t * 30.0f) % 7) * 190.0f;
+          phase1 += freq * INV_SR;
+          sample = (fastFracPos(phase1) > 0.5f ? 0.4f : -0.4f) * env;
+          break;
+        }
+        case SND_SURPRISE: {
+          float freq = (360.0f + progress * 900.0f) * pitch;
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.45f * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_SNEEZE: {
+          float noise = audioFastNoise(rngState);
+          float attack = (t * 35.0f < 1.0f) ? (t * 35.0f) : 1.0f;
+          phase1 += ((600.0f - progress * 350.0f) * pitch) * INV_SR;
+          sample = (noise * 0.70f + fastSinTurns(phase1) * 0.30f) * attack * env * 0.75f;
+          break;
+        }
+        case SND_YAWN: {
+          float freq = (520.0f - progress * 290.0f + fastSinTurns(t * 3.18f) * 16.0f) * pitch;
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.34f * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_VADER_BREATH: {
+          float cycNorm = fastFracPos(t * 0.66667f); // ciclo 1.5s -> 0..1
+          float noise = audioFastNoise(rngState);
+          if (cycNorm < 0.433f) {
+            float bEnv = fastSinTurns((cycNorm * 2.3077f) * 0.5f);
+            phase1 += 130.0f * INV_SR;
+            sample = (noise * 0.45f + fastSinTurns(phase1) * 0.25f) * bEnv * 0.45f;
+          } else if (cycNorm > 0.50f && cycNorm < 0.933f) {
+            float bEnv = fastSinTurns(((cycNorm - 0.50f) * 2.3077f) * 0.5f);
+            phase1 += 95.0f * INV_SR;
+            sample = (noise * 0.50f + fastSinTurns(phase1) * 0.22f) * bEnv * 0.40f;
+          }
+          break;
+        }
+        case SND_JAWS: {
+          // Contrabbasso Jaws ottimizzato per mini-speaker (armoniche 165/330/495 Hz + dente di sega caldo!)
+          float beatRate = 1.82f + progress * 1.4f;
+          float pos = t * beatRate;
+          int noteIdx = (int)pos;
+          float inNote = pos - (float)noteIdx;
+          float baseFreq = (noteIdx & 1) ? 174.61f : 164.81f; // F3 / E3 (udibile + armoniche 2x/3x)
+          phase1 += baseFreq * INV_SR;
+          phase2 += (baseFreq * 2.0f) * INV_SR;
+          phase3 += (baseFreq * 3.0f) * INV_SR;
+          float saw = fastFracPos(phase1) * 2.0f - 1.0f;
+          float noteEnv = (inNote < 0.74f) ? fastSinTurns((inNote * 1.3514f) * 0.5f) : 0.0f;
+          sample = (saw * 0.30f + fastSinTurns(phase2) * 0.32f + fastSinTurns(phase3) * 0.22f) * noteEnv * 0.80f;
+          break;
+        }
+        case SND_PING: {
+          phase1 += 880.0f * INV_SR;
+          sample = (fastFracPos(phase1) > 0.5f ? 0.32f : -0.32f) * env;
+          break;
+        }
+        case SND_PONG: {
+          phase1 += 660.0f * INV_SR;
+          sample = (fastFracPos(phase1) > 0.5f ? 0.32f : -0.32f) * env;
+          break;
+        }
+        case SND_SHIVER: {
+          float burst = (fastFracPos(t * 15.3846f) < 0.5f) ? 1.0f : 0.0f;
+          phase1 += (310.0f + fastSinTurns(t * 14.32f) * 60.0f) * INV_SR;
+          sample = fastSinTurns(phase1) * burst * 0.28f * env;
+          break;
+        }
+        case SND_POMODORO_DONE: {
+          float freq = 523.25f;
+          if (progress > 0.75f)      freq = 1046.50f;
+          else if (progress > 0.50f) freq = 783.99f;
+          else if (progress > 0.25f) freq = 659.25f;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 1.5f) * INV_SR;
+          float noteP = fastFracPos(progress * 4.0f);
+          float noteEnv = (1.0f - noteP * 0.75f);
+          sample = (fastSinTurns(phase1) * 0.45f + fastSinTurns(phase2) * 0.15f) * noteEnv;
+          break;
+        }
+        case SND_EMO_BEAT: {
+          static const float melody[] = {523.25f, 659.25f, 783.99f, 659.25f, 880.00f, 783.99f, 659.25f, 587.33f};
+          float pos = t * 5.5556f; // 1 / 0.18s
+          int step = ((int)pos) & 7;
+          float stepPos = pos - (float)((int)pos);
+          phase1 += melody[step] * INV_SR;
+          phase2 += (110.0f * (1.0f - stepPos * 0.55f)) * INV_SR;
+          float lead = (fastFracPos(phase1) > 0.5f ? 0.22f : -0.22f) * (1.0f - stepPos * 0.7f);
+          float kick = ((step & 1) == 0) ? (fastSinTurns(phase2) * 0.35f * (1.0f - stepPos)) : 0.0f;
+          sample = (lead + kick) * (1.0f - progress * 0.25f);
+          break;
+        }
+        case SND_ARCADE: {
+          static const float notes[] = {440.0f, 554.37f, 659.25f, 880.0f, 659.25f, 1108.7f};
+          int step = (int)(progress * 6.0f);
+          if (step > 5) step = 5;
+          phase1 += notes[step] * INV_SR;
+          sample = (fastFracPos(phase1) > 0.5f ? 0.30f : -0.30f) * env;
+          break;
+        }
+        case SND_MAGIC: {
+          float freq = 520.0f + progress * 1080.0f + fastSinTurns(t * 8.75f) * 90.0f;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 1.5f) * INV_SR;
+          sample = (fastSinTurns(phase1) * 0.38f + fastSinTurns(phase2) * 0.20f) * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_ANGRY: {
+          float freq = (105.0f - progress * 28.0f + fastSinTurns(t * 5.09f) * 10.0f) * pitch;
+          phase1 += freq * INV_SR;
+          float saw = fastFracPos(phase1) * 2.0f - 1.0f;
+          sample = saw * 0.42f * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_SHY: {
+          float freq = ((progress < 0.45f) ? (620.0f - progress * 240.0f) : (520.0f + (progress - 0.45f) * 320.0f)) * pitch;
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.30f * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_DICE_ROLL: {
+          if (progress < 0.80f) {
+            float tickRate = 18.0f - progress * 10.0f;
+            float pos = t * tickRate;
+            int idx = (int)pos;
+            float p = pos - (float)idx;
+            float freq = 480.0f + (idx & 3) * 140.0f;
+            phase1 += freq * INV_SR;
+            sample = (p < 0.35f) ? (fastSinTurns(phase1) * 0.36f * (1.0f - p * 2.857f)) : 0.0f;
+          } else {
+            phase1 += 1046.5f * INV_SR;
+            sample = fastSinTurns(phase1) * 0.42f * (1.0f - (progress - 0.80f) * 5.0f);
+          }
+          break;
+        }
+        case SND_BONK: {
+          // Impatto "BONK!" pieno + boing elastico ben udibile su mini-speaker (260..540 Hz + armonica 2x)
+          if (progress < 0.26f) {
+            float p = progress * 3.8462f;
+            float noise = audioFastNoise(rngState);
+            float freq = 380.0f - p * 180.0f;
+            phase1 += freq * INV_SR;
+            phase2 += (freq * 2.0f) * INV_SR;
+            sample = (fastSinTurns(phase1) * 0.48f + fastSinTurns(phase2) * 0.26f + noise * 0.36f * (1.0f - p)) * 0.88f;
+          } else {
+            float p = (progress - 0.26f) * 1.3514f;
+            float freq = 270.0f + fastSinTurns(p * 0.5f) * 280.0f + fastSinTurns(t * 22.0f) * 35.0f;
+            phase1 += freq * INV_SR;
+            phase2 += (freq * 2.0f) * INV_SR;
+            sample = (fastSinTurns(phase1) * 0.46f + fastSinTurns(phase2) * 0.18f) * (1.0f - p);
+          }
+          break;
+        }
+        case SND_CHATTER_HAPPY: {
+          // Frase robotica allegra stile EMO/R2-D2: 4 sillabe con melodia che cambia ogni volta!
+          static const float baseNotes[8] = {520.0f, 660.0f, 780.0f, 880.0f, 620.0f, 960.0f, 720.0f, 1040.0f};
+          float sylPos = progress * 4.0f;
+          int syl = (int)sylPos;
+          if (syl > 3) syl = 3;
+          float inSyl = sylPos - (float)syl;
+          uint8_t idx = ((soundSeed >> (syl * 3)) + syl * 3) & 7;
+          float slide = ((soundSeed >> (syl + 12)) & 1) ? (inSyl * 220.0f) : (-inSyl * 140.0f);
+          float freq = (baseNotes[idx] + slide + fastSinTurns(t * 14.0f) * 28.0f) * pitch;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          float sEnv = (inSyl < 0.80f) ? fastSinTurns((inSyl * 1.25f) * 0.5f) : 0.0f;
+          sample = (fastSinTurns(phase1) * 0.42f + fastSinTurns(phase2) * 0.14f) * sEnv;
+          break;
+        }
+        case SND_CHATTER_CURIOUS: {
+          // Versetto curioso/interrogativo verso l'alto ("mhm-bii?")
+          float variant = ((soundSeed & 3) * 45.0f);
+          float freq;
+          float sEnv;
+          if (progress < 0.38f) {
+            float p = progress * 2.6316f;
+            freq = (390.0f + variant - p * 40.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f) * 0.85f;
+          } else if (progress < 0.48f) {
+            freq = 400.0f;
+            sEnv = 0.0f;
+          } else {
+            float p = (progress - 0.48f) * 1.923f;
+            freq = (460.0f + variant + p * 460.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          }
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.40f * sEnv;
+          break;
+        }
+        case SND_GIGGLE: {
+          // Risatina frizzante di 5 note saltellanti ("hi-hi-hi-hi-hii!")
+          float sylPos = progress * 5.0f;
+          int syl = (int)sylPos;
+          if (syl > 4) syl = 4;
+          float inSyl = sylPos - (float)syl;
+          float baseF = 740.0f + (float)((soundSeed + syl * 2) & 3) * 110.0f + syl * 45.0f;
+          float freq = (baseF + fastSinTurns(inSyl * 0.5f) * 190.0f) * pitch;
+          phase1 += freq * INV_SR;
+          float sEnv = (inSyl < 0.72f) ? fastSinTurns((inSyl * 1.3889f) * 0.5f) : 0.0f;
+          sample = fastSinTurns(phase1) * 0.40f * sEnv;
+          break;
+        }
+        case SND_SIGH: {
+          // Sospiro morbido discendente (aria chiara + tono udibile 460 -> 260 Hz + armonica 2x)
+          float noise = audioFastNoise(rngState);
+          float freq = (460.0f - progress * 200.0f) * pitch;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          float sEnv = fastSinTurns(progress * 0.5f);
+          sample = (fastSinTurns(phase1) * 0.32f + fastSinTurns(phase2) * 0.14f + noise * 0.26f) * sEnv;
+          break;
+        }
+        case SND_HMM: {
+          // "Hmmm..." dubbioso/sospettoso ben udibile (360 -> 470 Hz + armonica 2x)
+          float freq = (360.0f - fastSinTurns(progress * 0.5f) * 45.0f + progress * 120.0f) * pitch;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          float sEnv = fastSinTurns(progress * 0.5f);
+          sample = (fastSinTurns(phase1) * 0.40f + fastSinTurns(phase2) * 0.20f) * sEnv;
+          break;
+        }
+        case SND_BUZZ: {
+          // Ronzio realistico della mosca che si avvicina e si allontana
+          float swoop = 0.45f + 0.55f * fastSinTurns(t * 2.4f);
+          float freq = 185.0f + fastSinTurns(t * 3.7f) * 38.0f;
+          phase1 += freq * INV_SR;
+          float saw = fastFracPos(phase1) * 2.0f - 1.0f;
+          sample = saw * 0.24f * swoop * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_BOING: {
+          // Boing elastico cartoon per MOOD_DERP
+          float freq = (210.0f + progress * 340.0f + fastSinTurns(t * 14.0f) * 140.0f * env) * pitch;
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.44f * env;
+          break;
+        }
+        case SND_MATRIX: {
+          // Cascata digitale di micro-blip cyber veloci
+          int step = (int)(t * 22.0f);
+          float inStep = fastFracPos(t * 22.0f);
+          uint32_t h = (step * 2654435761UL) ^ soundSeed;
+          float freq = 600.0f + (float)((h >> 8) & 15) * 145.0f;
+          phase1 += freq * INV_SR;
+          float sEnv = (inStep < 0.45f) ? (1.0f - inStep * 2.22f) : 0.0f;
+          sample = (fastFracPos(phase1) > 0.5f ? 0.24f : -0.24f) * sEnv * env;
+          break;
+        }
+        case SND_SCAN: {
+          // Scanner/radar sci-fi che oscilla su e giù (Ciclope)
+          float freq = 340.0f + fastSinTurns(t * 1.4f) * 240.0f;
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.34f * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_HYPER: {
+          // Scarica super veloce di bip iperattivi (Caffeina!)
+          float pos = t * 18.0f;
+          int step = (int)pos;
+          float inStep = pos - (float)step;
+          float freq = (680.0f + ((step * 5 + (soundSeed & 3)) & 7) * 135.0f) * pitch;
+          phase1 += freq * INV_SR;
+          float sEnv = (inStep < 0.65f) ? 1.0f : 0.0f;
+          sample = fastSinTurns(phase1) * 0.34f * sEnv * (1.0f - progress * 0.3f);
+          break;
+        }
+        case SND_WHIP: {
+          // Sibilo crescente + schiocco secco della frusta di Indiana Jones!
+          if (progress < 0.72f) {
+            float p = progress * 1.3889f;
+            float freq = 320.0f + p * p * 1850.0f;
+            phase1 += freq * INV_SR;
+            sample = fastSinTurns(phase1) * 0.34f * p;
+          } else {
+            float p = (progress - 0.72f) * 3.5714f;
+            float noise = audioFastNoise(rngState);
+            sample = noise * 0.85f * (1.0f - p) * (1.0f - p);
+          }
+          break;
+        }
+        case SND_RUMBLE: {
+          // Rombo profondo del masso che rotola sempre più vicino
+          float noise = audioFastNoise(rngState);
+          float thump = 0.55f + 0.45f * fastSinTurns(t * 5.2f);
+          phase1 += (68.0f + progress * 24.0f) * INV_SR;
+          sample = (fastSinTurns(phase1) * 0.50f + noise * 0.35f) * thump * fastSinTurns(progress * 0.5f) * 0.70f;
+          break;
+        }
+        case SND_STRANGER: {
+          // Arpeggio synth anni '80 stile Stranger Things (C-E-G-B-C-B-G-E)
+          static const float arp[8] = {130.81f, 164.81f, 196.00f, 246.94f, 261.63f, 246.94f, 196.00f, 164.81f};
+          float pos = t * 6.5f;
+          int step = ((int)pos) & 7;
+          float inStep = pos - (float)((int)pos);
+          phase1 += arp[step] * INV_SR;
+          phase2 += (arp[step] * 2.0f) * INV_SR;
+          float saw = (fastFracPos(phase1) * 2.0f - 1.0f) * 0.22f + fastSinTurns(phase2) * 0.24f;
+          float sEnv = 1.0f - inStep * 0.55f;
+          sample = saw * sEnv * fastSinTurns(progress * 0.5f);
+          break;
+        }
+        case SND_MUNCH: {
+          // 3 croccanti morsi ("crunch-crunch-crunch") / sorsata caffè
+          float pos = progress * 3.0f;
+          float inBite = pos - (float)((int)pos);
+          if (inBite < 0.45f) {
+            float p = inBite * 2.222f;
+            float noise = audioFastNoise(rngState);
+            float freq = (320.0f + p * 260.0f) * pitch;
+            phase1 += freq * INV_SR;
+            sample = (noise * 0.55f + fastSinTurns(phase1) * 0.25f) * fastSinTurns(p * 0.5f) * 0.60f;
+          }
+          break;
+        }
+        case SND_VOICE_GREET: {
+          // Saluto caldo a due sillabe ("Ciao-ciaooo!" / "Hii-yaa!")
+          float shift = (float)(soundSeed & 3) * 35.0f;
+          float freq = 520.0f;
+          float sEnv = 0.0f;
+          if (progress < 0.36f) {
+            float p = progress * 2.7778f;
+            freq = (540.0f + shift + p * 280.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          } else if (progress > 0.44f) {
+            float p = (progress - 0.44f) * 1.7857f;
+            freq = (660.0f + shift + fastSinTurns(p * 0.5f) * 260.0f + fastSinTurns(t * 16.0f) * 22.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          }
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          sample = (fastSinTurns(phase1) * 0.42f + fastSinTurns(phase2) * 0.14f) * sEnv;
+          break;
+        }
+        case SND_VOICE_SING: {
+          // Canticchia una mini melodia pentatonica di 6 note ("la-la-la-lì-laa!")
+          static const float penta[8] = {523.25f, 587.33f, 659.25f, 783.99f, 880.00f, 1046.50f, 880.00f, 783.99f};
+          float pos = progress * 6.0f;
+          int note = (int)pos;
+          if (note > 5) note = 5;
+          float inNote = pos - (float)note;
+          uint8_t idx = ((soundSeed >> (note * 2)) + note) & 7;
+          float freq = (penta[idx] + fastSinTurns(t * 9.0f) * 14.0f) * pitch;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 1.5f) * INV_SR;
+          float sEnv = (inNote < 0.82f) ? fastSinTurns((inNote * 1.2195f) * 0.5f) : 0.0f;
+          sample = (fastSinTurns(phase1) * 0.40f + fastSinTurns(phase2) * 0.12f) * sEnv;
+          break;
+        }
+        case SND_VOICE_BABBLE: {
+          // Discorso buffo e veloce da 7 sillabe stile R2-D2/Vector che racconta una storia!
+          static const float sylFreqs[8] = {440.0f, 590.0f, 740.0f, 920.0f, 510.0f, 830.0f, 1060.0f, 650.0f};
+          float pos = progress * 7.0f;
+          int syl = (int)pos;
+          if (syl > 6) syl = 6;
+          float inSyl = pos - (float)syl;
+          uint32_t h = (soundSeed ^ (syl * 0x9E37UL));
+          uint8_t idx = h & 7;
+          float glideDir = ((h >> 3) & 1) ? 260.0f : -210.0f;
+          float vib = ((h >> 4) & 1) ? (fastSinTurns(t * 24.0f) * 55.0f) : 0.0f;
+          float freq = (sylFreqs[idx] + inSyl * glideDir + vib) * pitch;
+          if (freq < 220.0f) freq = 220.0f;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          // Piccola pausa naturale tra una parola e l'altra (sillaba 3 più corta)
+          float gate = (syl == 3) ? 0.55f : 0.78f;
+          float sEnv = (inSyl < gate) ? fastSinTurns((inSyl / gate) * 0.5f) : 0.0f;
+          sample = (fastSinTurns(phase1) * 0.40f + fastSinTurns(phase2) * 0.16f) * sEnv;
+          break;
+        }
+        case SND_VOICE_EXCITED: {
+          // Esclamazione entusiasta ("Wooo-hoo!!" / "Yip-piii!!")
+          float shift = (float)(soundSeed & 3) * 40.0f;
+          float freq = 600.0f;
+          float sEnv = 0.0f;
+          if (progress < 0.34f) {
+            float p = progress * 2.9412f;
+            freq = (580.0f + shift + p * 340.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          } else if (progress > 0.40f) {
+            float p = (progress - 0.40f) * 1.6667f;
+            freq = (720.0f + shift + p * p * 540.0f + fastSinTurns(t * 22.0f) * 35.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          }
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          sample = (fastSinTurns(phase1) * 0.42f + fastSinTurns(phase2) * 0.15f) * sEnv;
+          break;
+        }
+        case SND_VOICE_AFFECTION: {
+          // Versetto tenero stile Wall-E ("Aww-wuuu~") morbido e vellutato
+          float shift = (float)(soundSeed & 3) * 28.0f;
+          float curve = fastSinTurns(progress * 0.5f);
+          float freq = (420.0f + shift + curve * 210.0f - progress * 90.0f + fastSinTurns(t * 11.0f) * 15.0f) * pitch;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          float sEnv = curve * (1.0f - progress * 0.25f);
+          sample = (fastSinTurns(phase1) * 0.44f + fastSinTurns(phase2) * 0.10f) * sEnv;
+          break;
+        }
+        case SND_VOICE_THINK: {
+          // Borbottio pensieroso + lampadina finale ("Mmm-bup... bii!") con armonica 2x ben udibile
+          float freq = 380.0f;
+          float sEnv = 0.0f;
+          if (progress < 0.38f) {
+            float p = progress * 2.6316f;
+            freq = (370.0f + fastSinTurns(p * 0.5f) * 75.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f) * 0.90f;
+          } else if (progress > 0.46f && progress < 0.68f) {
+            float p = (progress - 0.46f) * 4.545f;
+            freq = (450.0f - p * 95.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f) * 0.90f;
+          } else if (progress > 0.74f) {
+            float p = (progress - 0.74f) * 3.846f;
+            freq = (780.0f + p * 340.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          }
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          sample = (fastSinTurns(phase1) * 0.42f + fastSinTurns(phase2) * 0.18f) * sEnv;
+          break;
+        }
+        case SND_VOICE_WHISTLE: {
+          // Doppio fischietto simpatico ("fiuuu-fiu!") puro e pulito
+          float shift = (float)(soundSeed & 3) * 60.0f;
+          float freq = 1200.0f;
+          float sEnv = 0.0f;
+          if (progress < 0.55f) {
+            float p = progress * 1.8182f;
+            freq = (1380.0f + shift - p * 420.0f + fastSinTurns(t * 10.0f) * 18.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          } else if (progress > 0.64f) {
+            float p = (progress - 0.64f) * 2.7778f;
+            freq = (1080.0f + shift + p * 460.0f) * pitch;
+            sEnv = fastSinTurns(p * 0.5f);
+          }
+          phase1 += freq * INV_SR;
+          sample = fastSinTurns(phase1) * 0.36f * sEnv;
+          break;
+        }
+        case SND_VOICE_GRUMBLE: {
+          // Brontolio articolato buffo da 4 sillabe basse ("mrr-bup-mrr-grr")
+          float pos = progress * 4.0f;
+          int syl = (int)pos;
+          if (syl > 3) syl = 3;
+          float inSyl = pos - (float)syl;
+          float baseF = 165.0f + (float)((soundSeed + syl * 3) & 3) * 32.0f;
+          float freq = (baseF - inSyl * 38.0f + fastSinTurns(t * 28.0f) * 16.0f) * pitch;
+          phase1 += freq * INV_SR;
+          float saw = fastFracPos(phase1) * 2.0f - 1.0f;
+          float sEnv = (inSyl < 0.78f) ? fastSinTurns((inSyl * 1.282f) * 0.5f) : 0.0f;
+          sample = (saw * 0.26f + fastSinTurns(phase1) * 0.22f) * sEnv;
+          break;
+        }
+        case SND_NOTIFY_PING: {
+          // Tri-tono cristallino stile iPhone/Mac (C6 -> E6 -> G6)
+          static const float triNotes[3] = {1046.50f, 1318.51f, 1567.98f};
+          float pos = progress * 3.0f;
+          int idx = (int)pos;
+          if (idx > 2) idx = 2;
+          float inN = pos - (float)idx;
+          float freq = triNotes[idx];
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          float sEnv = (1.0f - inN * 0.65f) * fastSinTurns(min(1.0f, inN * 4.5f) * 0.25f);
+          sample = (fastSinTurns(phase1) * 0.42f + fastSinTurns(phase2) * 0.14f) * sEnv;
+          break;
+        }
+        case SND_NOTIFY_RING: {
+          // Doppio squillo telefono squillante (2 trilli modulati a 20 Hz)
+          float seg = progress * 2.0f;
+          float inSeg = seg - (float)((int)seg);
+          if (inSeg < 0.72f) {
+            float p = inSeg * 1.3889f;
+            float trill = (fastSinTurns(t * 20.0f) > 0.0f) ? 1.0f : 0.0f;
+            float f1 = trill > 0.5f ? 987.77f : 1174.66f; // B5 / D6
+            phase1 += f1 * INV_SR;
+            phase2 += (f1 * 1.5f) * INV_SR;
+            float sEnv = fastSinTurns(p * 0.5f);
+            sample = (fastSinTurns(phase1) * 0.40f + fastSinTurns(phase2) * 0.16f) * sEnv;
+          }
+          break;
+        }
+        case SND_KNOCK: {
+          // Bussata realistica sul vetro dello schermo ("TOC!"): tono risonante + click vetroso secco
+          float dec = (1.0f - progress) * (1.0f - progress);
+          float clickEnv = (progress < 0.22f) ? (1.0f - progress * 4.545f) : 0.0f;
+          float noise = audioFastNoise(rngState);
+          phase1 += (240.0f - progress * 95.0f) * INV_SR;
+          phase2 += (680.0f - progress * 180.0f) * INV_SR;
+          phase3 += 1350.0f * INV_SR;
+          sample = (fastSinTurns(phase1) * 0.55f + fastSinTurns(phase2) * 0.25f) * dec
+                 + (fastSinTurns(phase3) * 0.28f + noise * 0.42f) * clickEnv;
+          break;
+        }
+        case SND_BTTF: {
+          // Ritorno al Futuro: turbina DeLorean fino a 88 MPH -> scarica salto temporale -> accordo eroico anni '80!
+          if (progress < 0.54f) {
+            float p = progress * 1.85185f; // 0..1
+            float whineF = 180.0f + p * p * 1020.0f;
+            float pulseRate = 5.0f + p * 18.0f;
+            float mod = 0.55f + 0.45f * fastSinTurns(t * pulseRate);
+            phase1 += whineF * INV_SR;
+            phase2 += (whineF * 1.5f) * INV_SR;
+            sample = (fastSinTurns(phase1) * 0.34f + fastSinTurns(phase2) * 0.18f) * mod * (0.35f + 0.65f * p);
+          } else if (progress < 0.72f) {
+            float p = (progress - 0.54f) * 5.5556f;
+            float noise = audioFastNoise(rngState);
+            float zap = (fastFracPos(t * 26.0f) < 0.5f) ? 1.0f : 0.25f;
+            phase1 += (950.0f - p * 780.0f) * INV_SR;
+            sample = (noise * 0.58f * zap + fastSinTurns(phase1) * 0.42f) * (1.0f - p * 0.55f);
+          } else {
+            float p = (progress - 0.72f) * 3.5714f;
+            float envH = fastSinTurns(min(1.0f, p * 3.5f) * 0.25f) * (1.0f - p * 0.65f);
+            // Accordo fanfara eroico Bb4 (466.16) + F5 (698.46) + Bb5 (932.33)
+            phase1 += 466.16f * INV_SR;
+            phase2 += 698.46f * INV_SR;
+            phase3 += 932.33f * INV_SR;
+            float saw1 = fastFracPos(phase1) * 2.0f - 1.0f;
+            sample = (saw1 * 0.18f + fastSinTurns(phase1) * 0.26f + fastSinTurns(phase2) * 0.24f + fastSinTurns(phase3) * 0.22f) * envH;
+          }
+          break;
+        }
+        case SND_HOURLY_CHIME: {
+          // Carillon orario caldo stile Classic Mac / Westminster (4 note cristalline E5 -> C5 -> D5 -> G4 -> C6)
+          static const float chimeNotes[4] = {659.25f, 523.25f, 587.33f, 783.99f};
+          float pos = progress * 4.0f;
+          int idx = (int)pos;
+          if (idx > 3) idx = 3;
+          float inN = pos - (float)idx;
+          float freq = chimeNotes[idx];
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          phase3 += (freq * 3.0f) * INV_SR;
+          float atk = (inN < 0.05f) ? (inN * 20.0f) : 1.0f;
+          float dec = (1.0f - inN * 0.72f) * (1.0f - inN * 0.45f);
+          sample = (fastSinTurns(phase1) * 0.48f + fastSinTurns(phase2) * 0.24f + fastSinTurns(phase3) * 0.10f) * atk * dec;
+          break;
+        }
+        case SND_SYNTH_NOTE: {
+          // Nota calda stile Piano Elettrico DX7 per la Mini Tastiera Web!
+          float freq = synthNoteHz;
+          phase1 += freq * INV_SR;
+          phase2 += (freq * 2.0f) * INV_SR;
+          phase3 += (freq * 3.0f) * INV_SR;
+          float atk = (progress < 0.04f) ? (progress * 25.0f) : 1.0f;
+          float dec = (1.0f - progress) * (1.0f - progress * 0.4f);
+          float fm = fastSinTurns(phase2) * (0.35f * (1.0f - progress));
+          sample = (fastSinTurns(phase1 + fm * 0.12f) * 0.54f + fastSinTurns(phase2) * 0.22f + fastSinTurns(phase3) * 0.08f) * atk * dec;
+          break;
+        }
+        default: break;
+      }
+      if (sample > 1.2f) sample = 1.2f;
+      else if (sample < -1.2f) sample = -1.2f;
+      sampleQ15 = (int32_t)(sample * 32767.0f);
+      soundSampleIndex++;
+      } // fine AMODE_SFX
+
+      if (phase1 >= 1024.0f) phase1 -= 1024.0f;
+      if (phase2 >= 1024.0f) phase2 -= 1024.0f;
+      if (phase3 >= 1024.0f) phase3 -= 1024.0f;
+      if (phase4 >= 1024.0f) phase4 -= 1024.0f;
+
+      // === MASTER DSP IN INTERI 32-BIT: Filtro Passa-Basso Caldo + Micro-Eco (128 ms) + Soft Clipping ===
+      lpStateQ15 += ((sampleQ15 - lpStateQ15) * lpAlphaQ8) >> 8;
+      int32_t wetQ15 = (int32_t)echoBuf[echoIdx];
+      int32_t outQ15 = lpStateQ15 + ((wetQ15 * echoMixQ8) >> 8);
+      int32_t fbQ15 = ((lpStateQ15 * 166) >> 8) + ((wetQ15 * echoFbQ8) >> 8);
+      if (fbQ15 > 31000) fbQ15 = 31000;
+      else if (fbQ15 < -31000) fbQ15 = -31000;
+      echoBuf[echoIdx] = (int16_t)fbQ15;
+      echoIdx = (echoIdx + 1) & 2047;
+
+      // Soft-clipping caldo veloce in interi (previene distorsioni dure anche con 4 voci + boost vocale)
+      int32_t absQ = (outQ15 >= 0) ? outQ15 : -outQ15;
+      if (absQ > 24000) {
+        int32_t over = absQ - 24000;
+        int32_t comp = 24000 + (over * 8767) / (over + 16000);
+        outQ15 = (outQ15 >= 0) ? comp : -comp;
+      }
+      if (outQ15 > 32767) outQ15 = 32767;
+      else if (outQ15 < -32767) outQ15 = -32767;
+      chunkEnergy += (uint32_t)((outQ15 >= 0) ? outQ15 : -outQ15);
+
+      int32_t scaled = (outQ15 * volQ15) >> 15;
+      if (scaled > 30000) scaled = 30000;
+      else if (scaled < -30000) scaled = -30000;
+      int16_t pcm = (int16_t)scaled;
+      stereoBuf[i * 2] = pcm;
+      stereoBuf[i * 2 + 1] = pcm;
+    }
+
+    // Aggiorna livello audio live (0..100) e 7 bande per bocca parlante & equalizzatore OLED!
+    int lvl = (int)((chunkEnergy / (uint32_t)chunkSamples) / 135UL);
+    if (lvl > 100) lvl = 100;
+    audioVizLevel = (uint8_t)lvl;
+    for (int b = 0; b < 7; b++) {
+      uint32_t h = (rngState ^ (uint32_t)(b * 7919 + echoIdx));
+      int bandV = (lvl * (60 + (int)(h & 63))) / 100;
+      if (bandV > 100) bandV = 100;
+      audioVizBands[b] = (uint8_t)bandV;
+    }
+
+    if (i2s.write((uint8_t*)stereoBuf, sizeof(stereoBuf)) == 0) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+}
+
+void setupI2S() {
+  for (int i = 0; i < 256; i++) {
+    sinTable[i] = (int16_t)(sinf((float)i * 6.2831853f / 256.0f) * 32767.0f);
+  }
+  i2s.setPins(I2S_BCLK, I2S_LRC, I2S_DIN);
+  if (i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+    audioReady = true;
+    // Priorità 4 (sopra loop OLED 60FPS / HTTP / BLE) così Jukebox e Voce sono 100% fluidi senza mai scattare!
+    xTaskCreate(audioTask, "audioTask", 4096, NULL, 4, &audioTaskHandle);
+  }
+}
+
+// =========================================================================
+// METEO OPENWEATHERMAP & WIFI
+// =========================================================================
+String getWeatherDescIT(int code) {
+  if (code >= 200 && code < 300) return "TEMPORALE";
+  if (code >= 300 && code < 400) return "PIOGGERELLA";
+  if (code >= 500 && code < 600) return "PIOGGIA";
+  if (code >= 600 && code < 700) return "NEVE";
+  if (code >= 700 && code < 800) return "NEBBIA";
+  if (code == 800) return "SERENO";
+  if (code == 801 || code == 802) return "POCO NUVOLOSO";
+  if (code == 803 || code == 804) return "NUVOLOSO";
+  return "METEO";
+}
+
+String urlEncode(const String& str) {
+  String encoded = "";
+  char code0, code1;
+  for (unsigned int i = 0; i < str.length(); i++) {
+    unsigned char c = (unsigned char)str.charAt(i);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+      encoded += (char)c;
+    } else if (c == ' ') {
+      encoded += '+';
+    } else {
+      code1 = (c & 0xf) + '0';
+      if ((c & 0xf) > 9) code1 = (c & 0xf) - 10 + 'A';
+      unsigned char hi = (c >> 4) & 0xf;
+      code0 = hi + '0';
+      if (hi > 9) code0 = hi - 10 + 'A';
+      encoded += '%';
+      encoded += code0;
+      encoded += code1;
+    }
+  }
+  return encoded;
+}
+
+void saveWiFiParamsCallback() {
+  preferences.begin("mac-pet", false);
+  String k = custom_api_key.getValue(); k.trim();
+  String c = custom_city.getValue(); c.trim();
+  String v = custom_volume.getValue(); v.trim();
+  String n = custom_night.getValue(); n.trim();
+  if (k.length() > 0) {
+    savedApiKey = k;
+    preferences.putString("api_key", savedApiKey);
+  }
+  if (c.length() > 0) {
+    strncpy(savedCity, c.c_str(), sizeof(savedCity) - 1);
+    savedCity[sizeof(savedCity) - 1] = '\0';
+    preferences.putString("city", savedCity);
+  }
+  if (v.length() > 0) {
+    savedVolume = constrain(v.toInt(), 0, 100);
+    preferences.putInt("volume", savedVolume);
+  }
+  if (n.length() > 0) {
+    nightModeEnabled = (n.toInt() != 0);
+    preferences.putBool("night_mode", nightModeEnabled);
+  }
+  preferences.end();
+}
+
+void configModeCallback(WiFiManager *myWiFiManager) {
+  display.invertDisplay(false);
+  display.clearDisplay();
+  // Finestra stile Classic Mac OS per configurazione WiFi
+  display.drawRect(0, 0, 128, 64, SSD1306_WHITE);
+  display.fillRect(0, 0, 128, 12, SSD1306_WHITE);
+  display.fillRect(3, 3, 6, 6, SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_BLACK);
+  display.setCursor(16, 2);
+  display.print("WIFI SETUP");
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(8, 18);
+  display.print("Connetti WiFi a:");
+  display.setCursor(8, 31);
+  display.print("AP: ");
+  display.print(myWiFiManager->getConfigPortalSSID());
+  display.setCursor(8, 46);
+  display.print("IP: 192.168.4.1");
+  flushOledDisplay();
+}
+
+void fetchWeatherSync(struct WeatherSnapshot &out) {
+  out.valid = weatherValid;
+  out.code = weatherCode;
+  out.temp = weatherTemp;
+  out.hum = weatherHum;
+  out.sunrise = sunriseTime;
+  out.sunset = sunsetTime;
+  strncpy(out.desc, weatherDesc.c_str(), sizeof(out.desc) - 1);
+  out.desc[sizeof(out.desc) - 1] = '\0';
+
+  if (WiFi.status() != WL_CONNECTED || savedApiKey.length() == 0) return;
+
+  HTTPClient http;
+  String cityQuery = String(savedCity);
+  if (cityQuery.equalsIgnoreCase("Roma")) cityQuery = "Rome";
+  if (cityQuery.indexOf(',') == -1) cityQuery += ",IT";
+
+  String url = "http://api.openweathermap.org/data/2.5/weather?q=" +
+               urlEncode(cityQuery) + "&units=metric&appid=" + savedApiKey + "&lang=it";
+
+  http.begin(url);
+  http.setTimeout(3000);
+  int httpCode = http.GET();
+
+  if (httpCode == HTTP_CODE_OK) {
+    String payload = http.getString();
+    JsonDocument doc;
+    if (!deserializeJson(doc, payload)) {
+      out.code = doc["weather"][0]["id"].as<int>();
+      String d = getWeatherDescIT(out.code);
+      strncpy(out.desc, d.c_str(), sizeof(out.desc) - 1);
+      out.desc[sizeof(out.desc) - 1] = '\0';
+      out.temp = doc["main"]["temp"].as<float>();
+      out.hum  = doc["main"]["humidity"].as<int>();
+      out.sunrise = doc["sys"]["sunrise"].as<long>();
+      out.sunset  = doc["sys"]["sunset"].as<long>();
+      out.valid = true;
+    }
+  } else if (httpCode == 401) {
+    strncpy(out.desc, "API KEY ERRATA", sizeof(out.desc) - 1);
+    out.desc[sizeof(out.desc) - 1] = '\0';
+  } else if (httpCode == 404) {
+    strncpy(out.desc, "CITTA NON TROVATA", sizeof(out.desc) - 1);
+    out.desc[sizeof(out.desc) - 1] = '\0';
+  }
+  http.end();
+}
+
+void weatherFetchTask(void *pvParameters) {
+  WeatherSnapshot localSnap;
+  fetchWeatherSync(localSnap);
+  pendingWeather = localSnap;
+  hasPendingWeather = true;
+  weatherFetchInProgress = false;
+  vTaskDelete(NULL);
+}
+
+void startAsyncWeatherFetch() {
+  if (weatherFetchInProgress || WiFi.status() != WL_CONNECTED || savedApiKey.length() == 0) return;
+  weatherFetchInProgress = true;
+  if (xTaskCreate(weatherFetchTask, "weatherTask", 6144, NULL, 1, NULL) != pdPASS) {
+    weatherFetchInProgress = false;
+  }
+}
+
+void applyPendingWeatherIfReady() {
+  if (!hasPendingWeather) return;
+  hasPendingWeather = false;
+  weatherValid = pendingWeather.valid;
+  weatherCode  = pendingWeather.code;
+  weatherTemp  = pendingWeather.temp;
+  weatherHum   = pendingWeather.hum;
+  sunriseTime  = pendingWeather.sunrise;
+  sunsetTime   = pendingWeather.sunset;
+  weatherDesc  = String(pendingWeather.desc);
+}
+
+// Lettura ora locale istantanea e non bloccante (nessun delay se NTP non sincronizzato)
+bool getFastLocalTime(struct tm &timeinfo) {
+  time_t nowEpoch;
+  time(&nowEpoch);
+  if (nowEpoch < 1700000000L) return false;
+  localtime_r(&nowEpoch, &timeinfo);
+  return true;
+}
+
+bool isNightHours() {
+  struct tm ti;
+  if (!getFastLocalTime(ti)) return false;
+  int curMin = ti.tm_hour * 60 + ti.tm_min;
+  if (nightStartMin < nightEndMin) {
+    return (curMin >= nightStartMin && curMin < nightEndMin);
+  } else if (nightStartMin > nightEndMin) {
+    return (curMin >= nightStartMin || curMin < nightEndMin);
+  }
+  return false;
+}
+
+bool isPreBedtime() {
+  if (!nightModeEnabled || isNightHours()) return false;
+  struct tm ti;
+  if (!getFastLocalTime(ti)) return false;
+  int curMin = ti.tm_hour * 60 + ti.tm_min;
+  int diff = (nightStartMin - curMin + 1440) % 1440;
+  return (diff > 0 && diff <= 30);
+}
+
+void applyOledDriverConfig() {
+  if (oledType == 1) {
+    // Inizializzazione pulita per SH1106 1.3" (128x64 su RAM 132 colonne)
+    Wire.beginTransmission(0x3C);
+    Wire.write(0x00);
+    Wire.write(0xAE); // Display OFF
+    Wire.write(0xA1); // Segment remap
+    Wire.write(0xC8); // COM output scan direction
+    Wire.write(0xAD); Wire.write(0x8B); // DC-DC pump ON
+    Wire.write(0xAF); // Display ON
+    Wire.endTransmission();
+  }
+  flushOledDisplay();
+}
+
+void flushOledDisplay() {
+  if (oledType == 0) {
+    display.display();
+    return;
+  }
+  // Driver nativo SH1106 1.3": invia le 8 pagine dal framebuffer Adafruit_SSD1306 con offset colonna +2 px!
+  const uint8_t *buf = display.getBuffer();
+  if (!buf) return;
+  for (uint8_t page = 0; page < 8; page++) {
+    Wire.beginTransmission(0x3C);
+    Wire.write(0x00);
+    Wire.write((uint8_t)(0xB0 | page)); // Pagina 0..7
+    Wire.write(0x02);                   // Colonna bassa = 2 (offset hardware SH1106)
+    Wire.write(0x10);                   // Colonna alta = 0
+    Wire.endTransmission();
+
+    const uint8_t *rowPtr = buf + ((uint16_t)page * 128U);
+    for (uint8_t off = 0; off < 128; off += 64) {
+      Wire.beginTransmission(0x3C);
+      Wire.write(0x40);                 // Dati RAM
+      Wire.write(rowPtr + off, 64);
+      Wire.endTransmission();
+    }
+  }
+}
+
+void setOledPower(bool on) {
+  if (on && oledIsOff) {
+    display.ssd1306_command(SSD1306_DISPLAYON);
+    oledIsOff = false;
+    manualSleepOff = false;
+    oledAutoAway = false;
+  } else if (!on && !oledIsOff) {
+    display.invertDisplay(false);
+    display.clearDisplay();
+    flushOledDisplay();
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    oledIsOff = true;
+  }
+}
+
+// =========================================================================
+// DRIVER NATIVO APDS-9960 (0x39 su I2C HW GPIO 8/9 — AUTO-RILEVATO!)
+// Gesture UDLR a mezz'aria + Prossimità + Colori RGB + Buio stanza
+// =========================================================================
+static bool apdsWriteReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(APDS_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return (Wire.endTransmission() == 0);
+}
+
+static bool apdsReadReg(uint8_t reg, uint8_t &val) {
+  Wire.beginTransmission(APDS_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)APDS_ADDR, (uint8_t)1) != 1) return false;
+  val = Wire.read();
+  return true;
+}
+
+static uint8_t apdsReadBlock(uint8_t reg, uint8_t *buf, uint8_t len) {
+  Wire.beginTransmission(APDS_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0;
+  uint8_t got = Wire.requestFrom((uint8_t)APDS_ADDR, len);
+  for (uint8_t i = 0; i < got; i++) buf[i] = Wire.read();
+  return got;
+}
+
+bool initApds9960() {
+  uint8_t id = 0;
+  if (!apdsReadReg(0x92, id)) return false;
+  if (id != 0xAB && id != 0xA8 && id != 0x9C) return false;
+
+  apdsWriteReg(0x80, 0x00); // ENABLE = OFF durante configurazione
+  delay(5);
+  apdsWriteReg(0x81, 0xDB); // ATIME ~103ms (RGBC reattivo)
+  apdsWriteReg(0x8E, 0x87); // PPULSE: 16us, 8 impulsi
+  apdsWriteReg(0x8F, 0x05); // CONTROL: LDRIVE=100mA, PGAIN=2x, AGAIN=4x
+  // Configurazione Gesture Engine
+  apdsWriteReg(0xA0, 40);   // GPENTH: soglia entrata gesture
+  apdsWriteReg(0xA1, 30);   // GEXTH: soglia uscita gesture
+  apdsWriteReg(0xA2, 0x40); // GCONF1: FIFO threshold = 4 dataset
+  apdsWriteReg(0xA3, 0x41); // GCONF2: GGAIN=4x, GLDRIVE=100mA, GWTIME=2.8ms
+  apdsWriteReg(0xA6, 0x89); // GPULSE: 16us, 10 impulsi
+  apdsWriteReg(0xAA, 0x00); // GCONF3: tutte le 4 direzioni attive
+  apdsWriteReg(0xAB, 0x05); // GCONF4: GFIFO_CLR + GMODE=1
+  apdsWriteReg(0x80, 0x47); // ENABLE: GEN | PEN | AEN | PON
+  apdsConnected = true;
+  Serial.printf("OK: APDS-9960 rilevato su 0x39 (ID=0x%02X) — Gesture/Prox/RGB attivi!\n", id);
+  return true;
+}
+
+static void handleApdsGesture(const char *dirName, int8_t dirCode, unsigned long now) {
+  // dirCode: 1=DESTRA, 2=SINISTRA, 3=SU, 4=GIU
+  strncpy(apdsLastGesture, dirName, sizeof(apdsLastGesture) - 1);
+  apdsLastGesture[sizeof(apdsLastGesture) - 1] = '\0';
+  apdsLastActionMs = now;
+  lastInteractionTime = now;
+
+  // Risveglia subito l'OLED se spento
+  if (oledIsOff) {
+    setOledPower(true);
+    apdsSleepingByDark = false;
+    forceMood(MOOD_SURPRISED);
+    return;
+  }
+
+  // 1. Su Sveglia attiva: mano a mezz'aria -> GIU = Stop Sveglia, altri gesti = Snooze 5m!
+  if (alarmRinging || currentMood == MOOD_ALARM) {
+    if (dirCode == 4) stopAlarm();
+    else snoozeAlarm();
+    return;
+  }
+
+  // 2. Su Jukebox o Musica Telefono (AMS/Chronos): DX/SX cambia traccia, GIU mette in pausa/stop!
+  if (currentMood == MOOD_MUSIC && jukeboxPlaying) {
+    if (dirCode == 1)      startJukeboxSong((jukeboxCurrentId + 1) % JUKEBOX_COUNT);
+    else if (dirCode == 2) startJukeboxSong((jukeboxCurrentId + JUKEBOX_COUNT - 1) % JUKEBOX_COUNT);
+    else if (dirCode == 4) { stopAudioStudio(); forceMood(MOOD_WINK); }
+    return;
+  }
+  if (amsPlaying && (bleAmsReady || bleAndroidMode) && currentMood == MOOD_MUSIC) {
+    if (dirCode == 1)      sendAmsRemoteCommand(0x03); // Next
+    else if (dirCode == 2) sendAmsRemoteCommand(0x04); // Prev
+    else if (dirCode == 4) { sendAmsRemoteCommand(0x02); forceMood(MOOD_WINK); }
+    return;
+  }
+
+  // 3. Su Mosca: un gesto della mano la scaccia subito!
+  if (currentMood == MOOD_FLY) {
+    petHappiness = min(100, petHappiness + 5);
+    forceMood(MOOD_HAPPY);
+    triggerSound(SND_GIGGLE, 550);
+    return;
+  }
+
+  // 4. Reazioni espressive ai 4 gesti a mezz'aria!
+  petHappiness = min(100, petHappiness + 4);
+  if (dirCode == 1) {
+    // DESTRA: sguardo a destra + occhiolino complice
+    targetX = 12.0f;
+    forceMood(MOOD_WINK);
+    triggerSound(SND_CHATTER_HAPPY, 480);
+  } else if (dirCode == 2) {
+    // SINISTRA: gesto Jedi! (Star Wars / Eleven)
+    targetX = -12.0f;
+    forceMood((esp_random() % 2 == 0) ? MOOD_STARWARS : MOOD_ELEVEN);
+  } else if (dirCode == 3) {
+    // SU: euforia / sorpresa allegra!
+    targetY = -7.0f;
+    forceMood(MOOD_OVERJOYED);
+    triggerSound(SND_VOICE_EXCITED, 620);
+  } else if (dirCode == 4) {
+    // GIU: timido / coccoloso!
+    targetY = 6.0f;
+    forceMood(MOOD_SHY);
+    triggerSound(SND_SHY, 520);
+  }
+}
+
+void updateApds9960(unsigned long now) {
+  if (!apdsConnected || !apdsEnabled) return;
+  if (now - apdsLastPollMs < 40UL) return; // 25 Hz leggero, zero lag sui 60 FPS!
+  apdsLastPollMs = now;
+
+  static bool gActive = false;
+  static uint8_t gSamples = 0;
+  static uint8_t gFirstU = 0, gFirstD = 0, gFirstL = 0, gFirstR = 0;
+  static uint8_t gLastU = 0, gLastD = 0, gLastL = 0, gLastR = 0;
+  static unsigned long gLastFifoMs = 0;
+  static unsigned long lastAlsReadMs = 0;
+  static unsigned long lastColorReactMs = 0;
+
+  // 1. Legge eventuale FIFO Gesture (non bloccante)
+  uint8_t gstat = 0, gflvl = 0;
+  if (apdsReadReg(0xAF, gstat) && (gstat & 0x01) && apdsReadReg(0xAE, gflvl) && gflvl > 0) {
+    uint8_t toRead = min<uint8_t>(gflvl, 8);
+    uint8_t raw[32];
+    uint8_t got = apdsReadBlock(0xFC, raw, toRead * 4);
+    for (uint8_t i = 0; i + 3 < got; i += 4) {
+      uint8_t u = raw[i], d = raw[i + 1], l = raw[i + 2], r = raw[i + 3];
+      if ((u > 12 || d > 12) && (l > 12 || r > 12)) {
+        if (!gActive) {
+          gActive = true;
+          gSamples = 0;
+          gFirstU = u; gFirstD = d; gFirstL = l; gFirstR = r;
+        }
+        gLastU = u; gLastD = d; gLastL = l; gLastR = r;
+        if (gSamples < 250) gSamples++;
+        gLastFifoMs = now;
+      }
+    }
+  } else if (gActive && (now - gLastFifoMs >= 110UL)) {
+    // Fine movimento mano: decodifica direzione se ci sono almeno 2 campioni validi
+    if (gSamples >= 2 && (now - apdsLastActionMs >= 650UL)) {
+      int ud0 = ((int)gFirstU - (int)gFirstD) * 100 / ((int)gFirstU + (int)gFirstD + 1);
+      int ud1 = ((int)gLastU  - (int)gLastD)  * 100 / ((int)gLastU  + (int)gLastD  + 1);
+      int lr0 = ((int)gFirstL - (int)gFirstR) * 100 / ((int)gFirstL + (int)gFirstR + 1);
+      int lr1 = ((int)gLastL  - (int)gLastR)  * 100 / ((int)gLastL  + (int)gLastR  + 1);
+      int udDelta = ud1 - ud0;
+      int lrDelta = lr1 - lr0;
+      if (abs(udDelta) >= 22 || abs(lrDelta) >= 22) {
+        if (abs(lrDelta) >= abs(udDelta)) {
+          handleApdsGesture((lrDelta > 0) ? "DESTRA" : "SINISTRA", (lrDelta > 0) ? 1 : 2, now);
+        } else {
+          handleApdsGesture((udDelta > 0) ? "SU" : "GIU", (udDelta > 0) ? 3 : 4, now);
+        }
+      }
+    }
+    gActive = false;
+    gSamples = 0;
+    apdsWriteReg(0xAB, 0x05); // Reset pulito FIFO gesture
+  }
+
+  // 2. Ogni 120 ms legge Prossimità & Colori RGB / Luce Ambiente (se non sta tracciando un gesto)
+  if (!gActive && (now - lastAlsReadMs >= 120UL)) {
+    lastAlsReadMs = now;
+    uint8_t p = 0;
+    if (apdsReadReg(0x9C, p)) {
+      // Avvicinamento improvviso della mano/viso -> sorpresa!
+      if (!oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide &&
+          currentMood != MOOD_THEREMIN && currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY &&
+          p > 155 && (int)p - (int)apdsPrevProx > 65 && (now - apdsLastActionMs >= 2500UL)) {
+        apdsLastActionMs = now;
+        lastInteractionTime = now;
+        strncpy(apdsLastGesture, "VICINO!", sizeof(apdsLastGesture) - 1);
+        forceMood(MOOD_SURPRISED);
+        triggerSound(SND_SURPRISE, 320);
+      }
+      apdsPrevProx = p;
+      apdsProx = p;
+    }
+
+    uint8_t rgb[8];
+    if (apdsReadBlock(0x94, rgb, 8) == 8) {
+      apdsClear = (uint16_t)rgb[0] | ((uint16_t)rgb[1] << 8);
+      apdsR     = (uint16_t)rgb[2] | ((uint16_t)rgb[3] << 8);
+      apdsG     = (uint16_t)rgb[4] | ((uint16_t)rgb[5] << 8);
+      apdsB     = (uint16_t)rgb[6] | ((uint16_t)rgb[7] << 8);
+
+      // Reazione ai colori RGB quando avvicini un oggetto colorato davanti al sensore!
+      if (!oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
+          currentMood != MOOD_THEREMIN && currentMood != MOOD_NOTIFY &&
+          apdsProx > 110 && apdsClear > 75 && (now - lastColorReactMs >= 4500UL) && (now - apdsLastActionMs >= 1500UL)) {
+        if ((uint32_t)apdsR * 10 > (uint32_t)apdsG * 16 && (uint32_t)apdsR * 10 > (uint32_t)apdsB * 16) {
+          lastColorReactMs = now; apdsLastActionMs = now; lastInteractionTime = now;
+          strncpy(apdsLastGesture, "ROSSO!", sizeof(apdsLastGesture) - 1);
+          petHappiness = min(100, petHappiness + 5);
+          forceMood(MOOD_LOVE);
+        } else if ((uint32_t)apdsG * 10 > (uint32_t)apdsR * 14 && (uint32_t)apdsG * 10 > (uint32_t)apdsB * 14) {
+          lastColorReactMs = now; apdsLastActionMs = now; lastInteractionTime = now;
+          strncpy(apdsLastGesture, "VERDE!", sizeof(apdsLastGesture) - 1);
+          forceMood(MOOD_MATRIX);
+        } else if ((uint32_t)apdsB * 10 > (uint32_t)apdsR * 15 && (uint32_t)apdsB * 10 > (uint32_t)apdsG * 13) {
+          lastColorReactMs = now; apdsLastActionMs = now; lastInteractionTime = now;
+          strncpy(apdsLastGesture, "BLU!", sizeof(apdsLastGesture) - 1);
+          forceMood(MOOD_SHIVER);
+        }
+      }
+
+      // Opzionale: Buio nella stanza -> Sonno dolce (e risveglio quando riaccendi la luce!)
+      if (apdsDarkSleep && !alarmRinging && !jukeboxPlaying && !thereminActive && !pomodoroActive) {
+        if (apdsClear < 16) {
+          if (apdsDarkSinceMs == 0) apdsDarkSinceMs = now;
+          if (!apdsSleepingByDark && (now - apdsDarkSinceMs >= 25000UL) &&
+              (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+            apdsSleepingByDark = true;
+            forceMood(MOOD_ASLEEP);
+          }
+        } else if (apdsClear > 45) {
+          apdsDarkSinceMs = 0;
+          if (apdsSleepingByDark) {
+            apdsSleepingByDark = false;
+            if (oledIsOff) setOledPower(true);
+            lastInteractionTime = now;
+            forceMood(MOOD_HAPPY);
+            triggerSound(SND_VOICE_GREET, 540);
+          }
+        }
+      } else {
+        apdsDarkSinceMs = 0;
+        apdsSleepingByDark = false;
+      }
+    }
+  }
+}
+
+// =========================================================================
+// RETE SOCIALE MACNET (ESP-NOW + PROSSIMITÀ RSSI + ANIMAZIONI CROSS-SCREEN)
+// =========================================================================
+const uint8_t MACNET_BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (!data || len != (int)sizeof(MacNetPacket)) return;
+  MacNetPacket pkt;
+  memcpy(&pkt, data, sizeof(MacNetPacket));
+  if (pkt.magic != 0x4D50 || pkt.version != 1) return;
+  if (pkt.senderId == myNodeId) return; // Ignora eventuali echi propri
+
+  uint8_t nextHead = (macNetRxHead + 1) % MACNET_RX_QUEUE_SIZE;
+  if (nextHead == macNetRxTail) return; // Coda piena
+
+  macNetRxQueue[macNetRxHead].pkt = pkt;
+  macNetRxQueue[macNetRxHead].rssi = (info && info->rx_ctrl) ? (int8_t)info->rx_ctrl->rssi : -70;
+  macNetRxHead = nextHead;
+}
+
+void setupMacNet() {
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  myNodeId = ((uint16_t)mac[4] << 8) | mac[5];
+  if (myNodeId == 0) myNodeId = 0x1984;
+  // Pitch vocale univoco per ciascun MacPlus (0.85x .. 1.18x)
+  myVoicePitch = 0.85f + ((mac[5] % 12) * 0.03f);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Disattiva modem sleep: fondamentale per non perdere pacchetti broadcast ESP-NOW!
+  // Se non connesso a nessun router, prepara STA su canale 1 (poi updateMacNet scansiona 1..13 finché trova un amico!)
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.disconnect();
+    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  }
+
+  if (macNetReady) {
+    esp_now_deinit();
+    macNetReady = false;
+  }
+  if (esp_now_init() != ESP_OK) {
+    Serial.println(F("ATTENZIONE: ESP-NOW init fallito."));
+    return;
+  }
+  esp_now_register_recv_cb(onEspNowRecv);
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, MACNET_BCAST, 6);
+  peerInfo.channel = 0; // Usa automaticamente il canale WiFi corrente!
+  peerInfo.ifidx = WIFI_IF_STA;
+  peerInfo.encrypt = false;
+  if (!esp_now_is_peer_exist(MACNET_BCAST)) {
+    esp_now_add_peer(&peerInfo);
+  }
+  macNetReady = true;
+  uint8_t curCh = 0; wifi_second_chan_t secCh;
+  esp_wifi_get_channel(&curCh, &secCh);
+  Serial.printf("OK: MacNet ESP-NOW attivo! ID=0x%04X, pitch=%.2f, CH=%u\n", myNodeId, myVoicePitch, (unsigned)curCh);
+}
+
+void macNetSend(uint8_t msgType, uint16_t targetId, int16_t arg1, int16_t arg2) {
+  if (!macNetReady || !socialEnabled) return;
+  MacNetPacket pkt;
+  pkt.magic = 0x4D50;
+  pkt.version = 1;
+  pkt.msgType = msgType;
+  pkt.senderId = myNodeId;
+  pkt.targetId = targetId;
+  pkt.senderPos = (int8_t)myDeskPos;
+  pkt.senderMood = (uint8_t)currentMood;
+  pkt.senderSick = petIsSick ? 1 : 0;
+  pkt.arg1 = arg1;
+  pkt.arg2 = arg2;
+  pkt.seq = ++macNetSeq;
+  esp_now_send(MACNET_BCAST, (const uint8_t *)&pkt, sizeof(pkt));
+}
+
+bool isSocialPeerReady() {
+  if (!socialEnabled || !peerOnline) return false;
+  if (socialProximityOnly && ((int)round(peerRssiSmooth) < socialRssiMin)) return false;
+  return true;
+}
+
+// 1 = Sinistra sulla scrivania, 2 = Destra sulla scrivania (auto-negoziato se entrambi su Auto!)
+int8_t getEffectiveSide() {
+  if (myDeskPos == 1 || myDeskPos == 2) return (int8_t)myDeskPos;
+  if (peerDeskPos == 1) return 2;
+  if (peerDeskPos == 2) return 1;
+  return (myNodeId < peerNodeId) ? 1 : 2;
+}
+
+void startRpsBattleAsInitiator() {
+  unsigned long now = millis();
+  rpsBattleActive = true;
+  rpsPeerChoice = -1;
+  rpsOutcomeScheduled = false;
+  rpsChoice = random(3);
+  currentMood = MOOD_RPS;
+  nextMood = MOOD_RPS;
+  isTransitioning = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = 4600;
+  lastInteractionTime = now;
+  triggerSound(SND_DICE_ROLL, 1400);
+  if (isSocialPeerReady()) {
+    macNetSend(MN_RPS_START, peerNodeId, (int16_t)rpsChoice, 0);
+  }
+}
+
+void startDiceBattleAsInitiator() {
+  unsigned long now = millis();
+  diceBattleActive = true;
+  dicePeerValue = -1;
+  diceOutcomeScheduled = false;
+  diceValue = (uint8_t)random(1, 7);
+  display.invertDisplay(false);
+  currentMood = MOOD_DICE;
+  nextMood = MOOD_DICE;
+  isTransitioning = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = 4600;
+  lastInteractionTime = now;
+  triggerSound(SND_DICE_ROLL, 1400);
+  if (isSocialPeerReady()) {
+    macNetSend(MN_DICE_START, peerNodeId, (int16_t)diceValue, 0);
+  }
+}
+
+void startLaserDuelAsInitiator() {
+  unsigned long now = millis();
+  display.invertDisplay(false);
+  laserRole = 1; // Carica e spara verso l'amico!
+  laserVolley = 1;
+  laserPacketSent = false;
+  laserImpactDone = false;
+  currentMood = MOOD_LASER_DUEL;
+  nextMood = MOOD_LASER_DUEL;
+  isTransitioning = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  targetX = (getEffectiveSide() == 1) ? 11.0f : -11.0f;
+  targetY = 0.0f;
+  stateStartTime = now;
+  stateDuration = 4800;
+  lastInteractionTime = now;
+  triggerSound(SND_LASER_SABER, 650);
+}
+
+void tossHotPotatoToPeer(unsigned long now) {
+  if (!bombIsHere || bombExploded) return;
+  bombIsHere = false;
+  bombTossingAnim = true;
+  bombTossAnimStart = now;
+  bombWaitingSince = now;
+  stateStartTime = now;
+  stateDuration = 11000;
+  lastInteractionTime = now;
+  triggerSound(SND_PING, 110);
+  if (isSocialPeerReady()) {
+    macNetSend(MN_BOMB_PASS, peerNodeId, bombFuseMs, 0);
+  }
+}
+
+void startHotPotatoAsInitiator() {
+  unsigned long now = millis();
+  display.invertDisplay(false);
+  bombIsHere = true;
+  bombExploded = false;
+  bombTossingAnim = false;
+  bombFuseMs = (int16_t)random(6500, 10500);
+  bombLastTickMs = now;
+  bombLastBeepMs = now;
+  bombAutoTossAt = now + (unsigned long)random(1100, 2100);
+  bombWaitingSince = now;
+  currentMood = MOOD_HOT_POTATO;
+  nextMood = MOOD_HOT_POTATO;
+  isTransitioning = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = 14000;
+  lastInteractionTime = now;
+  triggerSound(SND_PING, 120);
+}
+
+static uint8_t pickCopycatMood(uint8_t avoidMood) {
+  static const uint8_t pool[8] = {
+    (uint8_t)MOOD_DERP, (uint8_t)MOOD_CYCLOPS, (uint8_t)MOOD_WINK, (uint8_t)MOOD_COOL,
+    (uint8_t)MOOD_STARWARS, (uint8_t)MOOD_SHIVER, (uint8_t)MOOD_MAGIC, (uint8_t)MOOD_BTTF
+  };
+  uint8_t chosen = pool[esp_random() % 8];
+  if (chosen == avoidMood) chosen = pool[(esp_random() + 3) % 8];
+  return chosen;
+}
+
+void startCopycatAsInitiator() {
+  unsigned long now = millis();
+  copycatRound = 1;
+  copycatTargetMood = pickCopycatMood(0);
+  forceMood((Mood)copycatTargetMood);
+  stateDuration = 2500;
+  if (isSocialPeerReady()) {
+    macNetSend(MN_COPYCAT, peerNodeId, (int16_t)copycatTargetMood, (int16_t)copycatRound);
+    pendingSocialAction = 7; // Schedula Round 2!
+    pendingSocialTime = now + 2600;
+    pendingSocialArg1 = (int16_t)copycatTargetMood;
+    pendingSocialArg2 = 2;
+  }
+}
+
+void startJukeboxSync2x(int8_t trackId) {
+  if (trackId < 0) {
+    trackId = (int8_t)(esp_random() % 6); // 0..5 hit classiche (Marcia, Popcorn, Stranger, Indy, Mario, Tetris)
+  }
+  if (isSocialPeerReady()) {
+    macNetSend(MN_JUKEBOX_SYNC, peerNodeId, (int16_t)trackId, 0);
+  }
+  startJukeboxSong(trackId);
+}
+
+void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now) {
+  // Aggiorna presenza & media mobile RSSI del vicino
+  bool wasOffline = !peerOnline || (peerNodeId != pkt.senderId);
+  peerNodeId = pkt.senderId;
+  peerDeskPos = pkt.senderPos;
+  peerLastSeen = now;
+  peerLastRssi = rssi;
+  if (wasOffline) {
+    peerRssiSmooth = (float)rssi;
+    greetedCurrentPeer = false;
+    uint8_t curCh = 0; wifi_second_chan_t secCh;
+    esp_wifi_get_channel(&curCh, &secCh);
+    Serial.printf("OK: Amico MacNet trovato! ID=0x%04X RSSI=%d dBm (CH=%u)\n", peerNodeId, (int)rssi, (unsigned)curCh);
+  } else {
+    peerRssiSmooth = peerRssiSmooth * 0.70f + (float)rssi * 0.30f;
+  }
+  peerOnline = true;
+
+  if (!socialEnabled) return;
+  if (socialProximityOnly && ((int)round(peerRssiSmooth) < socialRssiMin)) return;
+  if (pkt.targetId != 0 && pkt.targetId != myNodeId) return;
+
+  // Non disturbare durante sonno notturno con OLED spento
+  if (oledIsOff) return;
+
+  int8_t mySide = getEffectiveSide();
+  float lookTowardPeerX = (mySide == 1) ? 13.0f : -13.0f; // Se sono a Sinistra guardo a Destra (+13), e viceversa!
+
+  switch (pkt.msgType) {
+    case MN_HEARTBEAT:
+      // Primo incontro: il Mac con ID più basso saluta per primo!
+      if (!greetedCurrentPeer && myNodeId < peerNodeId &&
+          (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+        greetedCurrentPeer = true;
+        lastSocialChatter = now;
+        targetX = lookTowardPeerX;
+        macNetSend(MN_HELLO, peerNodeId, 0, 0);
+        forceMood(MOOD_LOVE);
+      }
+      break;
+
+    case MN_HELLO:
+      greetedCurrentPeer = true;
+      lastSocialChatter = now;
+      if (currentMood != MOOD_SLAM && holdStage == 0) {
+        targetX = lookTowardPeerX;
+        // Risponde dopo 450 ms per creare un vero dialogo alternato!
+        pendingSocialAction = 1;
+        pendingSocialTime = now + 450;
+        pendingSocialArg1 = pkt.senderId;
+      }
+      break;
+
+    case MN_CHIRP_REPLY:
+      greetedCurrentPeer = true;
+      lastSocialChatter = now;
+      petHappiness = min(100, petHappiness + 4);
+      if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK || currentMood == MOOD_LOVE) {
+        targetX = lookTowardPeerX;
+        forceMood((random(2) == 0) ? MOOD_WINK : MOOD_HAPPY);
+      }
+      break;
+
+    case MN_BALL_PASS: {
+      // La pallina da Ping-Pong entra dal lato dell'amico!
+      if (currentMood != MOOD_SLAM && holdStage == 0) {
+        currentMood = MOOD_PINGPONG;
+        nextMood = MOOD_PINGPONG;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        targetEyeW = 30.0f;
+        targetEyeH = 32.0f;
+        stateStartTime = now;
+        stateDuration = 6500;
+        lastInteractionTime = now;
+        ballIsHere = true;
+        ballY = constrain(pkt.arg1 / 10.0f, 8.0f, 56.0f);
+        ballVY = constrain(pkt.arg2 / 10.0f, -2.8f, 2.8f);
+        if (mySide == 2) {
+          ballX = 8.0f;
+          ballVX = 3.5f; // Entra da sinistra e corre verso la mia racchetta destra!
+        } else {
+          ballX = 120.0f;
+          ballVX = -3.5f; // Entra da destra e corre verso la mia racchetta sinistra!
+        }
+        triggerSound(SND_PING, 60);
+      }
+      break;
+    }
+
+    case MN_FLY_PASS:
+      // La mosca entra dallo schermo dell'amico!
+      if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK || currentMood == MOOD_FLY) {
+        flyPassedAway = false;
+        flyAngle = (mySide == 2) ? 4.71f : 1.57f; // Entra dal bordo dell'amico
+        flyY = constrain(pkt.arg1 / 10.0f, 10.0f, 54.0f);
+        currentMood = MOOD_FLY;
+        nextMood = MOOD_FLY;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        targetEyeW = 36.0f;
+        targetEyeH = 42.0f;
+        stateStartTime = now;
+        stateDuration = 4800;
+        lastInteractionTime = now;
+      }
+      break;
+
+    case MN_SLAM_WAVE:
+      // Effetto Domino: l'amico ha appena sbattuto verso di noi -> ci spaventiamo o riceviamo l'onda d'urto!
+      if (currentMood != MOOD_SLAM && holdStage == 0) {
+        lastSlamSyncTime = now;
+        pendingSocialAction = 3;
+        pendingSocialTime = now + 200; // Sincronizzato con il BONK dell'amico
+        pendingSocialArg1 = pkt.arg1;
+      }
+      break;
+
+    case MN_PARTY:
+      // DJ Party sincronizzato!
+      if (currentMood != MOOD_MUSIC && currentMood != MOOD_SLAM && holdStage == 0) {
+        lastPartySyncTime = now;
+        petHappiness = min(100, petHappiness + 6);
+        forceMood(MOOD_MUSIC);
+      }
+      break;
+
+    case MN_YAWN:
+      // Sbadiglio contagioso dopo 900 ms!
+      if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK || currentMood == MOOD_BORED) {
+        lastYawnSyncTime = now;
+        pendingSocialAction = 2;
+        pendingSocialTime = now + 900;
+      }
+      break;
+
+    case MN_SNEEZE:
+      // L'amico ha starnutito -> ci spaventiamo (e se è raffreddato 15% chance di contagio!)
+      if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) {
+        if (pkt.senderSick && !petIsSick && random(100) < 15) {
+          petIsSick = true;
+        }
+        forceMood(MOOD_SURPRISED);
+      }
+      break;
+
+    case MN_PETTING:
+      // Gelosia! L'amico viene coccolato -> lo guardiamo storto/gelosi!
+      if ((currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) && holdStage == 0) {
+        targetX = lookTowardPeerX;
+        forceMood((random(2) == 0) ? MOOD_SUSPICIOUS : MOOD_ANGRY);
+      }
+      break;
+
+    case MN_RPS_START:
+      // Sfida a Morra Cinese ricevuta dall'amico!
+      if (currentMood != MOOD_SLAM && holdStage == 0) {
+        rpsBattleActive = true;
+        rpsPeerChoice = (int8_t)constrain(pkt.arg1, 0, 2);
+        rpsChoice = random(3);
+        rpsOutcomeScheduled = false;
+        currentMood = MOOD_RPS;
+        nextMood = MOOD_RPS;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        stateStartTime = now;
+        stateDuration = 4600;
+        lastInteractionTime = now;
+        triggerSound(SND_DICE_ROLL, 1400);
+        // Risponde subito con la propria mossa
+        macNetSend(MN_RPS_REPLY, pkt.senderId, (int16_t)rpsChoice, 0);
+        // Schedula reazione vittoria/sconfitta dopo 3.3s (così prima vediamo le mosse!)
+        pendingSocialAction = 4;
+        pendingSocialTime = now + 3300;
+        rpsOutcomeScheduled = true;
+      }
+      break;
+
+    case MN_RPS_REPLY:
+      if (rpsBattleActive && currentMood == MOOD_RPS) {
+        rpsPeerChoice = (int8_t)constrain(pkt.arg1, 0, 2);
+        if (!rpsOutcomeScheduled) {
+          pendingSocialAction = 4;
+          pendingSocialTime = stateStartTime + 3300;
+          if ((long)(pendingSocialTime - now) < 600) pendingSocialTime = now + 600;
+          rpsOutcomeScheduled = true;
+        }
+      }
+      break;
+
+    case MN_DICE_START:
+      if (currentMood != MOOD_SLAM && !alarmRinging && holdStage == 0) {
+        diceBattleActive = true;
+        dicePeerValue = (int8_t)constrain(pkt.arg1, 1, 6);
+        diceValue = (uint8_t)random(1, 7);
+        diceOutcomeScheduled = false;
+        display.invertDisplay(false);
+        currentMood = MOOD_DICE;
+        nextMood = MOOD_DICE;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        stateStartTime = now;
+        stateDuration = 4600;
+        lastInteractionTime = now;
+        triggerSound(SND_DICE_ROLL, 1400);
+        macNetSend(MN_DICE_REPLY, pkt.senderId, (int16_t)diceValue, 0);
+        pendingSocialAction = 5;
+        pendingSocialTime = now + 3300;
+        diceOutcomeScheduled = true;
+      }
+      break;
+
+    case MN_DICE_REPLY:
+      if (diceBattleActive && currentMood == MOOD_DICE) {
+        dicePeerValue = (int8_t)constrain(pkt.arg1, 1, 6);
+        if (!diceOutcomeScheduled) {
+          pendingSocialAction = 5;
+          pendingSocialTime = stateStartTime + 3300;
+          if ((long)(pendingSocialTime - now) < 600) pendingSocialTime = now + 600;
+          diceOutcomeScheduled = true;
+        }
+      }
+      break;
+
+    case MN_LASER_FIRE:
+      if (currentMood != MOOD_SLAM && !alarmRinging && holdStage == 0) {
+        display.invertDisplay(false);
+        laserVolley = (uint8_t)constrain(pkt.arg1 + 1, 1, 6);
+        laserPacketSent = false;
+        laserImpactDone = false;
+        // 62% scudo + contrattacco (fino al 3o scambio), altrimenti colpo a segno KO!
+        bool isHit = (laserVolley >= 4) || (random(100) < 38);
+        laserRole = isHit ? 3 : 2;
+        currentMood = MOOD_LASER_DUEL;
+        nextMood = MOOD_LASER_DUEL;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        targetX = lookTowardPeerX;
+        targetY = 0.0f;
+        stateStartTime = now;
+        stateDuration = isHit ? 1750 : 4800;
+        lastInteractionTime = now;
+        triggerSound(SND_LASER_SABER, 420);
+      }
+      break;
+
+    case MN_LASER_HIT:
+      // Abbiamo colpito l'amico! Festeggiamo da vero Jedi/Arcade!
+      if (!alarmRinging && holdStage == 0) {
+        laserRole = 0;
+        petHappiness = min(100, petHappiness + 10);
+        forceMood((random(2) == 0) ? MOOD_COOL : MOOD_OVERJOYED);
+      }
+      break;
+
+    case MN_BOMB_PASS:
+      if (currentMood != MOOD_SLAM && !alarmRinging && holdStage == 0) {
+        display.invertDisplay(false);
+        bombIsHere = true;
+        bombExploded = false;
+        bombTossingAnim = false;
+        bombFuseMs = max<int16_t>(380, pkt.arg1);
+        bombLastTickMs = now;
+        bombLastBeepMs = now;
+        bombAutoTossAt = now + (unsigned long)random(950, 1950);
+        bombWaitingSince = now;
+        currentMood = MOOD_HOT_POTATO;
+        nextMood = MOOD_HOT_POTATO;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        stateStartTime = now;
+        stateDuration = 14000;
+        lastInteractionTime = now;
+        triggerSound(SND_PONG, 110);
+      }
+      break;
+
+    case MN_BOMB_BOOM:
+      // La bomba è esplosa in mano all'amico! Siamo salvi e ridiamo!
+      if (currentMood == MOOD_HOT_POTATO && !bombIsHere) {
+        petHappiness = min(100, petHappiness + 10);
+        forceMood(MOOD_OVERJOYED);
+        triggerSound(SND_GIGGLE, 750);
+      }
+      break;
+
+    case MN_COPYCAT:
+      if (currentMood != MOOD_SLAM && !alarmRinging && holdStage == 0) {
+        pendingSocialAction = 6;
+        pendingSocialTime = now + 520;
+        pendingSocialArg1 = pkt.arg1; // Mood da imitare
+        pendingSocialArg2 = pkt.arg2; // Numero round (1..3)
+      }
+      break;
+
+    case MN_JUKEBOX_SYNC:
+      if (!alarmRinging && holdStage == 0) {
+        petHappiness = min(100, petHappiness + 8);
+        startJukeboxSong((int8_t)constrain(pkt.arg1, 0, JUKEBOX_COUNT - 1));
+      }
+      break;
+
+    default: break;
+  }
+}
+
+void updateMacNet(unsigned long now) {
+  if (!macNetReady) return;
+
+  // 1. Svuota in sicurezza la coda di ricezione ESP-NOW nel contesto di loop()
+  while (macNetRxTail != macNetRxHead) {
+    MacNetRxItem item = macNetRxQueue[macNetRxTail];
+    macNetRxTail = (macNetRxTail + 1) % MACNET_RX_QUEUE_SIZE;
+    handleMacNetPacket(item.pkt, item.rssi, now);
+  }
+
+  // 2. Timeout peer offline dopo 9 secondi senza heartbeat
+  if (peerOnline && (now - peerLastSeen > 9000UL)) {
+    peerOnline = false;
+    greetedCurrentPeer = false;
+  }
+
+  // 3. Auto-scansione canali 1..13 se offline senza amico (così trova subito un Mac connesso a qualsiasi router!)
+  static uint8_t scanCh = 1;
+  static unsigned long lastScanStepMs = 0;
+  if (socialEnabled && !peerOnline && WiFi.status() != WL_CONNECTED && (now - lastScanStepMs >= 1100UL)) {
+    lastScanStepMs = now;
+    scanCh = (scanCh % 13) + 1;
+    esp_wifi_set_channel(scanCh, WIFI_SECOND_CHAN_NONE);
+    macNetSend(MN_HEARTBEAT, 0, 0, 0);
+    lastHeartbeatSent = now;
+  }
+
+  // 4. Heartbeat ogni 2,5 secondi
+  if (socialEnabled && (now - lastHeartbeatSent >= 2500UL)) {
+    lastHeartbeatSent = now;
+    macNetSend(MN_HEARTBEAT, 0, 0, 0);
+  }
+
+  // 4. Micro-dialogo & Giochi Spontanei 2x ogni ~85 secondi quando due Mac sono vicini in quiete
+  if (isSocialPeerReady() && !oledIsOff && !alarmRinging && holdStage == 0 &&
+      (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) &&
+      (myNodeId < peerNodeId) && (now - lastSocialChatter >= 85000UL)) {
+    lastSocialChatter = now;
+    uint8_t pick = (uint8_t)(esp_random() % 7);
+    if (pick == 0) {
+      targetX = (getEffectiveSide() == 1) ? 13.0f : -13.0f;
+      macNetSend(MN_HELLO, peerNodeId, 0, 0);
+      forceMood((random(2) == 0) ? MOOD_HAPPY : MOOD_LOVE);
+    } else if (pick == 1) {
+      ballIsHere = true;
+      forceMood(MOOD_PINGPONG);
+    } else if (pick == 2) {
+      startLaserDuelAsInitiator();
+    } else if (pick == 3) {
+      startHotPotatoAsInitiator();
+    } else if (pick == 4) {
+      startDiceBattleAsInitiator();
+    } else if (pick == 5) {
+      startRpsBattleAsInitiator();
+    } else {
+      startCopycatAsInitiator();
+    }
+  }
+
+  // 5. Esegue eventuale azione social differita (dialogo, sbadiglio, domino, Morra, Dadi, Scimmieggia)
+  if (pendingSocialAction != 0 && (long)(now - pendingSocialTime) >= 0) {
+    uint8_t act = pendingSocialAction;
+    int16_t a1 = pendingSocialArg1;
+    int16_t a2 = pendingSocialArg2;
+    pendingSocialAction = 0;
+
+    if (oledIsOff || holdStage > 0 || alarmRinging) return;
+
+    if (act == 1) {
+      // Risposta vocale al saluto dell'amico!
+      macNetSend(MN_CHIRP_REPLY, (uint16_t)a1, 0, 0);
+      petHappiness = min(100, petHappiness + 5);
+      forceMood((random(2) == 0) ? MOOD_LOVE : MOOD_WINK);
+    } else if (act == 2) {
+      // Sbadiglio contagioso!
+      if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) forceMood(MOOD_YAWN);
+    } else if (act == 3) {
+      // Effetto Domino dallo schianto dell'amico!
+      if (currentMood != MOOD_SLAM) {
+        if (random(2) == 0) triggerEyeSlam((int8_t)a1, 5.5f);
+        else                forceMood(MOOD_SURPRISED);
+      }
+    } else if (act == 4 && rpsBattleActive && rpsPeerChoice >= 0) {
+      // Esito Sfida Morra Cinese! (0=Sasso, 1=Carta, 2=Forbice)
+      rpsBattleActive = false;
+      rpsOutcomeScheduled = false;
+      if (rpsChoice == rpsPeerChoice) {
+        forceMood(MOOD_SURPRISED); // Pareggio!
+      } else if ((rpsChoice == 0 && rpsPeerChoice == 2) ||
+                 (rpsChoice == 1 && rpsPeerChoice == 0) ||
+                 (rpsChoice == 2 && rpsPeerChoice == 1)) {
+        petHappiness = min(100, petHappiness + 10);
+        forceMood(MOOD_OVERJOYED); // Vittoria!
+      } else {
+        forceMood((random(2) == 0) ? MOOD_ANGRY : MOOD_SAD_MAC); // Sconfitta!
+      }
+      rpsPeerChoice = -1;
+    } else if (act == 5 && diceBattleActive && dicePeerValue > 0) {
+      // Esito Sfida Dadi 2x!
+      diceBattleActive = false;
+      diceOutcomeScheduled = false;
+      if ((int8_t)diceValue == dicePeerValue) {
+        forceMood(MOOD_SURPRISED); // Pareggio!
+      } else if ((int8_t)diceValue > dicePeerValue) {
+        petHappiness = min(100, petHappiness + 10);
+        forceMood(MOOD_OVERJOYED); // Vittoria!
+      } else {
+        forceMood((random(2) == 0) ? MOOD_ANGRY : MOOD_SAD_MAC); // Sconfitta!
+      }
+      dicePeerValue = -1;
+    } else if (act == 6) {
+      // Scimmieggia (Follower): imita esattamente la faccina fatta dall'amico!
+      if (a1 >= 0 && a1 < (int16_t)MOOD_ALARM) {
+        forceMood((Mood)a1);
+        stateDuration = 2200;
+      }
+      if (a2 >= 3) {
+        pendingSocialAction = 8;
+        pendingSocialTime = now + 2250;
+      }
+    } else if (act == 7) {
+      // Scimmieggia (Leader): lancia il round successivo (2 o 3)!
+      uint8_t nextRound = (uint8_t)a2;
+      uint8_t nextFace = pickCopycatMood((uint8_t)a1);
+      forceMood((Mood)nextFace);
+      stateDuration = 2400;
+      if (isSocialPeerReady()) {
+        macNetSend(MN_COPYCAT, peerNodeId, (int16_t)nextFace, (int16_t)nextRound);
+      }
+      if (nextRound < 3) {
+        pendingSocialAction = 7;
+        pendingSocialTime = now + 2550;
+        pendingSocialArg1 = (int16_t)nextFace;
+        pendingSocialArg2 = (int16_t)(nextRound + 1);
+      } else {
+        pendingSocialAction = 8;
+        pendingSocialTime = now + 2600;
+      }
+    } else if (act == 8) {
+      // Risata finale sincronizzata dopo Scimmieggia!
+      petHappiness = min(100, petHappiness + 8);
+      forceMood(MOOD_HAPPY);
+      triggerSound(SND_GIGGLE, 750);
+    }
+  }
+}
+
+// =========================================================================
+// BLUETOOTH BLE IPHONE NATIVO — APPLE ANCS + AMS MUSICA + AZIONI + PRESENZA
+// =========================================================================
+static const char* ANCS_SVC_UUID_STR = "7905F431-B5CE-4E99-A40F-4B1E122D00D0";
+static const char* ANCS_NS_UUID_STR  = "9FBF120D-6301-42D9-8C58-25E699A21DBD";
+static const char* ANCS_CP_UUID_STR  = "69D1D8F3-45E1-49A8-9821-9BBDFDAAD9D9";
+static const char* ANCS_DS_UUID_STR  = "22EAC6E9-24D6-4BB5-BE44-B36ACE7C7BFB";
+
+static const char* AMS_SVC_UUID_STR  = "89D3502B-0F36-433A-8EF4-C502AD55F8DC";
+static const char* AMS_RC_UUID_STR   = "9B3C81D8-57B1-4A8A-B8DF-0E56F7CA51C2";
+static const char* AMS_EU_UUID_STR   = "2F7CABCE-808D-411F-9A0C-BB92BA96C102";
+
+#define BLE_NOTIFY_Q_SIZE 4
+static BleNotifyItem bleNotifyQ[BLE_NOTIFY_Q_SIZE];
+static volatile uint8_t bleNotifyHead = 0;
+static volatile uint8_t bleNotifyTail = 0;
+static portMUX_TYPE bleNotifyMux = portMUX_INITIALIZER_UNLOCKED;
+
+struct AncsUidEvent {
+  uint32_t uid;
+  uint8_t catId;
+  uint8_t flags;
+};
+#define ANCS_UID_Q_SIZE 6
+static AncsUidEvent ancsUidQ[ANCS_UID_Q_SIZE];
+static volatile uint8_t ancsUidHead = 0;
+static volatile uint8_t ancsUidTail = 0;
+
+static TaskHandle_t ancsTaskHandle = nullptr;
+static BLEServer *pBleServer = nullptr;
+static BLECharacteristic *pNusTxChar = nullptr;
+
+// UUID Nordic UART Service (NUS) per supporto nativo Android (MacroDroid, Tasker, Chronos, Web Bluetooth)
+static const char* NUS_SVC_UUID_STR = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+static const char* NUS_RX_UUID_STR  = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
+static const char* NUS_TX_UUID_STR  = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
+
+// Buffer di riassemblaggio risposte Data Source ANCS (multi-pacchetto TLV)
+static uint8_t ancsRxBuf[256];
+static volatile uint16_t ancsRxLen = 0;
+static volatile bool ancsWaitingData = false;
+static volatile uint32_t ancsExpectUid = 0;
+static volatile uint8_t ancsExpectCat = 0;
+static volatile uint8_t ancsExpectFlags = 0;
+static volatile unsigned long ancsReqStartMs = 0;
+static volatile bool ancsAuthPending = false;
+static volatile bool ancsDisconnPending = false;
+
+static void ancsUnreadAdd(uint32_t uid) {
+  if (uid == 0) return;
+  portENTER_CRITICAL(&bleNotifyMux);
+  for (uint8_t i = 0; i < ancsUnreadCount; i++) {
+    if (ancsUnreadUids[i] == uid) {
+      portEXIT_CRITICAL(&bleNotifyMux);
+      return;
+    }
+  }
+  if (ancsUnreadCount < ANCS_UNREAD_MAX) {
+    ancsUnreadUids[ancsUnreadCount++] = uid;
+  } else {
+    memmove(&ancsUnreadUids[0], &ancsUnreadUids[1], (ANCS_UNREAD_MAX - 1) * sizeof(uint32_t));
+    ancsUnreadUids[ANCS_UNREAD_MAX - 1] = uid;
+  }
+  portEXIT_CRITICAL(&bleNotifyMux);
+}
+
+void ancsUnreadRemove(uint32_t uid) {
+  if (uid == 0) return;
+  portENTER_CRITICAL(&bleNotifyMux);
+  for (uint8_t i = 0; i < ancsUnreadCount; i++) {
+    if (ancsUnreadUids[i] == uid) {
+      for (uint8_t j = i; j + 1 < ancsUnreadCount; j++) {
+        ancsUnreadUids[j] = ancsUnreadUids[j + 1];
+      }
+      ancsUnreadCount--;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&bleNotifyMux);
+}
+
+static void enqueueBleNotify(uint8_t icon, const char *title, const char *msg, unsigned long durMs,
+                             uint32_t uid = 0, uint8_t flags = 0, uint8_t catId = 0) {
+  portENTER_CRITICAL(&bleNotifyMux);
+  uint8_t nextH = (bleNotifyHead + 1) % BLE_NOTIFY_Q_SIZE;
+  if (nextH == bleNotifyTail) {
+    bleNotifyTail = (bleNotifyTail + 1) % BLE_NOTIFY_Q_SIZE;
+  }
+  BleNotifyItem &it = bleNotifyQ[bleNotifyHead];
+  it.icon = icon;
+  it.uid = uid;
+  it.flags = flags;
+  it.catId = catId;
+  strncpy(it.title, title ? title : "IPHONE", sizeof(it.title) - 1);
+  it.title[sizeof(it.title) - 1] = '\0';
+  strncpy(it.msg, msg ? msg : "", sizeof(it.msg) - 1);
+  it.msg[sizeof(it.msg) - 1] = '\0';
+  it.durMs = durMs;
+  bleNotifyHead = nextH;
+  portEXIT_CRITICAL(&bleNotifyMux);
+}
+
+static void enqueueAncsUid(uint32_t uid, uint8_t catId, uint8_t flags) {
+  portENTER_CRITICAL(&bleNotifyMux);
+  uint8_t nextH = (ancsUidHead + 1) % ANCS_UID_Q_SIZE;
+  if (nextH != ancsUidTail) {
+    ancsUidQ[ancsUidHead].uid = uid;
+    ancsUidQ[ancsUidHead].catId = catId;
+    ancsUidQ[ancsUidHead].flags = flags;
+    ancsUidHead = nextH;
+  }
+  portEXIT_CRITICAL(&bleNotifyMux);
+  if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+}
+
+static bool dequeueAncsUid(uint32_t &outUid, uint8_t &outCat, uint8_t &outFlags) {
+  bool ok = false;
+  portENTER_CRITICAL(&bleNotifyMux);
+  if (ancsUidHead != ancsUidTail) {
+    outUid = ancsUidQ[ancsUidTail].uid;
+    outCat = ancsUidQ[ancsUidTail].catId;
+    outFlags = ancsUidQ[ancsUidTail].flags;
+    ancsUidTail = (ancsUidTail + 1) % ANCS_UID_Q_SIZE;
+    ok = true;
+  }
+  portEXIT_CRITICAL(&bleNotifyMux);
+  return ok;
+}
+
+void sendAncsNotificationAction(uint32_t uid, uint8_t actionId) {
+  if (!bleAncsReady || uid == 0) return;
+  portENTER_CRITICAL(&bleNotifyMux);
+  ancsPendingActUid = uid;
+  ancsPendingActId = actionId; // 0 = Positive (Rispondi), 1 = Negative (Rifiuta / Cancella)
+  portEXIT_CRITICAL(&bleNotifyMux);
+  if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+}
+
+void sendAndroidBleTx(const char *msg) {
+  if (!bleAndroidMode || !bleIphoneConnected || !pNusTxChar || !msg) return;
+  pNusTxChar->setValue((uint8_t *)msg, strlen(msg));
+  pNusTxChar->notify();
+}
+
+static void sendChronosRaw(const uint8_t *buf, size_t len) {
+  if (!bleIphoneConnected || !pNusTxChar || !buf || len == 0) return;
+  pNusTxChar->setValue((uint8_t *)buf, len);
+  pNusTxChar->notify();
+}
+
+static void sendChronosInfo() {
+  // Handshake ChronosESP32 v1.9.1 così l'app Chronos su Android sincronizza notifiche, chiamate, ora e musica!
+  static const uint8_t infoCmd[20] = {
+    0xAB, 0x00, 0x11, 0xFF, 0x92, 0xC0, 0x01, 0x5B, 0x00, 0xFB,
+    0x1E, 0x40, 0xC0, 0x0E, 0x32, 0x28, 0x00, 0xE2, 0x00, 0x80
+  };
+  sendChronosRaw(infoCmd, sizeof(infoCmd));
+}
+
+void sendAmsRemoteCommand(uint8_t cmdId) {
+  if (bleAmsReady) {
+    portENTER_CRITICAL(&bleNotifyMux);
+    amsPendingCmd = cmdId; // 0x02 = Toggle Play/Pause, 0x03 = Next, 0x04 = Prev
+    portEXIT_CRITICAL(&bleNotifyMux);
+    if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+  } else if (bleChronosMode && bleIphoneConnected) {
+    // Controlli musica nativi Chronos Android (MUSIC_TOGGLE=0x9900, NEXT=0x9D03, PREV=0x9D02)
+    uint16_t ctrl = (cmdId == 0x03) ? 0x9D03 : ((cmdId == 0x04) ? 0x9D02 : 0x9900);
+    uint8_t musicCmd[7] = {0xAB, 0x00, 0x04, 0xFF, (uint8_t)(ctrl >> 8), 0x80, (uint8_t)(ctrl & 0xFF)};
+    sendChronosRaw(musicCmd, sizeof(musicCmd));
+  } else if (bleAndroidMode && bleIphoneConnected) {
+    if (cmdId == 0x02)      sendAndroidBleTx("ACT|PLAY_PAUSE");
+    else if (cmdId == 0x03) sendAndroidBleTx("ACT|NEXT");
+    else if (cmdId == 0x04) sendAndroidBleTx("ACT|PREV");
+  }
+}
+
+static uint8_t ancsCatToIcon(uint8_t catId) {
+  switch (catId) {
+    case 1: return NICON_CALL; // Incoming Call
+    case 2: return NICON_CALL; // Missed Call
+    case 4: return NICON_MSG;  // Social (WhatsApp, SMS, Telegram, iMessage)
+    case 5: return NICON_CAL;  // Schedule / Calendar
+    case 6: return NICON_MAIL; // Email
+    default: return NICON_BELL;
+  }
+}
+
+static const char* ancsCatDefaultTitle(uint8_t catId) {
+  switch (catId) {
+    case 1: return "CHIAMATA!";
+    case 2: return "PERSA";
+    case 4: return "MESSAGGIO";
+    case 5: return "CALENDARIO";
+    case 6: return "EMAIL";
+    default: return "IPHONE";
+  }
+}
+
+static void ancsDispatchParsed(uint32_t uid, uint8_t catId, uint8_t flags, const char *appId, const char *title, const char *msg) {
+  uint8_t icon = ancsCatToIcon(catId);
+  bool isAlarm = (appId && strstr(appId, "mobiletimer") != nullptr);
+  if (isAlarm) {
+    icon = NICON_ALARM;
+  }
+  const char *useTitle = (title && title[0] != '\0') ? title : (isAlarm ? "TIMER!" : ancsCatDefaultTitle(catId));
+  const char *useMsg = (msg && msg[0] != '\0') ? msg : (catId == 1 ? "IN ARRIVO..." : (isAlarm ? "SVEGLIA / TIMER!" : useTitle));
+  unsigned long dur = (catId == 1 || isAlarm) ? 11000UL : 0UL;
+  enqueueBleNotify(icon, useTitle, useMsg, dur, uid, flags, catId);
+}
+
+static void ancsHandleNotificationSource(const uint8_t *pData, size_t len) {
+  if (!pData || len < 8) return;
+  uint8_t eventId = pData[0];    // 0=Added, 1=Modified, 2=Removed
+  uint8_t eventFlags = pData[1]; // bit 2=PreExisting, bit 3=PositiveAction, bit 4=NegativeAction
+  uint8_t catId = pData[2];
+  uint32_t uid = (uint32_t)pData[4] | ((uint32_t)pData[5] << 8) |
+                 ((uint32_t)pData[6] << 16) | ((uint32_t)pData[7] << 24);
+
+  if (eventId == 2) {
+    // Notifica letta/chiusa su iPhone: rimuove il badge non lette e chiude eventuale chiamata/banner attivo!
+    ancsUnreadRemove(uid);
+    if (notifyAncsUid != 0 && notifyAncsUid == uid) {
+      bleDismissCurrentNotify = true;
+    }
+    return;
+  }
+  if (eventId != 0) return;          // Solo nuove notifiche
+  if (eventFlags & 0x04) return;     // Ignora notifiche vecchie già presenti su iPhone
+
+  if (catId == 2 || catId == 4 || catId == 6) {
+    ancsUnreadAdd(uid);
+  }
+  bleAncsRxCount++;
+  Serial.printf("ANCS NS: new uid=%lu cat=%u flags=0x%02X\n", (unsigned long)uid, catId, eventFlags);
+  enqueueAncsUid(uid, catId, eventFlags);
+}
+
+static void ancsTryParseDataBuffer(bool forceFlush) {
+  if (!ancsWaitingData) return;
+  uint16_t n = ancsRxLen;
+  if (n < 5) {
+    if (forceFlush) {
+      uint32_t u = ancsExpectUid;
+      uint8_t c = ancsExpectCat;
+      uint8_t f = ancsExpectFlags;
+      ancsWaitingData = false;
+      if (c == 1) ancsDispatchParsed(u, 1, f, "", "CHIAMATA!", "IN ARRIVO...");
+    }
+    return;
+  }
+  if (ancsRxBuf[0] != 0x00) {
+    if (forceFlush) ancsWaitingData = false;
+    return;
+  }
+  uint32_t respUid = (uint32_t)ancsRxBuf[1] | ((uint32_t)ancsRxBuf[2] << 8) |
+                     ((uint32_t)ancsRxBuf[3] << 16) | ((uint32_t)ancsRxBuf[4] << 24);
+  if (respUid != ancsExpectUid) {
+    if (forceFlush) ancsWaitingData = false;
+    return;
+  }
+
+  char appBuf[44] = "";
+  char titleBuf[28] = "";
+  char msgBuf[68] = "";
+  bool gotTitle = false;
+  bool gotMsg = false;
+  uint16_t pos = 5;
+
+  while (pos + 3 <= n) {
+    uint8_t attrId = ancsRxBuf[pos];
+    uint16_t attrLen = (uint16_t)ancsRxBuf[pos + 1] | ((uint16_t)ancsRxBuf[pos + 2] << 8);
+    pos += 3;
+    if (pos + attrLen > n) {
+      if (!forceFlush) return;
+      attrLen = n - pos;
+    }
+    if (attrId == 0) {
+      uint16_t cp = min<uint16_t>(attrLen, sizeof(appBuf) - 1);
+      memcpy(appBuf, ancsRxBuf + pos, cp);
+      appBuf[cp] = '\0';
+    } else if (attrId == 1) {
+      uint16_t cp = min<uint16_t>(attrLen, sizeof(titleBuf) - 1);
+      memcpy(titleBuf, ancsRxBuf + pos, cp);
+      titleBuf[cp] = '\0';
+      gotTitle = true;
+    } else if (attrId == 3) {
+      uint16_t cp = min<uint16_t>(attrLen, sizeof(msgBuf) - 1);
+      memcpy(msgBuf, ancsRxBuf + pos, cp);
+      msgBuf[cp] = '\0';
+      gotMsg = true;
+    }
+    pos += attrLen;
+  }
+
+  if ((gotTitle && gotMsg) || forceFlush) {
+    uint32_t u = ancsExpectUid;
+    uint8_t cat = ancsExpectCat;
+    uint8_t flg = ancsExpectFlags;
+    ancsWaitingData = false;
+    ancsRxLen = 0;
+    if (gotTitle || gotMsg || cat == 1) {
+      ancsDispatchParsed(u, cat, flg, appBuf, titleBuf, msgBuf);
+    }
+  }
+}
+
+static void ancsHandleDataSource(const uint8_t *pData, size_t len) {
+  if (!pData || len == 0 || !ancsWaitingData) return;
+  uint16_t space = sizeof(ancsRxBuf) - ancsRxLen;
+  uint16_t cp = (len < space) ? (uint16_t)len : space;
+  if (cp > 0) {
+    memcpy(ancsRxBuf + ancsRxLen, pData, cp);
+    ancsRxLen += cp;
+  }
+  ancsTryParseDataBuffer(false);
+  if (!ancsWaitingData && ancsTaskHandle) {
+    xTaskNotifyGive(ancsTaskHandle);
+  }
+}
+
+// --- Parser Apple Media Service (AMS: PlaybackInfo + Artist + Title) ---
+static void amsHandleEntityUpdate(const uint8_t *pData, size_t len) {
+  if (!pData || len < 3) return;
+  uint8_t entityId = pData[0]; // 0=Player, 1=Queue, 2=Track
+  uint8_t attrId   = pData[1];
+  const char *val  = (const char *)(pData + 3);
+  size_t valLen    = len - 3;
+
+  if (entityId == 0 && attrId == 1 && valLen >= 1) {
+    // PlaybackInfo: "<state>,<rate>,<elapsed>" -> '1' = Playing, '0' = Paused
+    bool nowPlaying = (val[0] == '1');
+    bool wasPlaying = amsPlaying;
+    amsPlaying = nowPlaying;
+    if (nowPlaying && !wasPlaying) {
+      amsTrackUpdated = true;
+    }
+    Serial.printf("AMS: playback=%s\n", nowPlaying ? "PLAYING" : "PAUSED");
+  } else if (entityId == 2 && attrId == 0) {
+    // Track Artist
+    portENTER_CRITICAL(&bleNotifyMux);
+    size_t cp = min<size_t>(valLen, sizeof(amsArtist) - 1);
+    memcpy(amsArtist, val, cp);
+    amsArtist[cp] = '\0';
+    portEXIT_CRITICAL(&bleNotifyMux);
+    if (amsPlaying) amsTrackUpdated = true;
+  } else if (entityId == 2 && attrId == 2) {
+    // Track Title
+    bool changed = false;
+    portENTER_CRITICAL(&bleNotifyMux);
+    size_t cp = min<size_t>(valLen, sizeof(amsTitle) - 1);
+    char tmp[48];
+    memcpy(tmp, val, cp);
+    tmp[cp] = '\0';
+    if (strcmp(amsTitle, tmp) != 0) {
+      strcpy(amsTitle, tmp);
+      changed = true;
+    }
+    portEXIT_CRITICAL(&bleNotifyMux);
+    if (changed && amsPlaying) amsTrackUpdated = true;
+  }
+}
+
+#if defined(CONFIG_BLUEDROID_ENABLED)
+static esp_bd_addr_t ancsPeerAddr;
+static esp_ble_addr_type_t ancsPeerAddrType = BLE_ADDR_TYPE_RANDOM;
+static BLEClient *pAncsClient = nullptr;
+static BLERemoteCharacteristic *pAncsCpChar = nullptr;
+static BLERemoteCharacteristic *pAmsRcChar = nullptr;
+
+class MacBleServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *pServer, esp_ble_gatts_cb_param_t *param) override {
+    bleIphoneConnected = true;
+    bleEverConnected = true;
+    bleDisconnectedAt = 0;
+    bleWakeFromReconnect = true;
+    memcpy(ancsPeerAddr, param->connect.remote_bda, sizeof(esp_bd_addr_t));
+    esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT_NO_MITM);
+    Serial.println(F("BLE: iPhone connesso, avvio sicurezza/pairing..."));
+  }
+  void onDisconnect(BLEServer *pServer) override {
+    bleIphoneConnected = false;
+    bleAncsReady = false;
+    bleAmsReady = false;
+    bleAndroidMode = false;
+    bleChronosMode = false;
+    amsPlaying = false;
+    ancsWaitingData = false;
+    bleDisconnectedAt = millis();
+    ancsDisconnPending = true;
+    if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+    Serial.println(F("BLE: Telefono disconnesso, riprendo advertising."));
+  }
+};
+
+class MacBleSecurityCallbacks : public BLESecurityCallbacks {
+  uint32_t onPassKeyRequest() override { return 123456; }
+  void onPassKeyNotify(uint32_t pass_key) override {}
+  bool onConfirmPIN(uint32_t pin) override { return true; }
+  bool onSecurityRequest() override { return true; }
+  void onAuthenticationComplete(esp_ble_auth_cmpl_t desc) override {
+    if (desc.success) {
+      memcpy(ancsPeerAddr, desc.bd_addr, sizeof(esp_bd_addr_t));
+      ancsPeerAddrType = desc.addr_type;
+      bleIphoneConnected = true;
+      bleEverConnected = true;
+      bleDisconnectedAt = 0;
+      ancsAuthPending = true;
+      if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+      Serial.println(F("BLE: Pairing/Crittografia iPhone OK!"));
+    } else {
+      Serial.printf("BLE: Autenticazione fallita (reason=0x%X)\n", desc.fail_reason);
+    }
+  }
+};
+
+static void ancsCleanupClient() {
+  pAncsCpChar = nullptr;
+  pAmsRcChar = nullptr;
+  bleAncsReady = false;
+  bleAmsReady = false;
+  amsPlaying = false;
+  if (pAncsClient != nullptr) {
+    if (pAncsClient->isConnected()) pAncsClient->disconnect();
+    delete pAncsClient;
+    pAncsClient = nullptr;
+  }
+}
+
+static bool ancsConnectAndSubscribe() {
+  ancsCleanupClient();
+  vTaskDelay(pdMS_TO_TICKS(350));
+  if (!bleIphoneConnected) return false;
+
+  pAncsClient = BLEDevice::createClient();
+  if (!pAncsClient) return false;
+
+  BLEAddress addr(ancsPeerAddr, ancsPeerAddrType);
+  if (!pAncsClient->connect(addr, ancsPeerAddrType, 5000)) {
+    Serial.println(F("ANCS: connect GATT client fallita."));
+    ancsCleanupClient();
+    return false;
+  }
+  pAncsClient->setMTU(247);
+  BLERemoteService *pSvc = pAncsClient->getService(BLEUUID(ANCS_SVC_UUID_STR));
+  if (!pSvc) {
+    Serial.println(F("ANCS: servizio Apple ANCS non trovato (permesso notifiche?)."));
+    ancsCleanupClient();
+    return false;
+  }
+  BLERemoteCharacteristic *pDs = pSvc->getCharacteristic(BLEUUID(ANCS_DS_UUID_STR));
+  BLERemoteCharacteristic *pNs = pSvc->getCharacteristic(BLEUUID(ANCS_NS_UUID_STR));
+  pAncsCpChar = pSvc->getCharacteristic(BLEUUID(ANCS_CP_UUID_STR));
+  if (!pDs || !pNs || !pAncsCpChar) {
+    Serial.println(F("ANCS: caratteristiche mancanti."));
+    ancsCleanupClient();
+    return false;
+  }
+
+  pDs->registerForNotify([](BLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
+    ancsHandleDataSource(data, len);
+  }, true, true);
+  vTaskDelay(pdMS_TO_TICKS(120));
+  pNs->registerForNotify([](BLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
+    ancsHandleNotificationSource(data, len);
+  }, true, true);
+
+  bleAncsReady = true;
+  Serial.println(F("OK: Apple ANCS attivo!"));
+
+  // Scoperta opzionale Apple Media Service (AMS) per DJ Mode & controllo musica
+  BLERemoteService *pAms = pAncsClient->getService(BLEUUID(AMS_SVC_UUID_STR));
+  if (pAms) {
+    pAmsRcChar = pAms->getCharacteristic(BLEUUID(AMS_RC_UUID_STR));
+    BLERemoteCharacteristic *pEu = pAms->getCharacteristic(BLEUUID(AMS_EU_UUID_STR));
+    if (pAmsRcChar && pEu) {
+      pEu->registerForNotify([](BLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
+        amsHandleEntityUpdate(data, len);
+      }, true, true);
+      vTaskDelay(pdMS_TO_TICKS(80));
+      uint8_t subPlayer[2] = {0x00, 0x01};
+      uint8_t subTrack[3]  = {0x02, 0x00, 0x02};
+      pEu->writeValue(subPlayer, sizeof(subPlayer), true);
+      vTaskDelay(pdMS_TO_TICKS(60));
+      pEu->writeValue(subTrack, sizeof(subTrack), true);
+      bleAmsReady = true;
+      Serial.println(F("OK: Apple Media Service (AMS) attivo!"));
+    }
+  }
+  return true;
+}
+
+static void ancsWriteControlPoint(const uint8_t *cmd, size_t len) {
+  if (pAncsCpChar && bleAncsReady) {
+    pAncsCpChar->writeValue((uint8_t *)cmd, len, true);
+  }
+}
+
+static void amsWriteRemoteCmd(uint8_t cmdId) {
+  if (pAmsRcChar && bleAmsReady) {
+    pAmsRcChar->writeValue(&cmdId, 1, true);
+  }
+}
+
+#elif defined(CONFIG_NIMBLE_ENABLED)
+static volatile uint16_t ancsConnHandle = BLE_HS_CONN_HANDLE_NONE;
+static volatile uint16_t ancsSvcStart = 0, ancsSvcEnd = 0;
+static volatile uint16_t ancsNsValH = 0, ancsNsCccdH = 0;
+static volatile uint16_t ancsDsValH = 0, ancsDsCccdH = 0;
+static volatile uint16_t ancsCpValH = 0;
+static volatile uint16_t amsSvcStart = 0, amsSvcEnd = 0;
+static volatile uint16_t amsRcValH = 0, amsEuValH = 0, amsEuCccdH = 0;
+static volatile int ancsDiscStepDone = 0;
+static volatile int ancsLastWriteStatus = 0;
+static struct ble_gap_event_listener ancsGapListener;
+
+static const ble_uuid128_t ANCS_SVC_UUID128 = BLE_UUID128_INIT(
+  0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, 0xA4, 0x99, 0x4E, 0xCE, 0xB5, 0x31, 0xF4, 0x05, 0x79
+);
+static const ble_uuid128_t ANCS_NS_UUID128 = BLE_UUID128_INIT(
+  0xBD, 0x1D, 0xA2, 0x99, 0xE6, 0x25, 0x58, 0x8C, 0xD9, 0x42, 0x01, 0x63, 0x0D, 0x12, 0xBF, 0x9F
+);
+static const ble_uuid128_t ANCS_CP_UUID128 = BLE_UUID128_INIT(
+  0xD9, 0xD9, 0xAA, 0xFD, 0xBD, 0x9B, 0x21, 0x98, 0xA8, 0x49, 0xE1, 0x45, 0xF3, 0xD8, 0xD1, 0x69
+);
+static const ble_uuid128_t ANCS_DS_UUID128 = BLE_UUID128_INIT(
+  0xFB, 0x7B, 0x7C, 0xCE, 0x6A, 0xB3, 0x44, 0xBE, 0xB5, 0x4B, 0xD6, 0x24, 0xE9, 0xC6, 0xEA, 0x22
+);
+
+// Apple Media Service (AMS) 128-bit UUIDs (little-endian)
+static const ble_uuid128_t AMS_SVC_UUID128 = BLE_UUID128_INIT(
+  0xDC, 0xF8, 0x55, 0xAD, 0x02, 0xC5, 0xF4, 0x8E, 0x3A, 0x43, 0x36, 0x0F, 0x2B, 0x50, 0xD3, 0x89
+);
+static const ble_uuid128_t AMS_RC_UUID128 = BLE_UUID128_INIT(
+  0xC2, 0x51, 0xCA, 0xF7, 0x56, 0x0E, 0xDF, 0xB8, 0x8A, 0x4A, 0xB1, 0x57, 0xD8, 0x81, 0x3C, 0x9B
+);
+static const ble_uuid128_t AMS_EU_UUID128 = BLE_UUID128_INIT(
+  0x02, 0xC1, 0x96, 0xBA, 0x92, 0xBB, 0x0C, 0x9A, 0x1F, 0x41, 0x8D, 0x80, 0xCE, 0xAB, 0x7C, 0x2F
+);
+
+static int ancsNimbleGapListenerCb(struct ble_gap_event *event, void *arg) {
+  if (event->type == BLE_GAP_EVENT_NOTIFY_RX && event->notify_rx.conn_handle == ancsConnHandle) {
+    uint16_t attrH = event->notify_rx.attr_handle;
+    uint8_t tmp[192];
+    uint16_t outLen = 0;
+    uint16_t pktLen = OS_MBUF_PKTLEN(event->notify_rx.om);
+    if (pktLen > sizeof(tmp)) pktLen = sizeof(tmp);
+    if (ble_hs_mbuf_to_flat(event->notify_rx.om, tmp, pktLen, &outLen) == 0 && outLen > 0) {
+      if (attrH == ancsNsValH)      ancsHandleNotificationSource(tmp, outLen);
+      else if (attrH == ancsDsValH) ancsHandleDataSource(tmp, outLen);
+      else if (attrH == amsEuValH)  amsHandleEntityUpdate(tmp, outLen);
+    }
+  }
+  return 0;
+}
+
+static int ancsNimbleSvcCb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           const struct ble_gatt_svc *service, void *arg) {
+  if (error->status == 0 && service != nullptr) {
+    if (arg == (void *)1) {
+      amsSvcStart = service->start_handle;
+      amsSvcEnd   = service->end_handle;
+    } else {
+      ancsSvcStart = service->start_handle;
+      ancsSvcEnd   = service->end_handle;
+    }
+  } else {
+    ancsDiscStepDone = 1;
+    if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+  }
+  return 0;
+}
+
+static int ancsNimbleChrCb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           const struct ble_gatt_chr *chr, void *arg) {
+  if (error->status == 0 && chr != nullptr) {
+    if (arg == (void *)1) {
+      if (ble_uuid_cmp(&chr->uuid.u, &AMS_RC_UUID128.u) == 0)      amsRcValH = chr->val_handle;
+      else if (ble_uuid_cmp(&chr->uuid.u, &AMS_EU_UUID128.u) == 0) amsEuValH = chr->val_handle;
+    } else {
+      if (ble_uuid_cmp(&chr->uuid.u, &ANCS_NS_UUID128.u) == 0)      ancsNsValH = chr->val_handle;
+      else if (ble_uuid_cmp(&chr->uuid.u, &ANCS_DS_UUID128.u) == 0) ancsDsValH = chr->val_handle;
+      else if (ble_uuid_cmp(&chr->uuid.u, &ANCS_CP_UUID128.u) == 0) ancsCpValH = chr->val_handle;
+    }
+  } else {
+    ancsDiscStepDone = 1;
+    if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+  }
+  return 0;
+}
+
+static int ancsNimbleDscCb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc, void *arg) {
+  if (error->status == 0 && dsc != nullptr) {
+    if (dsc->uuid.u.type == BLE_UUID_TYPE_16 && dsc->uuid.u16.value == 0x2902) {
+      uint16_t *target = (uint16_t *)arg;
+      if (target && *target == 0) *target = dsc->handle;
+    }
+  } else {
+    ancsDiscStepDone = 1;
+    if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+  }
+  return 0;
+}
+
+static int ancsNimbleWriteCb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg) {
+  ancsLastWriteStatus = error ? error->status : 0;
+  ancsDiscStepDone = 1;
+  if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+  return 0;
+}
+
+static int ancsNimbleCpWriteCb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               struct ble_gatt_attr *attr, void *arg) {
+  if (error && error->status != 0) {
+    Serial.printf("ANCS/AMS write err=%d\n", error->status);
+  }
+  return 0;
+}
+
+static bool ancsNimbleWaitStep(uint32_t timeoutMs) {
+  unsigned long t0 = millis();
+  while (!ancsDiscStepDone && (millis() - t0 < timeoutMs)) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+  }
+  return ancsDiscStepDone != 0;
+}
+
+class MacBleServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *pServer, ble_gap_conn_desc *desc) override {
+    bleIphoneConnected = true;
+    bleEverConnected = true;
+    bleDisconnectedAt = 0;
+    bleWakeFromReconnect = true;
+    ancsConnHandle = desc->conn_handle;
+    ble_gap_security_initiate(desc->conn_handle);
+    Serial.println(F("BLE (NimBLE): iPhone connesso, avvio pairing/crittografia..."));
+  }
+  void onDisconnect(BLEServer *pServer, ble_gap_conn_desc *desc) override {
+    bleIphoneConnected = false;
+    bleAncsReady = false;
+    bleAmsReady = false;
+    bleAndroidMode = false;
+    bleChronosMode = false;
+    amsPlaying = false;
+    ancsWaitingData = false;
+    bleDisconnectedAt = millis();
+    ancsConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    ancsDisconnPending = true;
+    if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+    Serial.println(F("BLE (NimBLE): Telefono disconnesso, riprendo advertising."));
+  }
+};
+
+class MacBleSecurityCallbacks : public BLESecurityCallbacks {
+  uint32_t onPassKeyRequest() override { return 123456; }
+  void onPassKeyNotify(uint32_t pass_key) override {}
+  bool onConfirmPIN(uint32_t pin) override { return true; }
+  bool onSecurityRequest() override { return true; }
+  void onAuthenticationComplete(ble_gap_conn_desc *desc) override {
+    if (desc && desc->sec_state.encrypted) {
+      ancsConnHandle = desc->conn_handle;
+      bleIphoneConnected = true;
+      bleEverConnected = true;
+      bleDisconnectedAt = 0;
+      ancsAuthPending = true;
+      if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+      Serial.println(F("BLE (NimBLE): Pairing/Crittografia iPhone OK!"));
+    }
+  }
+};
+
+static void ancsCleanupClient() {
+  bleAncsReady = false;
+  bleAmsReady = false;
+  amsPlaying = false;
+  ancsSvcStart = ancsSvcEnd = 0;
+  ancsNsValH = ancsNsCccdH = ancsDsValH = ancsDsCccdH = ancsCpValH = 0;
+  amsSvcStart = amsSvcEnd = 0;
+  amsRcValH = amsEuValH = amsEuCccdH = 0;
+}
+
+static void amsConnectAndSubscribeNimble() {
+  if (!bleIphoneConnected || ancsConnHandle == BLE_HS_CONN_HANDLE_NONE) return;
+
+  // 1. Scoperta servizio Apple Media Service (AMS)
+  ancsDiscStepDone = 0;
+  if (ble_gattc_disc_svc_by_uuid(ancsConnHandle, &AMS_SVC_UUID128.u, ancsNimbleSvcCb, (void *)1) != 0) return;
+  if (!ancsNimbleWaitStep(3000) || amsSvcStart == 0) return;
+
+  // 2. Scoperta caratteristiche AMS (Remote Command + Entity Update)
+  ancsDiscStepDone = 0;
+  if (ble_gattc_disc_all_chrs(ancsConnHandle, amsSvcStart, amsSvcEnd, ancsNimbleChrCb, (void *)1) != 0) return;
+  if (!ancsNimbleWaitStep(3000) || !amsRcValH || !amsEuValH) return;
+
+  // 3. Scoperta CCCD (0x2902) di Entity Update
+  uint16_t euCccd = 0;
+  uint16_t sEnd = amsSvcEnd;
+  uint16_t euVal = amsEuValH;
+  uint16_t euEnd = ((uint16_t)(euVal + 3) < sEnd) ? (uint16_t)(euVal + 3) : sEnd;
+  ancsDiscStepDone = 0;
+  ble_gattc_disc_all_dscs(ancsConnHandle, euVal, euEnd, ancsNimbleDscCb, &euCccd);
+  ancsNimbleWaitStep(2500);
+  amsEuCccdH = euCccd ? euCccd : (euVal + 1);
+
+  // 4. Abilita notifiche su Entity Update + iscrivi PlaybackInfo (Player) e Artist+Title (Track)
+  uint8_t enNotify[2] = {0x01, 0x00};
+  ancsDiscStepDone = 0;
+  ancsLastWriteStatus = -1;
+  if (ble_gattc_write_flat(ancsConnHandle, amsEuCccdH, enNotify, 2, ancsNimbleWriteCb, nullptr) != 0) return;
+  if (!ancsNimbleWaitStep(2500) || ancsLastWriteStatus != 0) return;
+
+  vTaskDelay(pdMS_TO_TICKS(80));
+  uint8_t subPlayer[2] = {0x00, 0x01};       // EntityID=0 (Player), AttrID=1 (PlaybackInfo)
+  ancsDiscStepDone = 0;
+  ble_gattc_write_flat(ancsConnHandle, amsEuValH, subPlayer, sizeof(subPlayer), ancsNimbleWriteCb, nullptr);
+  ancsNimbleWaitStep(2000);
+
+  vTaskDelay(pdMS_TO_TICKS(60));
+  uint8_t subTrack[3] = {0x02, 0x00, 0x02};  // EntityID=2 (Track), AttrID=0 (Artist), AttrID=2 (Title)
+  ancsDiscStepDone = 0;
+  ble_gattc_write_flat(ancsConnHandle, amsEuValH, subTrack, sizeof(subTrack), ancsNimbleWriteCb, nullptr);
+  ancsNimbleWaitStep(2000);
+
+  bleAmsReady = true;
+  Serial.println(F("OK: Apple Media Service (AMS NimBLE) attivo!"));
+}
+
+static bool ancsConnectAndSubscribe() {
+  ancsCleanupClient();
+  vTaskDelay(pdMS_TO_TICKS(350));
+  if (!bleIphoneConnected || ancsConnHandle == BLE_HS_CONN_HANDLE_NONE) return false;
+
+  ble_gattc_exchange_mtu(ancsConnHandle, nullptr, nullptr);
+  vTaskDelay(pdMS_TO_TICKS(150));
+
+  // 1. Scoperta servizio Apple ANCS
+  ancsDiscStepDone = 0;
+  if (ble_gattc_disc_svc_by_uuid(ancsConnHandle, &ANCS_SVC_UUID128.u, ancsNimbleSvcCb, nullptr) != 0) return false;
+  if (!ancsNimbleWaitStep(4000) || ancsSvcStart == 0) return false;
+
+  // 2. Scoperta caratteristiche ANCS (NS, DS, CP)
+  ancsDiscStepDone = 0;
+  if (ble_gattc_disc_all_chrs(ancsConnHandle, ancsSvcStart, ancsSvcEnd, ancsNimbleChrCb, nullptr) != 0) return false;
+  if (!ancsNimbleWaitStep(4000) || !ancsNsValH || !ancsDsValH || !ancsCpValH) return false;
+
+  // 3. Scoperta CCCD (0x2902) delimitata a ciascuna caratteristica
+  uint16_t dsCccd = 0, nsCccd = 0;
+  uint16_t svcEnd = ancsSvcEnd;
+  uint16_t dsVal = ancsDsValH;
+  uint16_t nsVal = ancsNsValH;
+  uint16_t dsEnd = ((uint16_t)(dsVal + 3) < svcEnd) ? (uint16_t)(dsVal + 3) : svcEnd;
+  uint16_t nsEnd = ((uint16_t)(nsVal + 3) < svcEnd) ? (uint16_t)(nsVal + 3) : svcEnd;
+
+  ancsDiscStepDone = 0;
+  ble_gattc_disc_all_dscs(ancsConnHandle, dsVal, dsEnd, ancsNimbleDscCb, &dsCccd);
+  ancsNimbleWaitStep(3000);
+  ancsDsCccdH = dsCccd ? dsCccd : (dsVal + 1);
+
+  ancsDiscStepDone = 0;
+  ble_gattc_disc_all_dscs(ancsConnHandle, nsVal, nsEnd, ancsNimbleDscCb, &nsCccd);
+  ancsNimbleWaitStep(3000);
+  ancsNsCccdH = nsCccd ? nsCccd : (nsVal + 1);
+
+  Serial.printf("ANCS handles: NS=%u(cccd=%u) DS=%u(cccd=%u) CP=%u\n",
+                nsVal, ancsNsCccdH, dsVal, ancsDsCccdH, ancsCpValH);
+
+  // 4. Sottoscrizione Data Source PRIMA, Notification Source DOPO!
+  uint8_t enNotify[2] = {0x01, 0x00};
+  ancsDiscStepDone = 0;
+  ancsLastWriteStatus = -1;
+  if (ble_gattc_write_flat(ancsConnHandle, ancsDsCccdH, enNotify, 2, ancsNimbleWriteCb, nullptr) != 0) return false;
+  if (!ancsNimbleWaitStep(3000) || ancsLastWriteStatus != 0) {
+    Serial.printf("ANCS DS CCCD write failed status=%d\n", ancsLastWriteStatus);
+    return false;
+  }
+
+  vTaskDelay(pdMS_TO_TICKS(120));
+  ancsDiscStepDone = 0;
+  ancsLastWriteStatus = -1;
+  if (ble_gattc_write_flat(ancsConnHandle, ancsNsCccdH, enNotify, 2, ancsNimbleWriteCb, nullptr) != 0) return false;
+  if (!ancsNimbleWaitStep(3000) || ancsLastWriteStatus != 0) {
+    Serial.printf("ANCS NS CCCD write failed status=%d\n", ancsLastWriteStatus);
+    return false;
+  }
+
+  bleAncsReady = true;
+  Serial.println(F("OK: Apple ANCS (NimBLE) attivo!"));
+
+  // 5. Subito dopo ANCS, attiva anche Apple Media Service (AMS) sulla stessa connessione!
+  vTaskDelay(pdMS_TO_TICKS(120));
+  amsConnectAndSubscribeNimble();
+  return true;
+}
+
+static void ancsWriteControlPoint(const uint8_t *cmd, size_t len) {
+  if (bleAncsReady && ancsConnHandle != BLE_HS_CONN_HANDLE_NONE && ancsCpValH != 0) {
+    ble_gattc_write_flat(ancsConnHandle, ancsCpValH, cmd, (uint16_t)len, ancsNimbleCpWriteCb, nullptr);
+  }
+}
+
+static void amsWriteRemoteCmd(uint8_t cmdId) {
+  if (bleAmsReady && ancsConnHandle != BLE_HS_CONN_HANDLE_NONE && amsRcValH != 0) {
+    ble_gattc_write_flat(ancsConnHandle, amsRcValH, &cmdId, 1, ancsNimbleCpWriteCb, nullptr);
+  }
+}
+#endif
+
+static void ancsTask(void *param) {
+  int authRetries = 0;
+  unsigned long nextRetryMs = 0;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(120));
+
+    if (ancsDisconnPending) {
+      ancsDisconnPending = false;
+      authRetries = 0;
+      ancsCleanupClient();
+    }
+
+    if (!bleAndroidMode && (ancsAuthPending || (authRetries > 0 && bleIphoneConnected && !bleAncsReady && (long)(millis() - nextRetryMs) >= 0))) {
+      if (ancsAuthPending) {
+        ancsAuthPending = false;
+        authRetries = 2;
+      }
+      if (ancsConnectAndSubscribe()) {
+        authRetries = 0;
+        bleAndroidMode = false;
+        unsigned long now = millis();
+        if (bleLastWelcomeTime == 0 || (now - bleLastWelcomeTime > 30000UL)) {
+          bleLastWelcomeTime = now;
+          enqueueBleNotify(NICON_HOME, "IPHONE OK!", "BENTORNATO!", 4500UL);
+        }
+      } else if (authRetries > 0) {
+        authRetries--;
+        if (authRetries == 0 && bleIphoneConnected && !bleAncsReady) {
+          // Nessun servizio Apple ANCS rilevato -> telefono Android connesso via BLE GATT (Chronos / ANS / UART)!
+          bleAndroidMode = true;
+          sendChronosInfo();
+          unsigned long now = millis();
+          if (bleLastWelcomeTime == 0 || (now - bleLastWelcomeTime > 30000UL)) {
+            bleLastWelcomeTime = now;
+            enqueueBleNotify(NICON_HOME, "ANDROID OK!", "BENTORNATO!", 4500UL);
+          }
+          Serial.println(F("OK: Modalita Android BLE (Chronos + ANS + Nordic UART) attiva!"));
+        } else {
+          nextRetryMs = millis() + 1400UL;
+        }
+      }
+    }
+
+    if (bleChronosSendInfo && bleIphoneConnected) {
+      bleChronosSendInfo = false;
+      vTaskDelay(pdMS_TO_TICKS(150));
+      sendChronosInfo();
+    }
+
+    // Esegue eventuale azione ANCS pendente verso iPhone (Rispondi / Rifiuta / Cancella)
+    if (bleAncsReady && ancsPendingActId != 0xFF) {
+      uint32_t actUid;
+      uint8_t actId;
+      portENTER_CRITICAL(&bleNotifyMux);
+      actUid = ancsPendingActUid;
+      actId = ancsPendingActId;
+      ancsPendingActId = 0xFF;
+      portEXIT_CRITICAL(&bleNotifyMux);
+      uint8_t actCmd[6] = {
+        0x02, // CommandIDPerformNotificationAction
+        (uint8_t)(actUid & 0xFF),
+        (uint8_t)((actUid >> 8) & 0xFF),
+        (uint8_t)((actUid >> 16) & 0xFF),
+        (uint8_t)((actUid >> 24) & 0xFF),
+        actId // 0 = Positive, 1 = Negative
+      };
+      ancsWriteControlPoint(actCmd, sizeof(actCmd));
+      Serial.printf("ANCS Action sent: uid=%lu act=%u\n", (unsigned long)actUid, actId);
+    }
+
+    // Esegue eventuale comando musica AMS pendente verso iPhone (Play/Pausa, Next, Prev)
+    if (bleAmsReady && amsPendingCmd != 0xFF) {
+      uint8_t cmd;
+      portENTER_CRITICAL(&bleNotifyMux);
+      cmd = amsPendingCmd;
+      amsPendingCmd = 0xFF;
+      portEXIT_CRITICAL(&bleNotifyMux);
+      amsWriteRemoteCmd(cmd);
+      Serial.printf("AMS RemoteCmd sent: 0x%02X\n", cmd);
+    }
+
+    // Timeout su risposta Data Source multi-pacchetto
+    if (ancsWaitingData && (millis() - ancsReqStartMs > 460UL)) {
+      ancsTryParseDataBuffer(true);
+    }
+
+    // Richiede AppIdentifier + Titolo (max 24B) + Messaggio (max 56B) per la prossima notifica
+    if (bleAncsReady && !ancsWaitingData) {
+      uint32_t evUid = 0;
+      uint8_t evCat = 0;
+      uint8_t evFlags = 0;
+      if (dequeueAncsUid(evUid, evCat, evFlags)) {
+        ancsRxLen = 0;
+        ancsExpectUid = evUid;
+        ancsExpectCat = evCat;
+        ancsExpectFlags = evFlags;
+        ancsReqStartMs = millis();
+        ancsWaitingData = true;
+        uint8_t cmd[12] = {
+          0x00, // CommandIDGetNotificationAttributes
+          (uint8_t)(evUid & 0xFF),
+          (uint8_t)((evUid >> 8) & 0xFF),
+          (uint8_t)((evUid >> 16) & 0xFF),
+          (uint8_t)((evUid >> 24) & 0xFF),
+          0x00,           // AttrID 0: AppIdentifier (senza max-len per specifica Apple ANCS)
+          0x01, 24, 0x00, // AttrID 1: Title (max 24 byte)
+          0x03, 56, 0x00  // AttrID 3: Message (max 56 byte)
+        };
+        ancsWriteControlPoint(cmd, sizeof(cmd));
+      }
+    }
+  }
+}
+
+// --- Callback GATT Server per Android (Alert Notification Service 0x1811 + Nordic UART RX/TX) ---
+class MacAnsWriteCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pChr) override {
+    const uint8_t *raw = pChr->getData();
+    size_t len = pChr->getLength();
+    if (!raw || len < 3) return;
+    bleAndroidMode = true;
+    bleIphoneConnected = true;
+    uint8_t ansCat = raw[0];
+    // Mappa categorie standard Bluetooth SIG Alert Notification Service (0x1811)
+    uint8_t icon = NICON_BELL;
+    uint8_t catId = 0;
+    const char *defTitle = "ANDROID";
+    if (ansCat == 1)      { icon = NICON_MAIL; catId = 6; defTitle = "EMAIL"; }
+    else if (ansCat == 3) { icon = NICON_CALL; catId = 1; defTitle = "CHIAMATA!"; }
+    else if (ansCat == 4) { icon = NICON_CALL; catId = 2; defTitle = "PERSA"; }
+    else if (ansCat == 5 || ansCat == 9) { icon = NICON_MSG; catId = 4; defTitle = "MESSAGGIO"; }
+    else if (ansCat == 7) { icon = NICON_CAL;  catId = 5; defTitle = "CALENDARIO"; }
+
+    char buf[96];
+    size_t cp = min<size_t>(len - 2, sizeof(buf) - 1);
+    memcpy(buf, raw + 2, cp);
+    buf[cp] = '\0';
+    for (size_t i = 0; i < cp; i++) {
+      if (buf[i] == '\0') buf[i] = ':';
+    }
+    String s(buf);
+    s.trim();
+    String title = defTitle;
+    String msg = s;
+    int sep = s.indexOf(':');
+    if (sep <= 0) sep = s.indexOf('\n');
+    if (sep > 0 && sep < 24) {
+      title = s.substring(0, sep);
+      msg = s.substring(sep + 1);
+      title.trim();
+      msg.trim();
+    }
+    if (msg.length() == 0) msg = title;
+    bleAncsRxCount++;
+    enqueueBleNotify(icon, title.c_str(), msg.c_str(), (catId == 1) ? 11000UL : 0UL, 0, 0, catId);
+  }
+};
+
+// --- Parser Protocollo Binario Chronos (fbiego ChronosESP32 su Nordic UART 6E400002) ---
+static uint8_t chronosBuf[512];
+static uint16_t chronosExpLen = 0;
+static bool chronosAssembling = false;
+
+static const char* chronosAppLabel(uint8_t icon) {
+  switch (icon) {
+    case 0x03: return "SMS";
+    case 0x04: return "EMAIL";
+    case 0x08: return "SKYPE";
+    case 0x09: return "MESSENGER";
+    case 0x0A: return "WHATSAPP";
+    case 0x0E: return "LINE";
+    case 0x10: return "FACEBOOK";
+    case 0x11: return "TWITTER";
+    case 0x12: return "INSTAGRAM";
+    case 0x16: return "TELEGRAM";
+    case 0x17: return "VIBER";
+    default:   return "ANDROID";
+  }
+}
+
+static void handleChronosPacket(const uint8_t *d, uint16_t len) {
+  if (!d || len < 6 || d[0] != 0xAB) return;
+  if (!bleChronosMode) {
+    bleChronosMode = true;
+    bleAndroidMode = true;
+    bleChronosSendInfo = true;
+    if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+  }
+  uint8_t cmd = d[4];
+  switch (cmd) {
+    case 0x71: // Trova dispositivo da app Chronos!
+      enqueueBleNotify(NICON_BELL, "CHRONOS!", "ECCOMI QUI!", 6000UL, 0, 0, 0);
+      break;
+
+    case 0x72: { // Notifiche & Chiamate Android via Chronos!
+      if (len < 8) break;
+      uint8_t icon = d[6];
+      uint8_t state = d[7];
+      String message;
+      message.reserve(len - 8);
+      for (uint16_t i = 8; i < len; i++) {
+        if (d[i] != 0) message += (char)d[i];
+      }
+      message.trim();
+
+      if (icon == 0x01) {
+        // Chiamata in arrivo!
+        bleAncsRxCount++;
+        enqueueBleNotify(NICON_CALL, "CHIAMATA!", message.length() ? message.c_str() : "IN ARRIVO...", 11000UL, 0, 0, 1);
+      } else if (icon == 0x02) {
+        // Chiamata terminata/risposta su Android -> chiude subito lo squillo sull'OLED!
+        bleDismissCurrentNotify = true;
+      } else if (state == 0x02 && message.length() > 0) {
+        String title = chronosAppLabel(icon);
+        String body = message;
+        int colon = message.indexOf(':');
+        int nl = message.indexOf('\n');
+        if (colon > 0 && colon < 28 && (nl < 0 || nl > colon)) {
+          title = message.substring(0, colon);
+          body = message.substring(colon + 1);
+          title.trim();
+          body.trim();
+        }
+        if (body.length() == 0) body = title;
+        uint8_t nIcon = (icon == 0x04) ? NICON_MAIL : NICON_MSG;
+        uint8_t catId = (icon == 0x04) ? 6 : 4;
+        bleAncsRxCount++;
+        enqueueBleNotify(nIcon, title.c_str(), body.c_str(), 0UL, 0, 0, catId);
+      }
+      break;
+    }
+
+    case 0x93: { // Sincronizzazione Data/Ora da Chronos (funziona anche SENZA WiFi!)
+      if (len >= 14) {
+        struct tm curTi;
+        if (!getFastLocalTime(curTi)) {
+          struct tm t = {};
+          t.tm_year = (((int)d[7] << 8) | d[8]) - 1900;
+          t.tm_mon  = (int)d[9] - 1;
+          t.tm_mday = (int)d[10];
+          t.tm_hour = (int)d[11];
+          t.tm_min  = (int)d[12];
+          t.tm_sec  = (int)d[13];
+          t.tm_isdst = -1;
+          time_t ep = mktime(&t);
+          if (ep > 1700000000L) {
+            struct timeval tv = { ep, 0 };
+            settimeofday(&tv, nullptr);
+            Serial.println(F("OK: Ora locale sincronizzata via Chronos BLE!"));
+          }
+        }
+      }
+      break;
+    }
+
+    case 0x9D: { // Musica Android Now Playing (Play/Pausa + Titolo + Artista -> DJ Mode!)
+      if (d[3] == 0xFE && len >= 7) {
+        uint8_t sub = d[5];
+        if (sub == 0x80) {
+          bool playingNow = (d[6] == 1);
+          bool wasP = amsPlaying;
+          amsPlaying = playingNow;
+          if (playingNow && !wasP) amsTrackUpdated = true;
+        } else if (sub == 0x81) {
+          String tr;
+          for (uint16_t i = 7; i < len && d[i] != 0; i++) tr += (char)d[i];
+          tr.trim();
+          portENTER_CRITICAL(&bleNotifyMux);
+          strncpy(amsTitle, tr.c_str(), sizeof(amsTitle) - 1); amsTitle[sizeof(amsTitle) - 1] = '\0';
+          portEXIT_CRITICAL(&bleNotifyMux);
+          if (amsPlaying) amsTrackUpdated = true;
+        } else if (sub == 0x82) {
+          String ar;
+          for (uint16_t i = 7; i < len && d[i] != 0; i++) ar += (char)d[i];
+          ar.trim();
+          portENTER_CRITICAL(&bleNotifyMux);
+          strncpy(amsArtist, ar.c_str(), sizeof(amsArtist) - 1); amsArtist[sizeof(amsArtist) - 1] = '\0';
+          portEXIT_CRITICAL(&bleNotifyMux);
+          if (amsPlaying) amsTrackUpdated = true;
+        }
+      }
+      break;
+    }
+
+    default: break;
+  }
+}
+
+class MacNusRxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pChr) override {
+    const uint8_t *raw = pChr->getData();
+    size_t len = pChr->getLength();
+    if (!raw || len == 0) return;
+    bleAndroidMode = true;
+    bleIphoneConnected = true;
+
+    // 1. Rilevamento automatico protocollo binario Chronos (app Android gratuita "Chronos" su Play Store!)
+    if (len >= 4 && (raw[0] == 0xAB || raw[0] == 0xEA) && (raw[3] == 0xFE || raw[3] == 0xFF)) {
+      uint16_t total = ((uint16_t)raw[1] << 8) + raw[2] + 3;
+      if (total > sizeof(chronosBuf)) total = sizeof(chronosBuf);
+      chronosExpLen = total;
+      size_t cp = min<size_t>(len, sizeof(chronosBuf));
+      memcpy(chronosBuf, raw, cp);
+      if (chronosExpLen <= cp) {
+        chronosAssembling = false;
+        handleChronosPacket(chronosBuf, chronosExpLen);
+      } else {
+        chronosAssembling = true;
+      }
+      return;
+    }
+    if (chronosAssembling && raw[0] < 0x20) {
+      size_t offset = 20 + ((size_t)raw[0] * 19);
+      if (len > 1 && offset < sizeof(chronosBuf)) {
+        size_t cp = min<size_t>(len - 1, sizeof(chronosBuf) - offset);
+        memcpy(chronosBuf + offset, raw + 1, cp);
+        if (chronosExpLen <= offset + cp) {
+          chronosAssembling = false;
+          handleChronosPacket(chronosBuf, chronosExpLen);
+        }
+      }
+      return;
+    }
+    chronosAssembling = false;
+
+    // 2. Protocollo testuale universale (MacroDroid, Tasker, Serial Bluetooth Terminal, Web Bluetooth)
+    char buf[128];
+    size_t cp = min<size_t>(len, sizeof(buf) - 1);
+    memcpy(buf, raw, cp);
+    buf[cp] = '\0';
+    String line(buf);
+    line.trim();
+    if (line.length() == 0) return;
+
+    int p1 = line.indexOf('|');
+    if (p1 < 0) {
+      // Testo semplice diretto (es. da Serial Bluetooth Terminal / app generica)
+      bleAncsRxCount++;
+      enqueueBleNotify(NICON_MSG, "ANDROID", line.c_str(), 0UL, 0, 0, 4);
+      return;
+    }
+
+    String kind = line.substring(0, p1);
+    kind.trim();
+    kind.toUpperCase();
+    String rest = line.substring(p1 + 1);
+
+    if (kind == "MEDIA") {
+      int p2 = rest.indexOf('|');
+      String state = (p2 < 0) ? rest : rest.substring(0, p2);
+      state.trim(); state.toUpperCase();
+      if (state == "PLAY" || state == "1") {
+        String trackPart = (p2 >= 0) ? rest.substring(p2 + 1) : "";
+        int p3 = trackPart.indexOf('|');
+        String tr = (p3 < 0) ? trackPart : trackPart.substring(0, p3);
+        String ar = (p3 >= 0) ? trackPart.substring(p3 + 1) : "";
+        tr.trim(); ar.trim();
+        portENTER_CRITICAL(&bleNotifyMux);
+        strncpy(amsTitle, tr.c_str(), sizeof(amsTitle) - 1); amsTitle[sizeof(amsTitle) - 1] = '\0';
+        strncpy(amsArtist, ar.c_str(), sizeof(amsArtist) - 1); amsArtist[sizeof(amsArtist) - 1] = '\0';
+        portEXIT_CRITICAL(&bleNotifyMux);
+        amsPlaying = true;
+        amsTrackUpdated = true;
+      } else {
+        amsPlaying = false;
+      }
+      return;
+    }
+
+    if (kind == "CMD") {
+      rest.trim();
+      rest.toLowerCase();
+      portENTER_CRITICAL(&bleNotifyMux);
+      strncpy(bleAndroidCmd, rest.c_str(), sizeof(bleAndroidCmd) - 1);
+      bleAndroidCmd[sizeof(bleAndroidCmd) - 1] = '\0';
+      bleAndroidCmdPending = true;
+      portEXIT_CRITICAL(&bleNotifyMux);
+      return;
+    }
+
+    // Notifiche: MSG|Titolo|Testo, CALL|Chiama|Nome, MAIL|..., CAL|..., ALARM|..., NOTIFY|...
+    int p2 = rest.indexOf('|');
+    String title = (p2 < 0) ? kind : rest.substring(0, p2);
+    String msg   = (p2 < 0) ? rest : rest.substring(p2 + 1);
+    title.trim(); msg.trim();
+    uint8_t icon = NICON_MSG;
+    uint8_t catId = 4;
+    if (kind == "CALL")       { icon = NICON_CALL;  catId = 1; }
+    else if (kind == "MAIL")  { icon = NICON_MAIL;  catId = 6; }
+    else if (kind == "CAL")   { icon = NICON_CAL;   catId = 5; }
+    else if (kind == "ALARM") { icon = NICON_ALARM; catId = 0; }
+    else if (kind == "NOTIFY" || kind == "BELL") { icon = NICON_BELL; catId = 0; }
+    bleAncsRxCount++;
+    enqueueBleNotify(icon, title.c_str(), msg.c_str(), (catId == 1 || icon == NICON_ALARM) ? 11000UL : 0UL, 0, 0, catId);
+  }
+};
+
+void setupBleAncs() {
+  if (!bleEnabled || bleStackActive) return;
+
+  BLEDevice::init("MacPlus-Pet");
+  BLEDevice::setSecurityCallbacks(new MacBleSecurityCallbacks());
+
+  BLESecurity::setAuthenticationMode(true, false, true); // Bonding + Secure Connections (Just Works)
+  BLESecurity::setCapability(ESP_IO_CAP_NONE);
+  BLESecurity::setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+  BLESecurity::setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  BLESecurity::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_NO_MITM);
+#elif defined(CONFIG_NIMBLE_ENABLED)
+  ble_gap_event_listener_register(&ancsGapListener, ancsNimbleGapListenerCb, nullptr);
+#endif
+
+  pBleServer = BLEDevice::createServer();
+  pBleServer->setCallbacks(new MacBleServerCallbacks());
+  pBleServer->advertiseOnDisconnect(true);
+
+  // Servizio 1: Device Information (0x180A) gradito da iOS e Android
+  BLEService *pDevInfo = pBleServer->createService(BLEUUID((uint16_t)0x180A));
+  BLECharacteristic *pMfg = pDevInfo->createCharacteristic(BLEUUID((uint16_t)0x2A29), BLECharacteristic::PROPERTY_READ);
+  pMfg->setValue("MacPlus-Pet");
+  pDevInfo->start();
+
+  // Servizio 2 (Android): Alert Notification Service standard Bluetooth SIG (0x1811 / New Alert 0x2A46)
+  BLEService *pAns = pBleServer->createService(BLEUUID((uint16_t)0x1811));
+  BLECharacteristic *pNewAlert = pAns->createCharacteristic(
+    BLEUUID((uint16_t)0x2A46),
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pNewAlert->setCallbacks(new MacAnsWriteCallbacks());
+  pAns->start();
+
+  // Servizio 3 (Android / Universale): Nordic UART Service (NUS RX/TX per MacroDroid, Tasker, Chronos, Web Bluetooth)
+  BLEService *pNus = pBleServer->createService(BLEUUID(NUS_SVC_UUID_STR));
+  BLECharacteristic *pNusRx = pNus->createCharacteristic(
+    BLEUUID(NUS_RX_UUID_STR),
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pNusRx->setCallbacks(new MacNusRxCallbacks());
+  pNusTxChar = pNus->createCharacteristic(
+    BLEUUID(NUS_TX_UUID_STR),
+    BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ
+  );
+  pNusTxChar->setValue("READY");
+  pNus->start();
+
+  // Advertising invariato con Apple ANCS Service Solicitation (AD type 0x15) + Appearance Watch (0x00C0)
+  // così iPhone ANCS+AMS continua a funzionare al 100% e Android vede/usa i servizi GATT ANS+NUS!
+  BLEAdvertising *pAdv = BLEDevice::getAdvertising();
+  BLEAdvertisementData advData;
+  advData.setFlags(0x06); // LE General Discoverable + BR/EDR Not Supported
+  advData.setAppearance(0x00C0); // Generic Watch
+  char ancsSol[18] = {
+    0x11, 0x15, // Length 17, AD Type 0x15 (128-bit Service Solicitation UUID)
+    (char)0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, (char)0xA4,
+    (char)0x99, 0x4E, (char)0xCE, (char)0xB5, 0x31, (char)0xF4, 0x05, 0x79
+  };
+  advData.addData(ancsSol, sizeof(ancsSol));
+  pAdv->setAdvertisementData(advData);
+
+  BLEAdvertisementData scanResp;
+  scanResp.setName("MacPlus-Pet");
+  // Aggiunge Complete 128-bit UUID Nordic UART (18B + 13B nome = 31B esatti!) così l'app Android "Chronos"
+  // trova subito MacPlus-Pet nella scansione, senza toccare l'advertising principale Apple ANCS di iPhone!
+  scanResp.setCompleteServices(BLEUUID(NUS_SVC_UUID_STR));
+  pAdv->setScanResponseData(scanResp);
+  pAdv->setMinInterval(0x0080); // 80 ms (amichevole con WiFi/ESP-NOW)
+  pAdv->setMaxInterval(0x0100); // 160 ms
+  pAdv->start();
+
+  xTaskCreate(ancsTask, "ancsTask", 6144, NULL, 1, &ancsTaskHandle);
+  bleStackActive = true;
+  Serial.println(F("OK: Bluetooth BLE Dual (iPhone ANCS/AMS + Android ANS/NUS) avviato come 'MacPlus-Pet'!"));
+}
+
+String sanitizeOledText(const String &in, int maxLen) {
+  String out;
+  out.reserve(maxLen);
+  const uint8_t *s = (const uint8_t *)in.c_str();
+  size_t len = in.length();
+  for (size_t i = 0; i < len && (int)out.length() < maxLen; ) {
+    uint8_t c = s[i];
+    if (c >= 32 && c <= 126) {
+      out += (char)c;
+      i++;
+    } else if (c == 0xC3 && i + 1 < len) {
+      // Lettere accentate UTF-8 italiane/europee
+      uint8_t c2 = s[i + 1];
+      char rep = ' ';
+      if (c2 == 0xA0 || c2 == 0xA1 || c2 == 0xA2 || c2 == 0xA4) rep = 'a';
+      else if (c2 == 0x80 || c2 == 0x81 || c2 == 0x82 || c2 == 0x84) rep = 'A';
+      else if (c2 == 0xA8 || c2 == 0xA9 || c2 == 0xAA || c2 == 0xAB) rep = 'e';
+      else if (c2 == 0x88 || c2 == 0x89 || c2 == 0x8A || c2 == 0x8B) rep = 'E';
+      else if (c2 == 0xAC || c2 == 0xAD || c2 == 0xAE || c2 == 0xAF) rep = 'i';
+      else if (c2 == 0x8C || c2 == 0x8D || c2 == 0x8E || c2 == 0x8F) rep = 'I';
+      else if (c2 == 0xB2 || c2 == 0xB3 || c2 == 0xB4 || c2 == 0xB6) rep = 'o';
+      else if (c2 == 0x92 || c2 == 0x93 || c2 == 0x94 || c2 == 0x96) rep = 'O';
+      else if (c2 == 0xB9 || c2 == 0xBA || c2 == 0xBB || c2 == 0xBC) rep = 'u';
+      else if (c2 == 0x99 || c2 == 0x9A || c2 == 0x9B || c2 == 0x9C) rep = 'U';
+      else if (c2 == 0xA7) rep = 'c';
+      else if (c2 == 0x87) rep = 'C';
+      else if (c2 == 0xB1) rep = 'n';
+      else if (c2 == 0x91) rep = 'N';
+      if (rep != ' ') out += rep;
+      i += 2;
+    } else if (c == 0xE2 && i + 2 < len) {
+      // Virgolette tipografiche iOS & Euro
+      if (s[i + 1] == 0x80 && (s[i + 2] == 0x98 || s[i + 2] == 0x99)) out += '\'';
+      else if (s[i + 1] == 0x80 && (s[i + 2] == 0x9C || s[i + 2] == 0x9D)) out += '"';
+      else if (s[i + 1] == 0x80 && (s[i + 2] == 0x93 || s[i + 2] == 0x94)) out += '-';
+      else if (s[i + 1] == 0x82 && s[i + 2] == 0xAC) out += "EUR";
+      i += 3;
+    } else if ((c & 0xE0) == 0xC0) {
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      i += 4; // Salta emoji 4 byte senza spazzatura grafica
+    } else {
+      if (c == '\n' || c == '\r' || c == '\t') out += ' ';
+      i++;
+    }
+  }
+  out.trim();
+  return out;
+}
+
+bool isVipSender(const String &sender) {
+  if (bleVipContacts[0] == '\0') return false;
+  String sLow = sender;
+  sLow.toLowerCase();
+  sLow.trim();
+  if (sLow.length() == 0) return false;
+
+  String list = String(bleVipContacts);
+  int start = 0;
+  while (start < (int)list.length()) {
+    int comma = list.indexOf(',', start);
+    String tok = (comma < 0) ? list.substring(start) : list.substring(start, comma);
+    tok.trim();
+    tok.toLowerCase();
+    if (tok.length() >= 2 && sLow.indexOf(tok) >= 0) {
+      return true;
+    }
+    if (comma < 0) break;
+    start = comma + 1;
+  }
+  return false;
+}
+
+void triggerBleNotify(uint8_t icon, const char *title, const char *msg, unsigned long durMs,
+                      uint32_t uid, uint8_t flags, uint8_t catId) {
+  unsigned long now = millis();
+  // Non svegliare l'OLED durante la notte profonda o se spento manualmente (ma sveglia se era Auto-Away!)
+  if (oledIsOff && !oledAutoAway && (manualSleepOff || (nightModeEnabled && isNightHours()))) return;
+  if (oledIsOff) setOledPower(true);
+
+  String cleanTitle = sanitizeOledText(String(title ? title : "IPHONE"), 16);
+  cleanTitle.toUpperCase();
+  if (cleanTitle.length() == 0) cleanTitle = "IPHONE";
+
+  String cleanMsg = sanitizeOledText(String(msg ? msg : ""), 64);
+  if (cleanMsg.length() == 0) cleanMsg = cleanTitle;
+
+  bool vip = (icon != NICON_CALL && icon != NICON_ALARM && icon != NICON_HOME) && isVipSender(cleanTitle);
+  if (vip) {
+    icon = NICON_VIP;
+    petHappiness = min(100, petHappiness + 6);
+  }
+
+  notifyIcon = icon;
+  notifyAncsUid = uid;
+  notifyAncsFlags = flags;
+  notifyAncsCat = catId;
+  notifyHoldHandled = false;
+  strncpy(notifyTitle, cleanTitle.c_str(), sizeof(notifyTitle) - 1);
+  notifyTitle[sizeof(notifyTitle) - 1] = '\0';
+  strncpy(notifyMsg, cleanMsg.c_str(), sizeof(notifyMsg) - 1);
+  notifyMsg[sizeof(notifyMsg) - 1] = '\0';
+
+  if (durMs > 0) {
+    notifyDurMs = durMs;
+  } else {
+    int msgLen = cleanMsg.length();
+    if (msgLen <= 9) notifyDurMs = 7500UL;
+    else             notifyDurMs = constrain((unsigned long)(4200 + msgLen * 290), 8000UL, 14500UL);
+  }
+
+  display.invertDisplay(false);
+  currentMood = MOOD_NOTIFY;
+  nextMood = MOOD_NOTIFY;
+  isTransitioning = false;
+  isBlinking = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = notifyDurMs;
+  lastInteractionTime = now;
+  calmMovesSinceGag = 0;
+
+  if (icon == NICON_CALL || icon == NICON_ALARM) triggerSound(SND_NOTIFY_RING, 1300);
+  else if (icon == NICON_VIP)                    triggerSound(SND_VOICE_AFFECTION, 720);
+  else if (icon == NICON_HOME)                   triggerSound(SND_VOICE_GREET, 680);
+  else                                           triggerSound(SND_NOTIFY_PING, 560);
+}
+
+void processPendingBleNotify(unsigned long now) {
+  // 1. Risveglio automatico al rientro dell'iPhone se l'OLED era spento in Auto-Away
+  if (bleWakeFromReconnect) {
+    bleWakeFromReconnect = false;
+    if (oledIsOff && oledAutoAway && !manualSleepOff && !(nightModeEnabled && nightOledOff && isNightHours())) {
+      setOledPower(true);
+      lastInteractionTime = now;
+    }
+  }
+
+  // 2. Chiude subito una notifica/chiamata sull'OLED se è stata letta/risposta su iPhone!
+  if (bleDismissCurrentNotify) {
+    bleDismissCurrentNotify = false;
+    if (currentMood == MOOD_NOTIFY) {
+      notifyAncsUid = 0;
+      forceMood(MOOD_IDLE);
+    }
+  }
+
+  // 2B. Esegue eventuale comando remoto arrivato via BLE UART da Android (CMD|...)
+  if (bleAndroidCmdPending) {
+    char cmdBuf[24];
+    portENTER_CRITICAL(&bleNotifyMux);
+    strncpy(cmdBuf, bleAndroidCmd, sizeof(cmdBuf) - 1);
+    cmdBuf[sizeof(cmdBuf) - 1] = '\0';
+    bleAndroidCmdPending = false;
+    portEXIT_CRITICAL(&bleNotifyMux);
+    String c(cmdBuf);
+    if (oledIsOff) setOledPower(true);
+    lastInteractionTime = now;
+    if (c == "talk")          triggerRandomChatter();
+    else if (c == "story")    startRandomMiniStory(now);
+    else if (c == "pet")      { petHappiness = min(100, petHappiness + 8); forceMood(MOOD_LOVE); }
+    else if (c == "knock")    forceMood(MOOD_KNOCK);
+    else if (c == "bttf")     forceMood(MOOD_BTTF);
+    else if (c == "music")    forceMood(MOOD_MUSIC);
+    else if (c == "magic")    forceMood(MOOD_MAGIC);
+    else if (c == "gaming")   forceMood(MOOD_GAMING);
+    else if (c == "eat")      forceMood(MOOD_EAT);
+    else if (c == "rps")      forceMood(MOOD_RPS);
+    else if (c == "dice")     forceMood(MOOD_DICE);
+    else if (c == "mac")      forceMood(MOOD_HAPPY_MAC);
+    else if (c == "weather")  forceMood(MOOD_WEATHER);
+    else if (c == "clock")    forceMood(MOOD_CLOCK);
+    else if (c == "starwars") forceMood(MOOD_STARWARS);
+    else if (c == "stranger") forceMood(MOOD_STRANGER);
+    else if (c == "matrix")   forceMood(MOOD_MATRIX);
+  }
+
+  // 3. Drena coda notifiche ANCS / Android in arrivo
+  BleNotifyItem it;
+  bool hasItem = false;
+  portENTER_CRITICAL(&bleNotifyMux);
+  if (bleNotifyHead != bleNotifyTail) {
+    it = bleNotifyQ[bleNotifyTail];
+    bleNotifyTail = (bleNotifyTail + 1) % BLE_NOTIFY_Q_SIZE;
+    hasItem = true;
+  }
+  portEXIT_CRITICAL(&bleNotifyMux);
+  if (hasItem) {
+    triggerBleNotify(it.icon, it.title, it.msg, it.durMs, it.uid, it.flags, it.catId);
+    return;
+  }
+
+  // 4. Apple Media Service (AMS): aggiorna stringa Now Playing e attiva DJ Mode automatico!
+  static bool prevAmsPlaying = false;
+  if (prevAmsPlaying && !amsPlaying && currentMood == MOOD_MUSIC && !oledIsOff) {
+    // Appena metti in pausa la musica dopo aver fatto il DJ: occhiolino soddisfatto!
+    allowAutoSoundWindow = false;
+    nextMood = MOOD_WINK;
+    isTransitioning = true;
+    targetLidClose = 1.0f;
+  }
+  prevAmsPlaying = amsPlaying;
+
+  if (amsTrackUpdated) {
+    amsTrackUpdated = false;
+    char tCopy[48], aCopy[40];
+    portENTER_CRITICAL(&bleNotifyMux);
+    strncpy(tCopy, amsTitle, sizeof(tCopy) - 1); tCopy[sizeof(tCopy) - 1] = '\0';
+    strncpy(aCopy, amsArtist, sizeof(aCopy) - 1); aCopy[sizeof(aCopy) - 1] = '\0';
+    portEXIT_CRITICAL(&bleNotifyMux);
+
+    String cleanT = sanitizeOledText(String(tCopy), 44);
+    String cleanA = sanitizeOledText(String(aCopy), 36);
+    String combined = cleanT;
+    if (cleanA.length() > 0) {
+      if (combined.length() > 0) combined += " - ";
+      combined += cleanA;
+    }
+    strncpy(amsNowPlayingDisp, combined.c_str(), sizeof(amsNowPlayingDisp) - 1);
+    amsNowPlayingDisp[sizeof(amsNowPlayingDisp) - 1] = '\0';
+
+    if (amsPlaying && !oledIsOff && holdStage == 0 &&
+        currentMood != MOOD_NOTIFY && currentMood != MOOD_SLAM) {
+      display.invertDisplay(false);
+      currentMood = MOOD_MUSIC;
+      nextMood = MOOD_MUSIC;
+      isTransitioning = false;
+      isBlinking = false;
+      lidClose = 0.0f;
+      targetLidClose = 0.0f;
+      targetEyeW = 34;
+      targetEyeH = 34;
+      stateStartTime = now;
+      stateDuration = 9000UL;
+      lastAmsDjCameoTime = now;
+      lastInteractionTime = now;
+    }
+  }
+}
+
+// =========================================================================
+// WEB DASHBOARD LOCALE STILE CLASSIC MACINTOSH (http://macplus.local)
+// =========================================================================
+String formatHHMM(int totalMins) {
+  totalMins = ((totalMins % 1440) + 1440) % 1440;
+  char buf[6];
+  snprintf(buf, sizeof(buf), "%02d:%02d", totalMins / 60, totalMins % 60);
+  return String(buf);
+}
+
+int parseHHMM(const String &s, int fallback) {
+  int sep = s.indexOf(':');
+  if (sep < 1) return fallback;
+  int hh = s.substring(0, sep).toInt();
+  int mm = s.substring(sep + 1).toInt();
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return fallback;
+  return hh * 60 + mm;
+}
+
+String htmlEscape(const String &s) {
+  String out;
+  out.reserve(s.length() + 8);
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+const char* getMoodLabel(enum Mood m) {
+  if (oledIsOff) return "OLED SPENTO";
+  switch (m) {
+    case MOOD_IDLE: return "Idle";
+    case MOOD_LOOK: return "Guardando";
+    case MOOD_HAPPY: return "Felice";
+    case MOOD_ASLEEP: return "Addormentato (Zzz)";
+    case MOOD_SLEEPY: return "Assonnato";
+    case MOOD_WEATHER: return "Finestra Meteo";
+    case MOOD_WEATHER_REACT: return "Reazione Meteo";
+    case MOOD_CLOCK: return "Orologio";
+    case MOOD_POMODORO: return pomodoroBreak ? "Pomodoro (Pausa)" : "Pomodoro (Focus)";
+    case MOOD_HAPPY_MAC: return "Happy Mac";
+    case MOOD_SAD_MAC: return "Sad Mac";
+    case MOOD_PURR: return "Fusa";
+    case MOOD_LOVE: return "Innamorato";
+    case MOOD_STARWARS: return "Star Wars";
+    case MOOD_STRANGER: return "Stranger Things";
+    case MOOD_MATRIX: return "Matrix";
+    case MOOD_HOLIDAY: return "Festivita";
+    case MOOD_MUSIC: return "Musica / DJ";
+    case MOOD_GAMING: return "Gaming";
+    case MOOD_MAGIC: return "Magia!";
+    case MOOD_EAT: return "Caffe / Snack";
+    case MOOD_ANGRY: return "Offeso / Arrabbiato";
+    case MOOD_SHY: return "Timido";
+    case MOOD_BORED: return "Annoiato";
+    case MOOD_SICK: return "Raffreddato!";
+    case MOOD_RPS: return "Sasso-Carta-Forbice";
+    case MOOD_DICE: return "Lancio Dado";
+    case MOOD_SLAM: return "Impatto Cornice!";
+    case MOOD_NOTIFY: return "Notifica Telefono";
+    case MOOD_PICKED_UP: return "FURIBONDO! (Mettimi giu!)";
+    case MOOD_KNOCK: return "Bussa sullo schermo!";
+    case MOOD_BTTF: return "Ritorno al Futuro (88 MPH)";
+    case MOOD_FALLEN_SIDE: return (fallenSideDir > 0) ? "Caduto a Destra! (Aiuto!)" : "Caduto a Sinistra! (Aiuto!)";
+    case MOOD_THEREMIN: return "Theremin 6-DOF Live!";
+    case MOOD_ALARM: return "SVEGLIA! STA SUONANDO!";
+    case MOOD_LASER_DUEL: return "Battaglia Laser 2x!";
+    case MOOD_HOT_POTATO: return "Patata Bollente 2x!";
+    default: return "Animazione";
+  }
+}
+
+void requestMpuRecalibration(unsigned long delayMs) {
+  if (!mpuConnected) return;
+  mpuCalibrated = false;
+  calibCount = 0;
+  calibSumX = calibSumY = calibSumZ = 0.0f;
+  calibSumGx = calibSumGy = calibSumGz = 0.0f;
+  calibHasPrev = false;
+  isPickedUp = false;
+  pickupChillMode = false;
+  isFallenSide = false;
+  handHoldSamples = 0;
+  deskRestSamples = 0;
+  chillDeskSamples = 0;
+  sideFallSamples = 0;
+  sideUprightSamples = 0;
+  liftImpulseTime = 0;
+  mpuCalibAllowTime = millis() + delayMs;
+}
+
+void handleWebRoot() {
+  struct tm ti;
+  String nowStr = "Sync NTP...";
+  if (getFastLocalTime(ti)) {
+    char tbuf[20];
+    snprintf(tbuf, sizeof(tbuf), "%02d:%02d (%02d/%02d/%04d)",
+             ti.tm_hour, ti.tm_min, ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900);
+    nowStr = String(tbuf);
+  }
+
+  String weatherStr = weatherValid
+      ? (String(savedCity) + ": " + String(weatherTemp, 1) + "&deg;C, " + weatherDesc + " (" + String(weatherHum) + "%)")
+      : (String(savedCity) + ": " + weatherDesc);
+
+  String pomoStr = "Spento";
+  if (pomodoroActive) {
+    long rem = (long)(pomodoroEndTime - millis());
+    if (rem < 0) rem = 0;
+    int m = (rem / 1000) / 60;
+    int s = (rem / 1000) % 60;
+    char pbuf[32];
+    snprintf(pbuf, sizeof(pbuf), "%s %02d:%02d", pomodoroBreak ? "Pausa" : "Focus", m, s);
+    pomoStr = String(pbuf);
+  }
+
+  String mpuStr = !mpuConnected ? "Non rilevato"
+      : (mpuCalibrated
+         ? ("OK | Picco: " + String(recentDynPeak, 1) + " m/s&sup2; (Base " + String(baseAx, 1) + "/" + String(baseAy, 1) + "/" + String(baseAz, 1) + ")")
+         : "In attesa di fermo...");
+
+  String html;
+  html.reserve(12800);
+  html += F("<!DOCTYPE html><html lang='it'><head><meta charset='UTF-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>MacPlus-Pet Control Panel</title><style>"
+            "*{box-sizing:border-box}"
+            "body{margin:0;padding:14px;background:#cfcfcf;background-image:radial-gradient(#999 1px,transparent 0);background-size:4px 4px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',monospace;color:#111}"
+            ".win{max-width:520px;margin:0 auto;background:#fff;border:2px solid #000;box-shadow:4px 4px 0 #000}"
+            ".bar{display:flex;align-items:center;padding:5px 8px;border-bottom:2px solid #000;background:repeating-linear-gradient(0deg,#000 0,#000 1px,#fff 1px,#fff 3px)}"
+            ".box{width:12px;height:12px;border:2px solid #000;background:#fff;margin-right:8px;flex-shrink:0}"
+            ".title{margin:0 auto;background:#fff;padding:0 10px;font-weight:700;font-size:14px;letter-spacing:.5px}"
+            ".body{padding:14px}"
+            ".msg{background:#000;color:#fff;padding:8px 10px;margin-bottom:12px;font-size:13px;text-align:center}"
+            ".card{border:1.5px solid #000;padding:10px 12px;margin-bottom:12px}"
+            ".card h3{margin:0 0 8px 0;font-size:13px;text-transform:uppercase;border-bottom:1px solid #000;padding-bottom:4px}"
+            ".kv{display:flex;justify-content:space-between;font-size:13px;padding:3px 0;gap:8px}"
+            ".kv b{text-align:right}"
+            ".meter{height:10px;border:1.5px solid #000;background:#fff;margin:3px 0 8px}"
+            ".meter>div{height:100%;background:#000}"
+            "label{display:block;font-size:13px;font-weight:600;margin:8px 0 4px}"
+            "input[type=text],input[type=password],input[type=time],input[type=number]{width:100%;max-width:100%;min-width:0;display:block;padding:8px;border:1.5px solid #000;font-size:14px;background:#fff;border-radius:0;-webkit-appearance:none;appearance:none}"
+            "input[type=range]{width:100%;accent-color:#000}"
+            ".row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}"
+            ".row>div{min-width:0}"
+            ".chk{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin:8px 0;cursor:pointer}"
+            ".chk input{width:18px;height:18px;accent-color:#000}"
+            ".btn{display:inline-block;padding:8px 10px;border:1.5px solid #000;background:#fff;color:#000;text-decoration:none;font-size:12px;font-weight:700;text-align:center;cursor:pointer;box-shadow:2px 2px 0 #000}"
+            ".btn:active{transform:translate(1px,1px);box-shadow:1px 1px 0 #000}"
+            ".btn-primary{width:100%;background:#000;color:#fff;padding:10px;font-size:14px;margin-top:10px}"
+            ".grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}"
+            ".piano{display:flex;position:relative;height:76px;margin-top:8px;user-select:none;touch-action:manipulation}"
+            ".pk{flex:1;border:1.5px solid #000;background:#fff;color:#000;font-size:10px;font-weight:700;display:flex;align-items:flex-end;justify-content:center;padding-bottom:4px;cursor:pointer}"
+            ".pk:active{background:#ddd}"
+            ".pkb{position:absolute;top:0;width:8.5%;height:46px;background:#111;color:#fff;border:1.5px solid #000;z-index:2;font-size:9px;cursor:pointer;padding:0}"
+            ".pkb:active{background:#555}"
+            ".foot{font-size:11px;color:#444;text-align:center;margin-top:8px}"
+            "</style></head><body><div class='win'>"
+            "<div class='bar'><div class='box'></div><div class='title'>MacPlus-Pet Control Panel</div></div>"
+            "<div class='body'>");
+
+  if (localServer.hasArg("saved")) {
+    html += F("<div class='msg'>Impostazioni salvate e applicate!</div>");
+  } else if (localServer.hasArg("recalib")) {
+    html += F("<div class='msg'>Ricalibrazione GY-521 avviata: lascia fermo il Mac per 2s!</div>");
+  } else if (localServer.hasArg("cured")) {
+    html += F("<div class='msg'>Pet curato! Ora si sente benissimo!</div>");
+  }
+
+  // Card 1: Stato live + Emotion Engine stile EMO
+  html += F("<div class='card'><h3>Stato &amp; Emozioni</h3>");
+  html += "<div class='kv'><span>Ora locale</span><b>" + nowStr + "</b></div>";
+  html += "<div class='kv'><span>Stato Pet</span><b>" + String(getMoodLabel(currentMood)) + "</b></div>";
+  html += "<div class='kv'><span>Salute</span><b>" + String(petIsSick ? "RAFFREDDATO!" : "In forma") + "</b></div>";
+  html += "<div class='kv'><span>Umore</span><b>" + String(petHappiness) + "%</b></div>"
+          "<div class='meter'><div style='width:" + String(petHappiness) + "%'></div></div>";
+  html += "<div class='kv'><span>Energia</span><b>" + String(petEnergy) + "%</b></div>"
+          "<div class='meter'><div style='width:" + String(petEnergy) + "%'></div></div>";
+  html += "<div class='kv'><span>Meteo</span><b>" + weatherStr + "</b></div>";
+  html += "<div class='kv'><span>Pomodoro</span><b>" + pomoStr + "</b></div>";
+  String alarmStr = "Spenta";
+  if (alarmRinging) {
+    alarmStr = "STA SUONANDO!";
+  } else if (alarmSnoozeActive) {
+    long remS = max(0L, (long)(alarmSnoozeEndMs - millis()) / 1000L);
+    alarmStr = "SNOOZE (" + String((remS + 59) / 60) + " min)";
+  } else if (alarmEnabled) {
+    alarmStr = "Attiva alle " + formatHHMM(alarmTimeMin) + (alarmRepeatDaily ? " (ogni giorno)" : " (una volta)");
+  }
+  html += "<div class='kv'><span>Sveglia</span><b>" + alarmStr + "</b></div>";
+  if (alarmRinging || alarmSnoozeActive) {
+    html += F("<div class='grid' style='grid-template-columns:repeat(2,1fr);margin:6px 0'>"
+              "<a class='btn' href='/act?cmd=snooze_alarm'>Snooze 5 min</a>"
+              "<a class='btn' href='/act?cmd=stop_alarm' style='background:#000;color:#fff'>Ferma Sveglia!</a></div>");
+  }
+  html += "<div class='kv'><span>Sensore GY-521</span><b>" + mpuStr + "</b></div>";
+  if (apdsConnected) {
+    html += "<div class='kv'><span>Sensore APDS-9960</span><b>OK | Gesto: " + String(apdsLastGesture) + " (Prox " + String(apdsProx) + ")</b></div>";
+  }
+  String bleStatusStr = !bleEnabled ? "Disattivo"
+      : (bleAncsReady ? (String("iPhone (ANCS") + (bleAmsReady ? "+Musica" : "") + " &bull; Non lette: " + String((unsigned int)ancsUnreadCount) + ")")
+         : (bleChronosMode ? "Android (Chronos BLE attivo!)"
+            : (bleAndroidMode ? "Android (BLE Chronos/ANS/UART)"
+               : (bleIphoneConnected ? "Connesso (Rilevamento...)" : "Pronto: abbina \"MacPlus-Pet\""))));
+  html += "<div class='kv'><span>Bluetooth Telefono</span><b>" + bleStatusStr + "</b></div>";
+  if (amsPlaying && amsNowPlayingDisp[0] != '\0') {
+    html += "<div class='kv'><span>In riproduzione</span><b>" + htmlEscape(String(amsNowPlayingDisp)) + "</b></div>";
+  }
+  html += "<div class='kv'><span>WiFi / IP</span><b>" + WiFi.localIP().toString() + " (" + String(WiFi.RSSI()) + " dBm)</b></div>";
+  if (petIsSick) {
+    html += F("<a class='btn btn-primary' href='/act?cmd=cure'>Cura il Raffreddore!</a>");
+  }
+  html += F("</div>");
+
+  // Card 1B: Amici Vicini (MacNet ESP-NOW + Prossimità RSSI)
+  char myIdHex[8];
+  snprintf(myIdHex, sizeof(myIdHex), "0x%04X", myNodeId);
+  String peerStr = "Nessun amico rilevato";
+  if (peerOnline) {
+    char pHex[8];
+    snprintf(pHex, sizeof(pHex), "0x%04X", peerNodeId);
+    int rssiVal = (int)round(peerRssiSmooth);
+    bool nearOk = (rssiVal >= socialRssiMin);
+    peerStr = "Online (" + String(pHex) + ") &bull; " + String(rssiVal) + " dBm (" + String(nearOk ? "VICINO" : "LONTANO") + ")";
+  }
+  String sideLabel = (getEffectiveSide() == 1) ? "Sinistra" : "Destra";
+  if (myDeskPos == 0) sideLabel += " (Auto)";
+
+  html += F("<div class='card'><h3>Amici Vicini (ESP-NOW)</h3>");
+  html += "<div class='kv'><span>Il mio ID / Voce</span><b>" + String(myIdHex) + " &bull; Pitch " + String(myVoicePitch, 2) + "x</b></div>";
+  html += "<div class='kv'><span>Lato Scrivania</span><b>" + sideLabel + "</b></div>";
+  html += "<div class='kv'><span>Amico ESP-NOW</span><b>" + peerStr + "</b></div>";
+  html += F("<div class='grid' style='margin-top:8px;grid-template-columns:repeat(3,1fr)'>"
+            "<a class='btn' href='/act?cmd=soc_hello'>Saluta</a>"
+            "<a class='btn' href='/act?cmd=soc_pong'>Ping-Pong 2x</a>"
+            "<a class='btn' href='/act?cmd=soc_laser'>Laser 2x</a>"
+            "<a class='btn' href='/act?cmd=soc_bomb'>Patata 2x</a>"
+            "<a class='btn' href='/act?cmd=soc_rps'>Morra 2x</a>"
+            "<a class='btn' href='/act?cmd=soc_dice'>Dadi 2x</a>"
+            "<a class='btn' href='/act?cmd=soc_copycat'>Scimmieggia</a>"
+            "<a class='btn' href='/act?cmd=soc_party'>DJ Party 2x</a>"
+            "<a class='btn' href='/act?cmd=soc_jukebox'>Concerto 2x</a>"
+            "</div></div>");
+
+  // Card 2: Telecomando rapido & Mini-Giochi EMO
+  html += F("<div class='card'><h3>Telecomando &amp; Giochi EMO</h3><div class='grid'>"
+            "<a class='btn' href='/act?cmd=talk'>Parlami!</a>"
+            "<a class='btn' href='/act?cmd=story'>Mini-Storia!</a>"
+            "<a class='btn' href='/act?cmd=knock'>Bussa!</a>"
+            "<a class='btn' href='/act?cmd=bttf'>Ritorno Futuro</a>"
+            "<a class='btn' href='/act?cmd=pet'>Carezza</a>"
+            "<a class='btn' href='/act?cmd=music'>DJ / Musica</a>"
+            "<a class='btn' href='/act?cmd=magic'>Magia</a>"
+            "<a class='btn' href='/act?cmd=gaming'>Gaming</a>"
+            "<a class='btn' href='/act?cmd=eat'>Caffe/Snack</a>"
+            "<a class='btn' href='/act?cmd=rps'>Sasso-Carta</a>"
+            "<a class='btn' href='/act?cmd=dice'>Lancia Dado</a>"
+            "<a class='btn' href='/act?cmd=mac'>Happy Mac</a>"
+            "<a class='btn' href='/act?cmd=weather'>Meteo</a>"
+            "<a class='btn' href='/act?cmd=clock'>Orologio</a>"
+            "<a class='btn' href='/act?cmd=starwars'>Star Wars</a>"
+            "<a class='btn' href='/act?cmd=stranger'>Stranger</a>"
+            "<a class='btn' href='/act?cmd=matrix'>Matrix</a>"
+            "<a class='btn' href='/act?cmd=pingpong'>Ping Pong</a>"
+            "<a class='btn' href='/act?cmd=pomo'>");
+  html += pomodoroActive ? F("Stop Pomo") : F("Pomodoro");
+  html += F("</a><a class='btn' href='/act?cmd=refresh_weather'>Agg. Meteo</a>"
+            "<a class='btn' href='/act?cmd=recalib'>Ricalibra GY</a>"
+            "<a class='btn' href='/act?cmd=test_slam'>Test Impatto</a>"
+            "<a class='btn' href='/debug'>Debug GY Live</a>"
+            "<a class='btn' href='/act?cmd=toggle_oled'>");
+  html += oledIsOff ? F("Accendi OLED") : F("Spegni OLED");
+  html += F("</a></div></div>");
+
+  // Card 2B: Audio Studio (Jukebox Chiptune 4 Voci + Theremin 6-DOF + Mini Tastiera)
+  html += F("<div class='card'><h3>Audio Studio (MAX98357A)</h3>");
+  html += "<div class='kv'><span>Jukebox Automatico</span><b>" +
+          (jukeboxAutoEnabled ? ("Attivo (ogni " + String(jukeboxAutoMins) + " min)") : String("Spento")) +
+          "</b></div>";
+  html += F("<label style='margin-top:2px'>Jukebox Chiptune Polifonico (4 Voci)</label>"
+            "<div class='grid'>"
+            "<a class='btn' href='/act?cmd=jb0'>Marcia Imp.</a>"
+            "<a class='btn' href='/act?cmd=jb1'>Popcorn 8-Bit</a>"
+            "<a class='btn' href='/act?cmd=jb2'>Stranger 80s</a>"
+            "<a class='btn' href='/act?cmd=jb3'>Indiana Jones</a>"
+            "<a class='btn' href='/act?cmd=jb4'>Super Mario</a>"
+            "<a class='btn' href='/act?cmd=jb5'>Tetris 8-Bit</a>"
+            "<a class='btn' href='/act?cmd=jb6'>Jingle Bells</a>"
+            "<a class='btn' href='/act?cmd=jb7'>Tanti Auguri</a>"
+            "<a class='btn' href='/act?cmd=stop_audio' style='background:#000;color:#fff'>Stop Audio</a>"
+            "</div>");
+  html += F("<label style='margin-top:10px'>Strumento Theremin 6-DOF &amp; Mini Tastiera Live</label>"
+            "<div class='grid' style='grid-template-columns:repeat(2,1fr);margin-bottom:6px'>"
+            "<a class='btn' href='/act?cmd=theremin'>");
+  html += thereminActive ? F("Stop Theremin") : F("Theremin 6D!");
+  html += F("</a><a class='btn' href='/act?cmd=chime_test'>Test Carillon</a></div>"
+            "<div class='piano'>"
+            "<button type='button' class='pk' onpointerdown='pn(261.63)'>Do</button>"
+            "<button type='button' class='pk' onpointerdown='pn(293.66)'>Re</button>"
+            "<button type='button' class='pk' onpointerdown='pn(329.63)'>Mi</button>"
+            "<button type='button' class='pk' onpointerdown='pn(349.23)'>Fa</button>"
+            "<button type='button' class='pk' onpointerdown='pn(392.00)'>Sol</button>"
+            "<button type='button' class='pk' onpointerdown='pn(440.00)'>La</button>"
+            "<button type='button' class='pk' onpointerdown='pn(493.88)'>Si</button>"
+            "<button type='button' class='pk' onpointerdown='pn(523.25)'>Do5</button>"
+            "<button type='button' class='pkb' style='left:8.2%' onpointerdown='pn(277.18)'>#</button>"
+            "<button type='button' class='pkb' style='left:20.7%' onpointerdown='pn(311.13)'>#</button>"
+            "<button type='button' class='pkb' style='left:45.7%' onpointerdown='pn(369.99)'>#</button>"
+            "<button type='button' class='pkb' style='left:58.2%' onpointerdown='pn(415.30)'>#</button>"
+            "<button type='button' class='pkb' style='left:70.7%' onpointerdown='pn(466.16)'>#</button>"
+            "</div>"
+            "<script>function pn(f){fetch('/note?f='+f+'&d=340').catch(()=>{});}</script>"
+            "</div>");
+
+  // Card 3: Form impostazioni
+  html += F("<form method='POST' action='/save'>");
+  html += F("<div class='card'><h3>Notte &amp; Spegnimento OLED</h3>");
+  html += "<label class='chk'><input type='checkbox' name='night_mode' value='1'";
+  if (nightModeEnabled) html += " checked";
+  html += F("> Attiva Modalit&agrave; Notte automatica</label>");
+
+  html += F("<div class='row'><div><label>Spegnimento / Notte</label>"
+            "<input type='time' name='night_start' value='");
+  html += formatHHMM(nightStartMin);
+  html += F("'></div><div><label>Riaccensione / Sveglia</label>"
+            "<input type='time' name='night_end' value='");
+  html += formatHHMM(nightEndMin);
+  html += F("'></div></div>");
+
+  html += "<label class='chk'><input type='checkbox' name='night_oled' value='1'";
+  if (nightOledOff) html += " checked";
+  html += F("> Spegni del tutto l'OLED di notte (altrimenti Zzz)</label></div>");
+
+  html += F("<div class='card'><h3>Sveglia Classic Mac</h3>");
+  html += "<label class='chk'><input type='checkbox' name='alarm_en' value='1'";
+  if (alarmEnabled) html += " checked";
+  html += F("> Attiva Sveglia (riaccende anche l'OLED di notte!)</label>");
+  html += F("<div class='row'><div><label>Orario Sveglia</label>"
+            "<input type='time' name='alarm_time' value='");
+  html += formatHHMM(alarmTimeMin);
+  html += F("'></div><div><label>Suoneria Sveglia</label>"
+            "<select name='alarm_snd' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
+            "<option value='0'");
+  if (alarmSoundMode == 0) html += " selected";
+  html += F(">Sveglia Classica Mac</option><option value='1'");
+  if (alarmSoundMode == 1) html += " selected";
+  html += F(">Popcorn 8-Bit</option><option value='2'");
+  if (alarmSoundMode == 2) html += " selected";
+  html += F(">Marcia Imperiale</option><option value='3'");
+  if (alarmSoundMode == 3) html += " selected";
+  html += F(">Super Mario 8-Bit</option><option value='4'");
+  if (alarmSoundMode == 4) html += " selected";
+  html += F(">Tetris 8-Bit</option><option value='5'");
+  if (alarmSoundMode == 5) html += " selected";
+  html += F(">Carillon Dolce</option></select></div></div>");
+  html += "<label class='chk'><input type='checkbox' name='alarm_rep' value='1'";
+  if (alarmRepeatDaily) html += " checked";
+  html += F("> Ripeti ogni giorno (altrimenti una sola volta)</label>"
+            "<div class='grid' style='grid-template-columns:repeat(2,1fr);margin-top:6px'>"
+            "<a class='btn' href='/act?cmd=test_alarm'>Test Sveglia</a>"
+            "<a class='btn' href='/act?cmd=stop_alarm'>Ferma / Annulla</a>"
+            "</div></div>");
+
+  html += F("<div class='card'><h3>Fisica GY-521 (Lancio Occhi)</h3>");
+  html += F("<label>Sensibilit&agrave; Impatto Cornice</label>"
+            "<select name='gy_sens' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
+            "<option value='1'");
+  if (gySensitivity == 1) html += " selected";
+  html += F(">Bassa (serve uno scatto molto deciso)</option><option value='2'");
+  if (gySensitivity == 2) html += " selected";
+  html += F(">Normale / Media (consigliata)</option><option value='3'");
+  if (gySensitivity == 3) html += " selected";
+  html += F(">Alta (pi&ugrave; reattivo)</option></select>");
+  html += F("<label>Asse Orizzontale (Destra / Sinistra)</label>"
+            "<select name='gy_axis_x' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
+            "<option value='0'");
+  if (gyAxisX == 0) html += " selected";
+  html += F(">Auto (Z)</option><option value='1'");
+  if (gyAxisX == 1) html += " selected";
+  html += F(">Asse X (prova se Dx/Sx non prende)</option><option value='2'");
+  if (gyAxisX == 2) html += " selected";
+  html += F(">Asse Z</option></select>");
+  html += "<div class='row'><label class='chk'><input type='checkbox' name='gy_inv_x' value='1'";
+  if (gyInvertX) html += " checked";
+  html += F("> Inverti X (Dx/Sx)</label><label class='chk'><input type='checkbox' name='gy_inv_y' value='1'");
+  if (gyInvertY) html += " checked";
+  html += F("> Inverti Y (Su/Gi&ugrave;)</label></div></div>");
+
+  html += F("<div class='card'><h3>Hardware &amp; Sensori (Standard / 1.3&quot; Big)</h3>");
+  html += F("<label>Tipo Display OLED (128x64 I2C 0x3C)</label>"
+            "<select name='oled_type' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
+            "<option value='0'");
+  if (oledType == 0) html += " selected";
+  html += F(">SSD1306 0,96&quot; (Versione Standard)</option><option value='1'");
+  if (oledType == 1) html += " selected";
+  html += F(">SH1106 1,3&quot; (Versione Grande)</option></select>");
+  html += "<label class='chk'><input type='checkbox' name='dual_touch' value='1'";
+  if (dualTouchEnabled) html += " checked";
+  html += F("> Doppio Touch Testa (GPIO 3 SX + GPIO 1 DX: verso carezza &amp; 2 mani)</label>");
+  html += "<label class='chk'><input type='checkbox' name='apds_en' value='1'";
+  if (apdsEnabled) html += " checked";
+  html += String("> Sensore Gesture APDS-9960 (0x39: ") + (apdsConnected ? "RILEVATO!" : "non montato") + ")</label>";
+  html += "<label class='chk'><input type='checkbox' name='apds_dark' value='1'";
+  if (apdsDarkSleep) html += " checked";
+  html += F("> APDS-9960: Buio stanza = Modalit&agrave; Sonno automatica</label></div>");
+
+  html += F("<div class='card'><h3>Rete Amici (ESP-NOW &amp; Nome)</h3>");
+  html += "<label>Hostname mDNS (es. macplus o macplus2)</label>"
+          "<input type='text' name='hostname' maxlength='23' value='" + htmlEscape(String(savedHostname)) + "'>";
+  html += F("<label>Posizione sulla Scrivania</label>"
+            "<select name='desk_pos' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
+            "<option value='0'");
+  if (myDeskPos == 0) html += " selected";
+  html += F(">Auto (negoziato via ID)</option><option value='1'");
+  if (myDeskPos == 1) html += " selected";
+  html += F(">Sinistra (amico a destra)</option><option value='2'");
+  if (myDeskPos == 2) html += " selected";
+  html += F(">Destra (amico a sinistra)</option></select>");
+  html += "<label class='chk'><input type='checkbox' name='soc_en' value='1'";
+  if (socialEnabled) html += " checked";
+  html += F("> Attiva interazione tra MacPlus (ESP-NOW)</label>");
+  html += "<label class='chk'><input type='checkbox' name='soc_prox' value='1'";
+  if (socialProximityOnly) html += " checked";
+  html += F("> Solo se vicini (Prossimit&agrave; RSSI)</label>");
+  html += "<label>Soglia Prossimit&agrave; RSSI: <span id='rv'>" + String(socialRssiMin) + "</span> dBm (pi&ugrave; alto = pi&ugrave; vicino)</label>"
+          "<input type='range' name='soc_rssi' min='-75' max='-35' value='" + String(socialRssiMin) +
+          "' oninput=\"document.getElementById('rv').innerText=this.value\"></div>";
+
+  html += F("<div class='card'><h3>Bluetooth (iPhone &amp; Android)</h3>");
+  html += "<label class='chk'><input type='checkbox' name='ble_en' value='1'";
+  if (bleEnabled) html += " checked";
+  html += F("> Attiva notifiche &amp; musica via Bluetooth (iPhone ANCS + Android BLE)</label>");
+  html += "<label class='chk'><input type='checkbox' name='ble_pres' value='1'";
+  if (blePresenceAuto) html += " checked";
+  html += F("> Presenza Automatica (spegni OLED se lontano &gt;3 min)</label>");
+  html += "<label>Contatti VIP (cuoricini, separati da virgola)</label>"
+          "<input type='text' name='ble_vip' maxlength='63' placeholder='es. Maria, Mamma, Luca' value='" + htmlEscape(String(bleVipContacts)) + "'>";
+  html += F("<p style='font-size:12px;margin:6px 0 8px;color:#333'><b>iPhone:</b> abbina &quot;MacPlus-Pet&quot; (ANCS+Musica nativi). <b>Android:</b> usa l'app gratuita <b>Chronos</b> (Play Store, plug-and-play per notifiche, chiamate, ora e musica DJ!) oppure MacroDroid/Gadgetbridge (ANS <code>0x1811</code> / UART <code>6E400002</code>) o HTTP <code>/notify</code>.<br>Chiamata: <b>1x</b> Rifiuta &bull; <b>Hold</b> Rispondi. Musica DJ: <b>1x</b> Play/Pausa &bull; <b>2x</b> Succ.</p>"
+            "<div class='grid' style='grid-template-columns:repeat(3,1fr);margin-bottom:8px'>"
+            "<a class='btn' href='/act?cmd=ams_prev'>&laquo; Prec</a>"
+            "<a class='btn' href='/act?cmd=ams_play'>Play/Pausa</a>"
+            "<a class='btn' href='/act?cmd=ams_next'>Succ &raquo;</a>"
+            "</div>"
+            "<a class='btn' href='/act?cmd=test_ble'>Test Finestra Notifica</a></div>");
+
+  html += F("<div class='card'><h3>Audio &amp; Meteo</h3>");
+  html += "<label>Volume Audio: <span id='vv'>" + String(savedVolume) + "</span>%</label>"
+          "<input type='range' name='volume' min='0' max='100' value='" + String(savedVolume) +
+          "' oninput=\"document.getElementById('vv').innerText=this.value\">";
+  html += "<label class='chk'><input type='checkbox' name='chime_en' value='1'";
+  if (hourlyChimeEnabled) html += " checked";
+  html += F("> Rintocco carillon a ogni ora esatta (solo di giorno)</label>");
+  html += "<label class='chk'><input type='checkbox' name='jb_auto_en' value='1'";
+  if (jukeboxAutoEnabled) html += " checked";
+  html += F("> Jukebox automatico (suona 1 brano a rotazione di giorno)</label>");
+  html += "<label>Intervallo Jukebox Automatico (minuti, 1-180)</label>"
+          "<input type='number' name='jb_auto_min' min='1' max='180' value='" + String(jukeboxAutoMins) + "'>";
+  html += F("<label>Personalit&agrave; &amp; Ritmo Gag (Attesa tra una gag sonora e l'altra)</label>"
+            "<select name='talk_lvl' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
+            "<option value='0'");
+  if (talkLevel == 0) html += " selected";
+  html += F(">Silenzioso (solo tocchi, urti e notifiche)</option><option value='1'");
+  if (talkLevel == 1) html += " selected";
+  html += F(">Introverso (1 gag ogni ~90 sec)</option><option value='2'");
+  if (talkLevel == 2) html += " selected";
+  html += F(">Loquace (1 gag ogni ~30 sec - consigliato)</option><option value='3'");
+  if (talkLevel == 3) html += " selected";
+  html += F(">Chiacchierone (1 gag ogni ~15 sec)</option><option value='4'");
+  if (talkLevel == 4) html += " selected";
+  html += F(">Logorroico (1 gag ogni ~7 sec)</option></select>");
+
+  html += "<label>Citt&agrave; Meteo (es. Roma, Milano, London,GB)</label>"
+          "<input type='text' name='city' maxlength='39' value='" + htmlEscape(String(savedCity)) + "'>";
+
+  html += F("<label>OpenWeather API Key (lascia vuoto per mantenere l'attuale)</label>"
+            "<input type='password' name='api_key' maxlength='59' placeholder='");
+  html += (savedApiKey.length() > 0) ? F("API Key gia salvata") : F("Inserisci API Key");
+  html += F("'>");
+
+  html += F("<button class='btn btn-primary' type='submit'>Salva Impostazioni</button></div></form>");
+
+  html += "<div class='foot'>Indirizzo: http://" + htmlEscape(String(savedHostname)) + ".local &bull; http://" + WiFi.localIP().toString() + "</div>";
+  html += F("</div></div></body></html>");
+
+  localServer.send(200, "text/html", html);
+}
+
+void handleWebSave() {
+  bool newNight = localServer.hasArg("night_mode");
+  bool newOledOff = localServer.hasArg("night_oled");
+  int newStart = localServer.hasArg("night_start") ? parseHHMM(localServer.arg("night_start"), nightStartMin) : nightStartMin;
+  int newEnd   = localServer.hasArg("night_end")   ? parseHHMM(localServer.arg("night_end"), nightEndMin)     : nightEndMin;
+  int newVol   = localServer.hasArg("volume")      ? constrain(localServer.arg("volume").toInt(), 0, 100)     : savedVolume;
+
+  bool weatherChanged = false;
+  if (localServer.hasArg("city")) {
+    String c = localServer.arg("city");
+    c.trim();
+    if (c.length() > 0 && !c.equals(String(savedCity))) {
+      strncpy(savedCity, c.c_str(), sizeof(savedCity) - 1);
+      savedCity[sizeof(savedCity) - 1] = '\0';
+      weatherChanged = true;
+    }
+  }
+  if (localServer.hasArg("api_key")) {
+    String k = localServer.arg("api_key");
+    k.trim();
+    if (k.length() > 0 && k != savedApiKey) {
+      savedApiKey = k;
+      weatherChanged = true;
+    }
+  }
+
+  bool hostChanged = false;
+  if (localServer.hasArg("hostname")) {
+    String rawH = localServer.arg("hostname");
+    rawH.trim();
+    rawH.toLowerCase();
+    String cleanH;
+    for (unsigned int i = 0; i < rawH.length() && cleanH.length() < 22; i++) {
+      char c = rawH.charAt(i);
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') cleanH += c;
+    }
+    if (cleanH.length() == 0) cleanH = "macplus";
+    if (!cleanH.equals(String(savedHostname))) {
+      strncpy(savedHostname, cleanH.c_str(), sizeof(savedHostname) - 1);
+      savedHostname[sizeof(savedHostname) - 1] = '\0';
+      hostChanged = true;
+    }
+  }
+  socialEnabled = localServer.hasArg("soc_en");
+  socialProximityOnly = localServer.hasArg("soc_prox");
+  bleEnabled = localServer.hasArg("ble_en");
+  blePresenceAuto = localServer.hasArg("ble_pres");
+  if (localServer.hasArg("ble_vip")) {
+    String v = localServer.arg("ble_vip");
+    v.trim();
+    strncpy(bleVipContacts, v.c_str(), sizeof(bleVipContacts) - 1);
+    bleVipContacts[sizeof(bleVipContacts) - 1] = '\0';
+  }
+  if (localServer.hasArg("soc_rssi")) {
+    socialRssiMin = constrain(localServer.arg("soc_rssi").toInt(), -75, -35);
+  }
+  if (localServer.hasArg("desk_pos")) {
+    myDeskPos = constrain(localServer.arg("desk_pos").toInt(), 0, 2);
+  }
+
+  nightModeEnabled = newNight;
+  nightOledOff = newOledOff;
+  nightStartMin = newStart;
+  nightEndMin = newEnd;
+  savedVolume = newVol;
+  if (localServer.hasArg("talk_lvl")) {
+    talkLevel = constrain(localServer.arg("talk_lvl").toInt(), 0, 4);
+    lastChatterVoiceTime = millis();
+    lastGagTime = millis();
+  }
+  gyInvertX = localServer.hasArg("gy_inv_x");
+  gyInvertY = localServer.hasArg("gy_inv_y");
+  hourlyChimeEnabled = localServer.hasArg("chime_en");
+  bool prevJbAuto = jukeboxAutoEnabled;
+  int prevJbMins = jukeboxAutoMins;
+  jukeboxAutoEnabled = localServer.hasArg("jb_auto_en");
+  if (localServer.hasArg("jb_auto_min")) {
+    jukeboxAutoMins = constrain(localServer.arg("jb_auto_min").toInt(), 1, 180);
+  }
+  if (jukeboxAutoEnabled != prevJbAuto || jukeboxAutoMins != prevJbMins) {
+    lastAutoJukeboxTime = millis();
+  }
+  alarmEnabled = localServer.hasArg("alarm_en");
+  alarmRepeatDaily = localServer.hasArg("alarm_rep");
+  if (localServer.hasArg("alarm_time")) {
+    int newAlarmMin = parseHHMM(localServer.arg("alarm_time"), alarmTimeMin);
+    if (newAlarmMin != alarmTimeMin) {
+      alarmTimeMin = newAlarmMin;
+      lastAlarmDay = -1; // Consente di suonare anche oggi se cambi orario!
+    }
+  }
+  if (localServer.hasArg("alarm_snd")) {
+    alarmSoundMode = constrain(localServer.arg("alarm_snd").toInt(), 0, 5);
+  }
+  if (!alarmEnabled) {
+    alarmSnoozeActive = false;
+    if (alarmRinging) stopAlarm();
+  }
+  if (localServer.hasArg("gy_sens")) {
+    gySensitivity = constrain(localServer.arg("gy_sens").toInt(), 1, 3);
+  }
+  if (localServer.hasArg("gy_axis_x")) {
+    gyAxisX = constrain(localServer.arg("gy_axis_x").toInt(), 0, 2);
+  }
+  int prevOledType = oledType;
+  if (localServer.hasArg("oled_type")) {
+    oledType = constrain(localServer.arg("oled_type").toInt(), 0, 1);
+  }
+  dualTouchEnabled = localServer.hasArg("dual_touch");
+  apdsEnabled = localServer.hasArg("apds_en");
+  apdsDarkSleep = localServer.hasArg("apds_dark");
+
+  preferences.begin("mac-pet", false);
+  preferences.putBool("night_mode", nightModeEnabled);
+  preferences.putBool("night_oled", nightOledOff);
+  preferences.putInt("night_start", nightStartMin);
+  preferences.putInt("night_end", nightEndMin);
+  preferences.putInt("volume", savedVolume);
+  preferences.putInt("talk_lvl", talkLevel);
+  preferences.putBool("gy_inv_x", gyInvertX);
+  preferences.putBool("gy_inv_y", gyInvertY);
+  preferences.putInt("gy_sens", gySensitivity);
+  preferences.putInt("gy_axis_x", gyAxisX);
+  preferences.putString("hostname", savedHostname);
+  preferences.putBool("soc_en", socialEnabled);
+  preferences.putBool("soc_prox", socialProximityOnly);
+  preferences.putBool("ble_en", bleEnabled);
+  preferences.putBool("ble_pres", blePresenceAuto);
+  preferences.putString("ble_vip", bleVipContacts);
+  preferences.putInt("soc_rssi", socialRssiMin);
+  preferences.putInt("desk_pos", myDeskPos);
+  preferences.putBool("chime_en", hourlyChimeEnabled);
+  preferences.putBool("jb_auto_en", jukeboxAutoEnabled);
+  preferences.putInt("jb_auto_min", jukeboxAutoMins);
+  preferences.putBool("alarm_en", alarmEnabled);
+  preferences.putInt("alarm_min", alarmTimeMin);
+  preferences.putInt("alarm_snd", alarmSoundMode);
+  preferences.putBool("alarm_rep", alarmRepeatDaily);
+  preferences.putInt("oled_type", oledType);
+  preferences.putBool("dual_touch", dualTouchEnabled);
+  preferences.putBool("apds_en", apdsEnabled);
+  preferences.putBool("apds_dark", apdsDarkSleep);
+  preferences.putString("city", savedCity);
+  if (savedApiKey.length() > 0) preferences.putString("api_key", savedApiKey);
+  preferences.end();
+
+  if (oledType != prevOledType && !oledIsOff) {
+    applyOledDriverConfig();
+  }
+
+  if (hostChanged && WiFi.status() == WL_CONNECTED) {
+    MDNS.end();
+    if (MDNS.begin(savedHostname)) {
+      MDNS.addService("http", "tcp", 80);
+    }
+  }
+
+  // Se l'utente ha disattivato la notte o cambiato orari fuori fascia notturna, riaccendi OLED
+  if (oledIsOff && (!nightModeEnabled || !isNightHours() || !nightOledOff) && !manualSleepOff) {
+    setOledPower(true);
+    forceMood(MOOD_HAPPY_MAC);
+  }
+
+  if (weatherChanged) {
+    if (!weatherFetchInProgress) {
+      lastWeatherFetch = millis();
+      startAsyncWeatherFetch();
+    } else {
+      lastWeatherFetch = millis() - WEATHER_INTERVAL;
+    }
+  }
+
+  localServer.sendHeader("Location", "/?saved=1", true);
+  localServer.send(302, "text/plain", "");
+}
+
+void handleWebAction() {
+  String cmd = localServer.arg("cmd");
+  unsigned long now = millis();
+  String redir = "/";
+
+  if (cmd == "toggle_oled") {
+    if (oledIsOff) {
+      setOledPower(true);
+      lastInteractionTime = now;
+      forceMood(MOOD_SURPRISED);
+    } else {
+      manualSleepOff = true;
+      setOledPower(false);
+    }
+  } else if (cmd == "recalib") {
+    requestMpuRecalibration(1500UL);
+    redir = "/?recalib=1";
+  } else {
+    // Qualsiasi altra azione risveglia l'OLED se era spento
+    if (oledIsOff) setOledPower(true);
+    lastInteractionTime = now;
+
+    if (cmd == "talk")            { petHappiness = min(100, petHappiness + 4); triggerRandomChatter(); }
+    else if (cmd == "story")      { petHappiness = min(100, petHappiness + 5); startRandomMiniStory(now); }
+    else if (cmd == "knock")      { forceMood(MOOD_KNOCK); }
+    else if (cmd == "bttf")       { forceMood(MOOD_BTTF); }
+    else if (cmd == "pet")        { petHappiness = min(100, petHappiness + 8); forceMood(MOOD_LOVE); }
+    else if (cmd == "cure")       { petIsSick = false; petHappiness = min(100, petHappiness + 18); forceMood(MOOD_OVERJOYED); redir = "/?cured=1"; }
+    else if (cmd == "music")      {
+      petHappiness = min(100, petHappiness + 6);
+      if (isSocialPeerReady()) { lastPartySyncTime = now; macNetSend(MN_PARTY, peerNodeId, 0, 0); }
+      forceMood(MOOD_MUSIC);
+    }
+    else if (cmd == "magic")      { petHappiness = min(100, petHappiness + 6); forceMood(MOOD_MAGIC); }
+    else if (cmd == "gaming")     { petHappiness = min(100, petHappiness + 5); forceMood(MOOD_GAMING); }
+    else if (cmd == "eat")        { petEnergy = min(100, petEnergy + 12); forceMood(MOOD_EAT); }
+    else if (cmd == "rps")        {
+      petHappiness = min(100, petHappiness + 6);
+      if (isSocialPeerReady()) startRpsBattleAsInitiator();
+      else forceMood(MOOD_RPS);
+    }
+    else if (cmd == "soc_hello")  {
+      if (isSocialPeerReady()) {
+        macNetSend(MN_HELLO, peerNodeId, 0, 0);
+        forceMood(MOOD_LOVE);
+      } else {
+        forceMood(MOOD_WINK);
+      }
+    }
+    else if (cmd == "soc_party")  {
+      lastPartySyncTime = now;
+      if (isSocialPeerReady()) macNetSend(MN_PARTY, peerNodeId, 0, 0);
+      forceMood(MOOD_MUSIC);
+    }
+    else if (cmd == "soc_pong")   {
+      ballIsHere = true;
+      forceMood(MOOD_PINGPONG);
+    }
+    else if (cmd == "soc_rps")    {
+      startRpsBattleAsInitiator();
+    }
+    else if (cmd == "soc_dice")   {
+      startDiceBattleAsInitiator();
+    }
+    else if (cmd == "soc_laser")  {
+      startLaserDuelAsInitiator();
+    }
+    else if (cmd == "soc_bomb")   {
+      startHotPotatoAsInitiator();
+    }
+    else if (cmd == "soc_copycat"){
+      startCopycatAsInitiator();
+    }
+    else if (cmd == "soc_jukebox"){
+      startJukeboxSync2x(-1);
+    }
+    else if (cmd == "dice")       {
+      petHappiness = min(100, petHappiness + 5);
+      if (isSocialPeerReady()) startDiceBattleAsInitiator();
+      else forceMood(MOOD_DICE);
+    }
+    else if (cmd == "test_slam")  {
+      testSlamCycle = (testSlamCycle % 4) + 1; // Cicla: 1=Dx, 2=Sx, 3=Su, 4=Giù
+      triggerEyeSlam(testSlamCycle, 7.5f);
+    }
+    else if (cmd == "test_ble")   {
+      triggerBleNotify(NICON_MSG, "WHATSAPP", "Ciao! Bluetooth iPhone connesso e pronto!", 0);
+    }
+    else if (cmd == "ams_play")   { sendAmsRemoteCommand(0x02); }
+    else if (cmd == "ams_next")   { sendAmsRemoteCommand(0x03); }
+    else if (cmd == "ams_prev")   { sendAmsRemoteCommand(0x04); }
+    else if (cmd == "mac")        forceMood(MOOD_HAPPY_MAC);
+    else if (cmd == "weather")    { weatherVariant = (weatherVariant + 1) % 2; forceMood(MOOD_WEATHER); }
+    else if (cmd == "clock")      forceMood(MOOD_CLOCK);
+    else if (cmd == "starwars")   forceMood(MOOD_STARWARS);
+    else if (cmd == "stranger")   forceMood(MOOD_STRANGER);
+    else if (cmd == "matrix")     forceMood(MOOD_MATRIX);
+    else if (cmd == "cool")       forceMood(MOOD_COOL);
+    else if (cmd == "pingpong")   forceMood(MOOD_PINGPONG);
+    else if (cmd == "sound")      triggerSound(SND_MAC_CHIME, 900);
+    else if (cmd == "stop_audio") { stopAudioStudio(); forceMood(MOOD_IDLE); }
+    else if (cmd == "jb0")        startJukeboxSong(0);
+    else if (cmd == "jb1")        startJukeboxSong(1);
+    else if (cmd == "jb2")        startJukeboxSong(2);
+    else if (cmd == "jb3")        startJukeboxSong(3);
+    else if (cmd == "jb4")        startJukeboxSong(4);
+    else if (cmd == "jb5")        startJukeboxSong(5);
+    else if (cmd == "jb6")        startJukeboxSong(6);
+    else if (cmd == "jb7")        startJukeboxSong(7);
+    else if (cmd == "chime_test") {
+      triggerSound(SND_HOURLY_CHIME, 1250);
+      forceMood(MOOD_CLOCK);
+    }
+    else if (cmd == "test_alarm")   triggerAlarmRing(true);
+    else if (cmd == "snooze_alarm") snoozeAlarm();
+    else if (cmd == "stop_alarm")   stopAlarm();
+    else if (cmd == "theremin") {
+      if (thereminActive || currentMood == MOOD_THEREMIN) exitThereminMode();
+      else enterThereminMode();
+    }
+    else if (cmd == "refresh_weather") {
+      lastWeatherFetch = now;
+      startAsyncWeatherFetch();
+      forceMood(MOOD_WEATHER);
+    } else if (cmd == "pomo") {
+      if (!pomodoroActive) {
+        pomodoroActive = true;
+        pomodoroBreak = false;
+        pomodoroEndTime = now + POMODORO_WORK_MS;
+        lastPomodoroCameo = now;
+        forceMood(MOOD_POMODORO);
+      } else {
+        pomodoroActive = false;
+        pomodoroBreak = false;
+        forceMood(MOOD_HAPPY);
+      }
+    }
+  }
+
+  localServer.sendHeader("Location", redir, true);
+  localServer.send(302, "text/plain", "");
+}
+
+void handleGyJson() {
+  if (localServer.hasArg("reset")) {
+    dbgPeakX = dbgPeakY = dbgPeakZ = 0.0f;
+    recentDynPeak = 0.0f;
+  }
+  const char* dirNames[] = {"-", "DESTRA", "SINISTRA", "ALTO", "BASSO"};
+  const char* dStr = (slamDir >= 1 && slamDir <= 4) ? dirNames[slamDir] : "-";
+  char buf[460];
+  snprintf(buf, sizeof(buf),
+           "{\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,"
+           "\"bx\":%.2f,\"by\":%.2f,\"bz\":%.2f,"
+           "\"dx\":%.2f,\"dy\":%.2f,\"dz\":%.2f,"
+           "\"px\":%.2f,\"py\":%.2f,\"pz\":%.2f,"
+           "\"pk\":%.2f,\"gy\":%.1f,\"dir\":\"%s\",\"cal\":%d,"
+           "\"pon\":%d,\"prssi\":%d,\"pmin\":%d,"
+           "\"apds\":%d,\"aprox\":%u,\"aclr\":%u,\"ar\":%u,\"ag\":%u,\"ab\":%u,\"agst\":\"%s\","
+           "\"t1\":%d,\"t2\":%d}",
+           dbgAx, dbgAy, dbgAz,
+           baseAx, baseAy, baseAz,
+           dbgDynX, dbgDynY, dbgDynZ,
+           dbgPeakX, dbgPeakY, dbgPeakZ,
+           recentDynPeak, dbgGyroMag, dStr, mpuCalibrated ? 1 : 0,
+           peerOnline ? 1 : 0, (int)round(peerRssiSmooth), socialRssiMin,
+           apdsConnected ? 1 : 0, (unsigned)apdsProx, (unsigned)apdsClear,
+           (unsigned)apdsR, (unsigned)apdsG, (unsigned)apdsB, apdsLastGesture,
+           digitalRead(TOUCH_PIN) == HIGH ? 1 : 0, digitalRead(TOUCH2_PIN) == HIGH ? 1 : 0);
+  localServer.send(200, "application/json", buf);
+}
+
+void handleWebDebug() {
+  String html;
+  html.reserve(2800);
+  html += F("<!DOCTYPE html><html lang='it'><head><meta charset='UTF-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Debug GY-521 Live</title><style>"
+            "body{margin:0;padding:14px;background:#cfcfcf;font-family:monospace;color:#111}"
+            ".win{max-width:520px;margin:0 auto;background:#fff;border:2px solid #000;box-shadow:4px 4px 0 #000}"
+            ".bar{padding:6px 10px;border-bottom:2px solid #000;font-weight:700;text-align:center}"
+            ".body{padding:12px}.card{border:1.5px solid #000;padding:10px;margin-bottom:10px}"
+            ".kv{display:flex;justify-content:space-between;padding:3px 0;font-size:14px}"
+            ".btn{display:inline-block;padding:8px 12px;border:1.5px solid #000;background:#fff;color:#000;text-decoration:none;font-weight:700;cursor:pointer;margin-right:6px}"
+            "</style></head><body><div class='win'><div class='bar'>DEBUG GY-521 &amp; ESP-NOW LIVE</div><div class='body'>"
+            "<div class='card'><div class='kv'><span>Stato</span><b id='cal'>...</b></div>"
+            "<div class='kv'><span>Base (X / Y / Z)</span><b id='base'>...</b></div>"
+            "<div class='kv'><span>Live (X / Y / Z)</span><b id='live'>...</b></div>"
+            "<div class='kv'><span>Dinamica (dX / dY / dZ)</span><b id='dyn'>...</b></div>"
+            "<div class='kv'><span>PICCO MAX (X / Y / Z)</span><b id='pk3'>...</b></div>"
+            "<div class='kv'><span>Giroscopio (Rotazione)</span><b id='gy'>...</b></div>"
+            "<div class='kv'><span>Ultimo Schianto</span><b id='dir'>...</b></div>"
+            "<div class='kv'><span>Amico ESP-NOW (RSSI)</span><b id='peer'>...</b></div>"
+            "<div class='kv'><span>APDS-9960 (0x39)</span><b id='apds'>...</b></div>"
+            "<div class='kv'><span>Touch SX (G3) / DX (G1)</span><b id='tch'>...</b></div></div>"
+            "<p style='font-size:12px'>Fusione 6-DOF a 100 Hz: il giroscopio ruota la gravit&agrave; in tempo reale azzerando i falsi schianti!</p>"
+            "<button class='btn' onclick='rst()'>Azzera Picchi</button>"
+            "<a class='btn' href='/act?cmd=test_slam'>Test Impatto</a>"
+            "<a class='btn' href='/'>Torna Indietro</a></div></div>"
+            "<script>"
+            "function upd(){fetch('/gy.json').then(r=>r.json()).then(d=>{"
+            "document.getElementById('cal').innerText=d.cal?'CALIBRATO':'IN ATTESA';"
+            "document.getElementById('base').innerText=d.bx+' / '+d.by+' / '+d.bz;"
+            "document.getElementById('live').innerText=d.ax+' / '+d.ay+' / '+d.az;"
+            "document.getElementById('dyn').innerText=d.dx+' / '+d.dy+' / '+d.dz;"
+            "document.getElementById('pk3').innerText=d.px+' / '+d.py+' / '+d.pz;"
+            "document.getElementById('gy').innerText=d.gy+' deg/s';"
+            "document.getElementById('dir').innerText=d.dir+' ('+d.pk+' m/s2)';"
+            "document.getElementById('peer').innerText=d.pon?('Online '+d.prssi+' dBm '+(d.prssi>=d.pmin?'(VICINO)':'(LONTANO)')):'Offline';"
+            "document.getElementById('apds').innerText=d.apds?('OK | Gesto:'+d.agst+' Prox:'+d.aprox+' L:'+d.aclr+' RGB:'+d.ar+'/'+d.ag+'/'+d.ab):'Non montato';"
+            "document.getElementById('tch').innerText=(d.t1?'ON':'off')+' / '+(d.t2?'ON':'off');"
+            "}).catch(()=>{});}"
+            "function rst(){fetch('/gy.json?reset=1').then(upd);}"
+            "setInterval(upd,250);upd();"
+            "</script></body></html>");
+  localServer.send(200, "text/html", html);
+}
+
+void handleWebNotify() {
+  String title = localServer.hasArg("title") ? localServer.arg("title") : "ANDROID";
+  String msg   = localServer.hasArg("msg")   ? localServer.arg("msg")   : "";
+  String type  = localServer.hasArg("type")  ? localServer.arg("type")  : "msg";
+  type.toLowerCase();
+  uint8_t icon = NICON_MSG;
+  uint8_t catId = 4;
+  if (type == "call")       { icon = NICON_CALL;  catId = 1; }
+  else if (type == "mail")  { icon = NICON_MAIL;  catId = 6; }
+  else if (type == "cal")   { icon = NICON_CAL;   catId = 5; }
+  else if (type == "alarm") { icon = NICON_ALARM; catId = 0; }
+  else if (type == "bell")  { icon = NICON_BELL;  catId = 0; }
+  triggerBleNotify(icon, title.c_str(), msg.c_str(), (catId == 1 || icon == NICON_ALARM) ? 11000UL : 0UL, 0, 0, catId);
+  localServer.send(200, "text/plain", "OK");
+}
+
+void handleWebMedia() {
+  bool play = localServer.hasArg("play") && (localServer.arg("play") == "1" || localServer.arg("play") == "true");
+  if (play) {
+    String tr = localServer.hasArg("title")  ? localServer.arg("title")  : "";
+    String ar = localServer.hasArg("artist") ? localServer.arg("artist") : "";
+    portENTER_CRITICAL(&bleNotifyMux);
+    strncpy(amsTitle, tr.c_str(), sizeof(amsTitle) - 1); amsTitle[sizeof(amsTitle) - 1] = '\0';
+    strncpy(amsArtist, ar.c_str(), sizeof(amsArtist) - 1); amsArtist[sizeof(amsArtist) - 1] = '\0';
+    portEXIT_CRITICAL(&bleNotifyMux);
+    amsPlaying = true;
+    amsTrackUpdated = true;
+  } else {
+    amsPlaying = false;
+  }
+  localServer.send(200, "text/plain", "OK");
+}
+
+void handleWebNote() {
+  float hz = localServer.hasArg("f") ? localServer.arg("f").toFloat() : 523.25f;
+  int d = localServer.hasArg("d") ? localServer.arg("d").toInt() : 320;
+  playWebSynthNote(hz, (uint16_t)constrain(d, 80, 1200));
+  localServer.send(200, "text/plain", "OK");
+}
+
+void setupLocalWebServer() {
+  if (webServerRunning || WiFi.status() != WL_CONNECTED) return;
+  localServer.on("/", HTTP_GET, handleWebRoot);
+  localServer.on("/save", HTTP_POST, handleWebSave);
+  localServer.on("/act", HTTP_GET, handleWebAction);
+  localServer.on("/note", HTTP_GET, handleWebNote);
+  localServer.on("/notify", HTTP_ANY, handleWebNotify);
+  localServer.on("/media", HTTP_ANY, handleWebMedia);
+  localServer.on("/debug", HTTP_GET, handleWebDebug);
+  localServer.on("/gy.json", HTTP_GET, handleGyJson);
+  localServer.begin();
+  webServerRunning = true;
+
+  if (MDNS.begin(savedHostname)) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.print(F("Web Dashboard attiva su: http://"));
+    Serial.print(savedHostname);
+    Serial.println(F(".local"));
+  }
+  Serial.print(F("Web Dashboard IP locale: http://"));
+  Serial.println(WiFi.localIP());
+}
+
+// 0=nessuna, 1=Capodanno, 2=Compleanno Mac 1984 (24 Gen), 3=San Valentino, 4=Halloween, 5=Natale
+uint8_t getActiveHoliday() {
+  struct tm ti;
+  if (!getFastLocalTime(ti)) return 0;
+  int m = ti.tm_mon + 1;
+  int d = ti.tm_mday;
+  if (m == 1 && d == 1)  return 1;
+  if (m == 1 && d == 24) return 2;
+  if (m == 2 && d == 14) return 3;
+  if (m == 10 && d == 31) return 4;
+  if (m == 12 && d >= 24 && d <= 26) return 5;
+  return 0;
+}
+
+bool isWeatherDaytime() {
+  time_t nowEpoch;
+  time(&nowEpoch);
+  if (sunriseTime > 0 && sunsetTime > 0 && nowEpoch > 1000000000L) {
+    return (nowEpoch >= sunriseTime && nowEpoch < sunsetTime);
+  }
+  struct tm timeinfo;
+  if (getFastLocalTime(timeinfo)) {
+    return (timeinfo.tm_hour >= 6 && timeinfo.tm_hour < 20);
+  }
+  return true;
+}
+
+// =========================================================================
+// SETUP & CALIBRAZIONE SENSORI SU CANALI SEPARATI
+// =========================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(1200);
+  pinMode(TOUCH_PIN, INPUT_PULLDOWN);  // Pull-down interno: zero falsi reset/tocchi su scheda nuda senza TTP223!
+  pinMode(TOUCH2_PIN, INPUT_PULLDOWN); // Pull-down interno: zero falsi tocchi se GPIO 1 è scollegato sul pet standard!
+
+  // Carica tipo OLED in anticipo così anche la schermata RESET WIFI / Happy Mac è subito perfetta su SH1106 1.3"!
+  preferences.begin("mac-pet", true);
+  oledType = constrain(preferences.getInt("oled_type", 0), 0, 1);
+  preferences.end();
+
+  // 1. Canale I2C Hardware (GPIO 8/9): Display OLED (0x3C) + APDS-9960 opzionale (0x39)
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setClock(400000);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("OLED non trovato su GPIO 8/9!"));
+    for (;;);
+  }
+  applyOledDriverConfig();
+  initApds9960(); // Auto-rileva APDS-9960 su 0x39 (se non montato sul pet standard -> apdsConnected=false, zero overhead!)
+
+  bool forcePortal = false;
+
+  // Reset WiFi forzato se il touch è tenuto premuto all'accensione
+  if (digitalRead(TOUCH_PIN) == HIGH) {
+    forcePortal = true;
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(18, 16);
+    display.print("RESET WIFI...");
+    display.setCursor(10, 32);
+    display.print("Connetti a:");
+    display.setCursor(10, 44);
+    display.print("MacPlus-Pet");
+    flushOledDisplay();
+
+    wm.resetSettings();
+    WiFi.disconnect(true, true);
+    delay(1500);
+  }
+
+  preferences.begin("mac-pet", true);
+  savedApiKey = preferences.getString("api_key", "");
+  String c = preferences.getString("city", "Roma");
+  strncpy(savedCity, c.c_str(), sizeof(savedCity) - 1);
+  savedCity[sizeof(savedCity) - 1] = '\0';
+  savedVolume = constrain(preferences.getInt("volume", 100), 0, 100);
+  talkLevel = constrain(preferences.getInt("talk_lvl", 2), 0, 4);
+  nightModeEnabled = preferences.getBool("night_mode", true);
+  nightOledOff = preferences.getBool("night_oled", true);
+  nightStartMin = constrain(preferences.getInt("night_start", 23 * 60), 0, 1439);
+  nightEndMin   = constrain(preferences.getInt("night_end", 7 * 60 + 30), 0, 1439);
+  gyInvertX = preferences.getBool("gy_inv_x", false);
+  gyInvertY = preferences.getBool("gy_inv_y", false);
+  gySensitivity = constrain(preferences.getInt("gy_sens", 2), 1, 3);
+  gyAxisX = constrain(preferences.getInt("gy_axis_x", 0), 0, 2);
+  String h = preferences.getString("hostname", "macplus");
+  if (h.length() == 0) h = "macplus";
+  strncpy(savedHostname, h.c_str(), sizeof(savedHostname) - 1);
+  savedHostname[sizeof(savedHostname) - 1] = '\0';
+  socialEnabled = preferences.getBool("soc_en", true);
+  socialProximityOnly = preferences.getBool("soc_prox", false);
+  bleEnabled = preferences.getBool("ble_en", true);
+  blePresenceAuto = preferences.getBool("ble_pres", true);
+  String vipStr = preferences.getString("ble_vip", "");
+  strncpy(bleVipContacts, vipStr.c_str(), sizeof(bleVipContacts) - 1);
+  bleVipContacts[sizeof(bleVipContacts) - 1] = '\0';
+  socialRssiMin = constrain(preferences.getInt("soc_rssi", -55), -75, -35);
+  myDeskPos = constrain(preferences.getInt("desk_pos", 0), 0, 2);
+  hourlyChimeEnabled = preferences.getBool("chime_en", true);
+  jukeboxAutoEnabled = preferences.getBool("jb_auto_en", true);
+  jukeboxAutoMins = constrain(preferences.getInt("jb_auto_min", 20), 1, 180);
+  alarmEnabled = preferences.getBool("alarm_en", false);
+  alarmTimeMin = constrain(preferences.getInt("alarm_min", 7 * 60 + 30), 0, 1439);
+  alarmSoundMode = constrain(preferences.getInt("alarm_snd", 0), 0, 5);
+  alarmRepeatDaily = preferences.getBool("alarm_rep", true);
+  oledType = constrain(preferences.getInt("oled_type", 0), 0, 1);
+  dualTouchEnabled = preferences.getBool("dual_touch", false);
+  apdsEnabled = preferences.getBool("apds_en", true);
+  apdsDarkSleep = preferences.getBool("apds_dark", false);
+  preferences.end();
+
+  // 2. Canale I2C Software isolato (GPIO 7/10) dedicato SOLO al GY-521
+  // La calibrazione dello zero è ritardata (5s dopo l'avvio + attesa fermo) per evitare errori mentre lo appoggi
+  if (initMPUIsolated()) {
+    mpuConnected = true;
+    mpuCalibrated = false;
+    Serial.println(F("OK: GY-521 isolato attivo su GPIO 7/10 (calibrazione ritardata da fermo)..."));
+  } else {
+    Serial.println(F("ATTENZIONE: GY-521 non risponde su GPIO 7/10."));
+  }
+
+  randomSeed(esp_random());
+  for (int i = 0; i < 16; i++) matrixCols[i] = random(0, 64);
+  for (int i = 0; i < 10; i++) {
+    sporeX[i] = random(4, 124);
+    sporeY[i] = random(18, 64);
+  }
+  for (int i = 0; i < 12; i++) {
+    weatherDropX[i] = random(4, 124);
+    weatherDropY[i] = random(0, 64);
+  }
+
+  currentMood = MOOD_HAPPY_MAC;
+  applyMoodTargets(MOOD_HAPPY_MAC);
+  renderFace(millis(), 0);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
+
+  wm.setConnectTimeout(6);
+  wm.setConfigPortalTimeout(forcePortal ? 120 : 60);
+  wm.setSaveParamsCallback(saveWiFiParamsCallback);
+  wm.setAPCallback(configModeCallback);
+  if (savedApiKey.length() > 0) custom_api_key.setValue(savedApiKey.c_str(), 60);
+  custom_city.setValue(savedCity, 40);
+  char volBuf[4];
+  snprintf(volBuf, sizeof(volBuf), "%d", savedVolume);
+  custom_volume.setValue(volBuf, 4);
+  custom_night.setValue(nightModeEnabled ? "1" : "0", 2);
+
+  wm.addParameter(&custom_api_key);
+  wm.addParameter(&custom_city);
+  wm.addParameter(&custom_volume);
+  wm.addParameter(&custom_night);
+
+  bool wifiOk = false;
+  if (forcePortal) {
+    wm.setEnableConfigPortal(true);
+    wifiOk = wm.startConfigPortal("MacPlus-Pet");
+  } else if (wm.getWiFiIsSaved()) {
+    wm.setEnableConfigPortal(false);
+    wifiOk = wm.autoConnect("MacPlus-Pet");
+  } else {
+    // Prima accensione (nessun WiFi salvato): apre AP MacPlus-Pet per 60s (192.168.4.1), poi parte comunque offline + ESP-NOW!
+    wm.setEnableConfigPortal(true);
+    wifiOk = wm.startConfigPortal("MacPlus-Pet");
+  }
+
+  if (wifiOk) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    tzset();
+    ntpConfigured = true;
+    wasWifiConnected = true;
+    setupLocalWebServer();
+    startAsyncWeatherFetch();
+    lastWeatherFetch = millis();
+    nextWeatherAttempt = lastWeatherFetch + WEATHER_RETRY_INTERVAL;
+  }
+  setupMacNet();  // Avvia ESP-NOW sia con WiFi connesso (stesso canale router) sia offline (canale 1)
+  setupI2S();     // Avvia I2S + audioTask DOPO OLED e WiFi così l'avvio è sempre istantaneo e pulito
+  setupBleAncs(); // Avvia Bluetooth BLE Apple ANCS ("MacPlus-Pet") per notifiche iPhone native
+  lastInteractionTime = millis();
+  lastChatterVoiceTime = millis();
+  lastGagTime = millis();
+  lastAutoJukeboxTime = millis();
+  nextStoryTime = millis() + (unsigned long)random(300000, 600000); // Prima mini-storia dopo 5-10 min
+  triggerSound(SND_MAC_CHIME, 1000);
+  lastEmotionTick = millis();
+  stateStartTime = millis();
+  if (mpuConnected) {
+    requestMpuRecalibration(MPU_BOOT_CALIB_DELAY_MS);
+  }
+}
+
+// =========================================================================
+// LETTURA SENSORI CON PERSONALITÀ PET (TTP223 & GY-521 ISOLATO)
+// =========================================================================
+void forceMood(enum Mood m) {
+  storyLen = 0;
+  storyIdx = 0;
+  storyStepVoicePending = false;
+  nextMood = m;
+  isTransitioning = true;
+  targetLidClose = 1.0f;
+  lastInteractionTime = millis();
+  calmMovesSinceGag = 0;
+}
+
+void enterPickedUpRage(unsigned long now) {
+  if (oledIsOff) setOledPower(true);
+  display.invertDisplay(false);
+  isPickedUp = true;
+  pickedUpStartTime = now;
+  setDownImpulseTime = 0;
+  deskRestSamples = 0;
+  pendingTapCount = 0;
+  holdStage = 0;
+  petStreak = 0;
+  wokeFromTouch = false;
+  notifyHoldHandled = false;
+  touchDownTime = now;
+  touchWaitRelease = (digitalRead(TOUCH_PIN) == HIGH);
+  storyLen = 0;
+  storyIdx = 0;
+  storyStepVoicePending = false;
+  currentMood = MOOD_PICKED_UP;
+  nextMood = MOOD_PICKED_UP;
+  isTransitioning = false;
+  isBlinking = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  targetEyeW = 38;
+  targetEyeH = 44;
+  stateStartTime = now;
+  stateDuration = 5000;
+  lastInteractionTime = now;
+  lastPickupRantTime = now;
+  pickupRantStep = 0;
+  pickupStage = 0;
+  triggerSound(SND_CHATTER_CURIOUS, 420);
+}
+
+void triggerEyeSlam(int8_t dir, float peakAccel) {
+  unsigned long now = millis();
+  if (oledIsOff) setOledPower(true);
+  display.invertDisplay(false);
+
+  slamDir = dir; // 1=DESTRA, 2=SINISTRA, 3=ALTO, 4=BASSO
+  slamPower = constrain(peakAccel / 6.0f, 0.7f, 1.4f);
+  lastSlamPeak = peakAccel;
+  slamBonkPlayed = false;
+  slamHardCrack = (peakAccel > 7.8f);
+
+  // Reazione ISTANTANEA senza blink di transizione!
+  currentMood = MOOD_SLAM;
+  nextMood = MOOD_SLAM;
+  isTransitioning = false;
+  isBlinking = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = 1950;
+  lastInteractionTime = now;
+  if (lastSlamTriggerTime == 0 || (now - lastSlamTriggerTime > 900UL)) {
+    petHappiness = max(5, petHappiness - 14);
+  }
+  lastSlamTriggerTime = now;
+  calmMovesSinceGag = 0;
+
+  // Effetto Domino ESP-NOW: propaga l'onda d'urto all'amico vicino (con anti-loop 3s)
+  if (isSocialPeerReady() && (now - lastSlamSyncTime > 3000UL)) {
+    int8_t mySide = getEffectiveSide();
+    bool towardPeer = (mySide == 1 && dir == 1) || (mySide == 2 && dir == 2);
+    if (towardPeer || peakAccel > 4.5f) {
+      lastSlamSyncTime = now;
+      macNetSend(MN_SLAM_WAVE, peerNodeId, (int16_t)dir, 0);
+    }
+  }
+}
+
+void checkSensors(unsigned long now) {
+  bool touch1Now = (digitalRead(TOUCH_PIN) == HIGH);
+  bool touch2Now = dualTouchEnabled && (digitalRead(TOUCH2_PIN) == HIGH);
+  static bool prevTouch1Raw = false;
+
+  // Rilevamento direzione carezza SX <-> DX e Super Coccole a 2 mani (solo se Doppio Touch attivo!)
+  if (dualTouchEnabled && !isPickedUp && !isFallenSide && !alarmRinging && !thereminActive &&
+      (long)(now - touchCooldownUntil) >= 0) {
+    bool rise1 = (touch1Now && !prevTouch1Raw);
+    bool rise2 = (touch2Now && !lastTouch2State);
+    if (rise1) {
+      touch1LastRiseMs = now;
+      if (touch2LastRiseMs > 0 && (now - touch2LastRiseMs) < 460UL && (now - lastDualSwipeMs) > 650UL) {
+        lastDualSwipeMs = now;
+        pendingTapCount = 0;
+        if (oledIsOff) setOledPower(true);
+        lastInteractionTime = now;
+        if ((now - touch2LastRiseMs) < 55UL) {
+          // Entrambi toccati insieme -> Super Coccole a 2 mani!
+          petIsSick = false;
+          petHappiness = min(100, petHappiness + 15);
+          forceMood(MOOD_OVERJOYED);
+          triggerSound(SND_VOICE_EXCITED, 620);
+        } else {
+          // Carezza da DESTRA verso SINISTRA (DX -> SX)!
+          dualSwipeDir = -1;
+          petHappiness = min(100, petHappiness + 10);
+          targetX = -11.0f;
+          forceMood(MOOD_PURR);
+          triggerSound(SND_PURR, 750);
+        }
+        touch2LastRiseMs = 0;
+      }
+    }
+    if (rise2) {
+      touch2LastRiseMs = now;
+      if (touch1LastRiseMs > 0 && (now - touch1LastRiseMs) < 460UL && (now - lastDualSwipeMs) > 650UL) {
+        lastDualSwipeMs = now;
+        pendingTapCount = 0;
+        if (oledIsOff) setOledPower(true);
+        lastInteractionTime = now;
+        if ((now - touch1LastRiseMs) < 55UL) {
+          // Entrambi toccati insieme -> Super Coccole a 2 mani!
+          petIsSick = false;
+          petHappiness = min(100, petHappiness + 15);
+          forceMood(MOOD_OVERJOYED);
+          triggerSound(SND_VOICE_EXCITED, 620);
+        } else {
+          // Carezza da SINISTRA verso DESTRA (SX -> DX)!
+          dualSwipeDir = 1;
+          petHappiness = min(100, petHappiness + 10);
+          targetX = 11.0f;
+          forceMood(MOOD_LOVE);
+          triggerSound(SND_VOICE_AFFECTION, 700);
+        }
+        touch1LastRiseMs = 0;
+      }
+    }
+  }
+  prevTouch1Raw = touch1Now;
+  lastTouch2State = touch2Now;
+
+  bool touchNow = touch1Now || touch2Now;
+
+  if (petStreak > 0 && (now - lastPetTime > 6000)) {
+    petStreak = 0;
+  }
+
+  // Finché il MacPlus è sollevato in aria (MOOD_PICKED_UP), oppure siamo in attesa di rilascio pulito
+  // di un TTP223 su HIGH / in cooldown post-appoggio, ignora il sensore touch!
+  if (isPickedUp || isFallenSide) {
+    pendingTapCount = 0;
+    holdStage = 0;
+    petStreak = 0;
+    touchDownTime = now;
+    touchWaitRelease = touchNow;
+    lastTouchState = touchNow;
+  } else if (touchWaitRelease) {
+    pendingTapCount = 0;
+    holdStage = 0;
+    if (!touchNow) {
+      touchWaitRelease = false;
+      lastTouchState = false;
+      touchCooldownUntil = now + 180UL;
+    } else {
+      lastTouchState = true;
+    }
+  } else if ((long)(now - touchCooldownUntil) < 0) {
+    pendingTapCount = 0;
+    holdStage = 0;
+    if (touchNow) touchWaitRelease = true;
+    lastTouchState = touchNow;
+  } else {
+  // 1. Dito appena appoggiato sul tetto del Mac
+  if (touchNow && !lastTouchState) {
+    touchDownTime = now;
+    holdStage = 0;
+
+    // Se l'OLED era spento di notte (o manualmente), risveglialo subito al tocco
+    if (oledIsOff) {
+      setOledPower(true);
+      wokeFromTouch = true;
+      pendingTapCount = 0;
+      petStreak = 0;
+      forceMood(MOOD_SURPRISED);
+    } else if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK || currentMood == MOOD_SLEEPY) {
+      targetY = -7.0f;
+      targetEyeW = 40.0f;
+      targetEyeH = 45.0f;
+    }
+  }
+  // 2. Dito mantenuto appoggiato -> Crescita di intensità su 3 livelli + protezione anti-blocco TTP223
+  else if (touchNow) {
+    unsigned long holdDuration = now - touchDownTime;
+    bool liftingOrTilting = isTiltedNow || (handHoldSamples >= 5) ||
+                            (liftImpulseTime > 0 && (now - liftImpulseTime) < 1200UL);
+
+    if (holdDuration > MAX_TOUCH_HOLD_MS) {
+      if (holdStage >= 1) {
+        const unsigned long remainMs = 2200;
+        if (stateDuration > remainMs && now >= (stateDuration - remainMs)) {
+          stateStartTime = now - (stateDuration - remainMs);
+        } else {
+          stateStartTime = now;
+          stateDuration = remainMs;
+        }
+      }
+      holdStage = 0;
+      pendingTapCount = 0;
+      notifyHoldHandled = false;
+      wokeFromTouch = false;
+      touchWaitRelease = true;
+    }
+    else if (holdStage == 0 && holdDuration > 550 && !liftingOrTilting) {
+      if (alarmRinging || currentMood == MOOD_ALARM) {
+        // Pressione lunga sulla sveglia -> SPEGNE LA SVEGLIA!
+        notifyHoldHandled = true;
+        pendingTapCount = 0;
+        petStreak = 0;
+        stopAlarm();
+      } else if (currentMood == MOOD_NOTIFY && !notifyHoldHandled) {
+        // Pressione lunga su notifica iPhone: Rispondi a chiamata (Positive) oppure Cancella notifica da iPhone (Negative)!
+        notifyHoldHandled = true;
+        pendingTapCount = 0;
+        petStreak = 0;
+        lastInteractionTime = now;
+        if (notifyAncsUid != 0) {
+          if (notifyAncsCat == 1) {
+            sendAncsNotificationAction(notifyAncsUid, 0); // Rispondi su iPhone!
+            triggerSound(SND_VOICE_GREET, 420);
+          } else {
+            sendAncsNotificationAction(notifyAncsUid, 1); // Cancella anche su iPhone!
+            ancsUnreadRemove(notifyAncsUid);
+            triggerSound(SND_PING, 120);
+          }
+        } else if (bleAndroidMode) {
+          if (notifyAncsCat == 1) {
+            sendAndroidBleTx("ACT|CALL_ACCEPT");
+            triggerSound(SND_VOICE_GREET, 420);
+          } else {
+            sendAndroidBleTx("ACT|DISMISS");
+            triggerSound(SND_PING, 120);
+          }
+        }
+        notifyAncsUid = 0;
+        forceMood(MOOD_WINK);
+      } else if (!notifyHoldHandled) {
+        holdStage = 1;
+        pendingTapCount = 0;
+        petStreak = 0;
+        lastInteractionTime = now;
+        petHappiness = min(100, petHappiness + 10);
+        isTransitioning = false;
+        isBlinking = false;
+        lidClose = 0.0f;
+        // Una carezza lunga cura il raffreddore virtuale (stile EMO)!
+        if (petIsSick) {
+          petIsSick = false;
+          petHappiness = min(100, petHappiness + 15);
+          currentMood = MOOD_OVERJOYED;
+          nextMood = MOOD_OVERJOYED;
+          applyMoodTargets(MOOD_OVERJOYED);
+        } else {
+          currentMood = MOOD_PURR;
+          nextMood = MOOD_PURR;
+          applyMoodTargets(MOOD_PURR);
+          // Gelosia social: avvisa l'amico vicino che mi stanno coccolando!
+          if (isSocialPeerReady()) {
+            macNetSend(MN_PETTING, peerNodeId, 0, 0);
+          }
+        }
+      }
+    }
+    else if (holdStage == 1 && holdDuration > 1600 && !liftingOrTilting) {
+      holdStage = 2;
+      Mood stage2Pool[] = {MOOD_LOVE, MOOD_STARSTRUCK, MOOD_OVERJOYED};
+      currentMood = stage2Pool[random(3)];
+      nextMood = currentMood;
+      isTransitioning = false;
+      isBlinking = false;
+      lidClose = 0.0f;
+      applyMoodTargets(currentMood);
+    }
+    else if (holdStage == 2 && holdDuration > 2800 && !liftingOrTilting) {
+      holdStage = 3;
+      Mood stage3Pool[] = {MOOD_ELEVEN, MOOD_STARWARS, MOOD_LASER_EYES, MOOD_COOL};
+      currentMood = stage3Pool[random(4)];
+      nextMood = currentMood;
+      isTransitioning = false;
+      isBlinking = false;
+      lidClose = 0.0f;
+      applyMoodTargets(currentMood);
+    }
+
+    if (holdStage >= 1) {
+      stateStartTime = now;
+      if (holdStage == 1 && activeSound == SND_NONE) {
+        triggerSound(SND_PURR, 600);
+      }
+    }
+  }
+  // 3. Dito sollevato
+  else if (!touchNow && lastTouchState) {
+    unsigned long pressDuration = now - touchDownTime;
+
+    if (holdStage == 1) {
+      holdStage = 0;
+      forceMood(MOOD_HAPPY);
+    }
+    else if (holdStage == 2) {
+      holdStage = 0;
+      Mood endPetPool[] = {MOOD_WINK, MOOD_HAPPY, MOOD_SHY};
+      forceMood(endPetPool[random(3)]);
+    }
+    else if (holdStage == 3) {
+      holdStage = 0;
+      const unsigned long remainMs = 2500;
+      if (stateDuration > remainMs && now >= (stateDuration - remainMs)) {
+        stateStartTime = now - (stateDuration - remainMs);
+      } else {
+        stateStartTime = now;
+        stateDuration = remainMs;
+      }
+    }
+    else if (wokeFromTouch || notifyHoldHandled) {
+      wokeFromTouch = false;
+      notifyHoldHandled = false;
+    }
+    else if (holdStage == 0 && pressDuration > 35 && pressDuration <= 550) {
+      pendingTapCount++;
+      lastTapReleaseTime = now;
+      // Triplo tap immediato -> Esci da Theremin oppure apri Orologio Classic Mac OS
+      if (pendingTapCount >= 3) {
+        pendingTapCount = 0;
+        petStreak = 0;
+        if (currentMood == MOOD_THEREMIN || thereminActive) {
+          exitThereminMode();
+        } else {
+          forceMood(MOOD_CLOCK);
+        }
+      }
+    }
+  }
+  lastTouchState = touchNow;
+
+  // 4. Risoluzione tap singolo o doppio dopo la finestra di 350 ms
+  if (pendingTapCount > 0 && (now - lastTapReleaseTime >= 350)) {
+    uint8_t taps = pendingTapCount;
+    pendingTapCount = 0;
+
+    if (taps == 2) {
+      petStreak = 0;
+      if (alarmRinging || currentMood == MOOD_ALARM) {
+        // Doppio tap sulla sveglia -> SPEGNE LA SVEGLIA!
+        stopAlarm();
+      } else if (currentMood == MOOD_THEREMIN || thereminActive) {
+        // Doppio tap in Theremin: esce subito
+        exitThereminMode();
+      } else if (currentMood == MOOD_MUSIC && jukeboxPlaying) {
+        // Doppio tap durante Jukebox -> Brano successivo!
+        startJukeboxSong((jukeboxCurrentId + 1) % JUKEBOX_COUNT);
+      } else if (currentMood == MOOD_MUSIC && (bleAmsReady || bleAndroidMode) && amsPlaying) {
+        // Doppio tap in DJ Mode musica iPhone/Android -> Brano successivo!
+        sendAmsRemoteCommand(0x03);
+        stateStartTime = now;
+        stateDuration = 10000UL;
+      } else if (currentMood == MOOD_CLOCK || currentMood == MOOD_POMODORO) {
+        if (!pomodoroActive) {
+          pomodoroActive = true;
+          pomodoroBreak = false;
+          pomodoroEndTime = now + POMODORO_WORK_MS;
+          lastPomodoroCameo = now;
+          forceMood(MOOD_POMODORO);
+        } else {
+          pomodoroActive = false;
+          pomodoroBreak = false;
+          forceMood(MOOD_HAPPY);
+        }
+      } else {
+        weatherVariant = (weatherVariant + 1) % 2;
+        forceMood(MOOD_WEATHER);
+      }
+    } else {
+      // Tap singolo: su Sveglia -> Snooze 5 min; su Patata Bollente -> Lancia subito!; su Theremin -> Muto/Suona; su Jukebox -> Stop!
+      if (alarmRinging || currentMood == MOOD_ALARM) {
+        petStreak = 0;
+        snoozeAlarm();
+      } else if (currentMood == MOOD_HOT_POTATO && bombIsHere && !bombExploded) {
+        petStreak = 0;
+        tossHotPotatoToPeer(now);
+      } else if (currentMood == MOOD_THEREMIN || thereminActive) {
+        petStreak = 0;
+        thereminMuted = !thereminMuted;
+        lastInteractionTime = now;
+      } else if (currentMood == MOOD_MUSIC && jukeboxPlaying) {
+        petStreak = 0;
+        stopAudioStudio();
+        forceMood(MOOD_WINK);
+      } else if (currentMood == MOOD_NOTIFY) {
+        petStreak = 0;
+        if (notifyAncsUid != 0 && (notifyAncsCat == 1 || notifyIcon == NICON_ALARM)) {
+          sendAncsNotificationAction(notifyAncsUid, 1); // Rifiuta chiamata / Ferma timer su iPhone
+        } else if (bleAndroidMode && (notifyAncsCat == 1 || notifyIcon == NICON_ALARM)) {
+          sendAndroidBleTx("ACT|CALL_REJECT");
+        }
+        notifyAncsUid = 0;
+        forceMood(MOOD_HAPPY);
+      } else if (currentMood == MOOD_MUSIC && (bleAmsReady || bleAndroidMode) && amsPlaying) {
+        petStreak = 0;
+        sendAmsRemoteCommand(0x02); // Play / Pausa su iPhone o Android!
+        forceMood(MOOD_WINK);
+      } else if (currentMood == MOOD_ASLEEP || currentMood == MOOD_SLEEPY) {
+        petStreak = 0;
+        forceMood(MOOD_SURPRISED);
+      } else {
+        petStreak++;
+        lastPetTime = now;
+        petHappiness = min(100, petHappiness + 5);
+
+        if (petStreak >= 5) {
+          petHappiness = max(20, petHappiness - 6);
+          Mood annoyedPool[] = {MOOD_EYEROLL, MOOD_SUSPICIOUS, MOOD_ANGRY, MOOD_GLITCH, MOOD_BOMB};
+          forceMood(annoyedPool[random(5)]);
+          if (petStreak >= 7) petStreak = 0;
+        } else if (petStreak >= 3) {
+          Mood excitedPool[] = {MOOD_STARSTRUCK, MOOD_LOVE, MOOD_OVERJOYED, MOOD_SHY};
+          forceMood(excitedPool[random(4)]);
+        } else {
+          Mood gentlePool[] = {MOOD_LOVE, MOOD_WINK, MOOD_HAPPY, MOOD_SHY};
+          forceMood(gentlePool[random(4)]);
+        }
+      }
+    }
+  }
+  } // fine blocco touch (disattivo mentre isPickedUp == true)
+
+  // Lettura GY-521 (Accelerometro + Giroscopio) dal bus separato GPIO 7 / GPIO 10 ogni 10 ms (100 Hz)
+  if (mpuConnected && (now - lastMpuReadTime >= 10)) {
+    lastMpuReadTime = now;
+    unsigned long nowUs = micros();
+    float dt = (prevMpuSampleUs == 0) ? 0.010f : constrain((nowUs - prevMpuSampleUs) * 1e-6f, 0.004f, 0.06f);
+    prevMpuSampleUs = nowUs;
+
+    float ax, ay, az, gx, gy, gz;
+    if (mpuReadAccelGyro(ax, ay, az, gx, gy, gz)) {
+      float totalMag = sqrt(ax * ax + ay * ay + az * az);
+
+      // Calibrazione intelligente ritardata: attende MPU_BOOT_CALIB_DELAY_MS e poi che il Mac sia fermo
+      if (!mpuCalibrated) {
+        if ((long)(now - mpuCalibAllowTime) >= 0) {
+          if (calibHasPrev) {
+            float diff = fabs(ax - calibPrevX) + fabs(ay - calibPrevY) + fabs(az - calibPrevZ);
+            if (diff < 0.75f && totalMag > 6.5f && totalMag < 13.5f) {
+              calibSumX += ax; calibSumY += ay; calibSumZ += az;
+              calibSumGx += gx; calibSumGy += gy; calibSumGz += gz;
+              calibCount++;
+              if (calibCount >= MPU_CALIB_SAMPLES) {
+                baseAx = calibSumX / calibCount;
+                baseAy = calibSumY / calibCount;
+                baseAz = calibSumZ / calibCount;
+                baseGx = calibSumGx / calibCount;
+                baseGy = calibSumGy / calibCount;
+                baseGz = calibSumGz / calibCount;
+                gravX = baseAx;
+                gravY = baseAy;
+                gravZ = baseAz;
+                gyroEnv = 0.0f;
+                wasTilted = false;
+                isTiltedNow = false;
+                mpuCalibrated = true;
+                Serial.println(F("OK: GY-521 6-DOF (100 Hz) calibrato da fermo!"));
+              }
+            } else {
+              // Ancora in movimento (lo stai appoggiando): azzera e riprova appena fermo
+              calibCount = 0;
+              calibSumX = calibSumY = calibSumZ = 0.0f;
+              calibSumGx = calibSumGy = calibSumGz = 0.0f;
+            }
+          }
+          calibPrevX = ax;
+          calibPrevY = ay;
+          calibPrevZ = az;
+          calibHasPrev = true;
+        }
+        return; // Non attivare reazioni finché lo zero non è calibrato
+      }
+
+      float baseMag = sqrt(baseAx * baseAx + baseAy * baseAy + baseAz * baseAz);
+      if (baseMag < 1.0f) baseMag = 9.81f;
+      float deltaMag = fabs(totalMag - baseMag);
+      float dotGravity = (ax * baseAx + ay * baseAy + az * baseAz) / (baseMag * baseMag);
+
+      // === FUSIONE SENSORIALE 6-DOF (ACCEL + GYRO) ===
+      // 1. Ruota la stima della gravità grav(X,Y,Z) in tempo reale usando il giroscopio: d(g)/dt = -(omega x g)
+      const float DEG2RAD = 0.0174532925f;
+      float cGx = gx - baseGx;
+      float cGy = gy - baseGy;
+      float cGz = gz - baseGz;
+      float gyroMag = sqrt(cGx * cGx + cGy * cGy + cGz * cGz);
+      dbgGyroMag = gyroMag;
+      gyroEnv = max(gyroMag, gyroEnv * 0.88f);
+
+      float wx = cGx * DEG2RAD;
+      float wy = cGy * DEG2RAD;
+      float wz = cGz * DEG2RAD;
+      float dgx = (wz * gravY - wy * gravZ) * dt;
+      float dgy = (wx * gravZ - wz * gravX) * dt;
+      float dgz = (wy * gravX - wx * gravY) * dt;
+      gravX += dgx;
+      gravY += dgy;
+      gravZ += dgz;
+
+      // 2. Correzione anti-drift verso l'accelerometro (lenta durante urti, stabile a riposo) + ri-normalizzazione a 1g
+      float corrAlpha = (deltaMag < 1.2f) ? 0.03f : 0.008f;
+      gravX = gravX * (1.0f - corrAlpha) + ax * corrAlpha;
+      gravY = gravY * (1.0f - corrAlpha) + ay * corrAlpha;
+      gravZ = gravZ * (1.0f - corrAlpha) + az * corrAlpha;
+      float gLen = sqrt(gravX * gravX + gravY * gravY + gravZ * gravZ);
+      if (gLen > 1.0f) {
+        float gScale = baseMag / gLen;
+        gravX *= gScale;
+        gravY *= gScale;
+        gravZ *= gScale;
+      }
+
+      // 3. Accelerazione LINEARE pura = accelerazione misurata - gravità ruotata dal giroscopio!
+      float dynX = ax - gravX;
+      float dynY = ay - gravY;
+      float dynZ = az - gravZ;
+
+      // Salva valori live + picco max sui 3 assi per la pagina /debug
+      dbgAx = ax; dbgAy = ay; dbgAz = az;
+      dbgDynX = dynX; dbgDynY = dynY; dbgDynZ = dynZ;
+      if (fabs(dynX) > fabs(dbgPeakX)) dbgPeakX = dynX;
+      if (fabs(dynY) > fabs(dbgPeakY)) dbgPeakY = dynY;
+      if (fabs(dynZ) > fabs(dbgPeakZ)) dbgPeakZ = dynZ;
+
+      // Proiezione dell'accelerazione lineare pura sui 2 assi dello schermo
+      float ux = baseAx / baseMag, uy = baseAy / baseMag, uz = baseAz / baseMag;
+      float rawDynY = dynX * ux + dynY * uy + dynZ * uz;
+      float hx = dynX - rawDynY * ux;
+      float hz = dynZ - rawDynY * uz;
+      float rawDynX;
+      if (gyAxisX == 1)      rawDynX = hx;
+      else if (gyAxisX == 2) rawDynX = hz;
+      else                   rawDynX = (fabs(baseAz) < 6.5f) ? hz : hx;
+
+      // Inerzia F = -a (quando acceleri e poi freni bruscamente, -a schianta gli occhi nella direzione del moto)
+      float inertiaX = gyInvertX ? rawDynX : -rawDynX; // + = schianto DESTRA, - = schianto SINISTRA
+      float inertiaY = gyInvertY ? rawDynY : -rawDynY; // + = schianto ALTO,   - = schianto BASSO
+      float accel2D = sqrt(inertiaX * inertiaX + inertiaY * inertiaY);
+      // Soglia dinamica: resta bassa negli spostamenti dritti, sale durante rotazioni veloci per compensare l'effetto leva!
+      float baseSlamTh = (gySensitivity == 1) ? 4.4f : ((gySensitivity == 3) ? 2.6f : 3.5f);
+      float slamThreshold = baseSlamTh + (gyroEnv * 0.035f);
+
+      if (accel2D > recentDynPeak || (now - recentDynPeakTime > 10000UL)) {
+        recentDynPeak = accel2D;
+        recentDynPeakTime = now;
+      }
+
+      // MODALITÀ THEREMIN 6-DOF: inclina Destra/Sinistra per le note pentatoniche, Avanti/Indietro per vibrato & tono!
+      if (currentMood == MOOD_THEREMIN || thereminActive) {
+        float tRoll  = gyInvertX ? -(gravZ - baseAz) : (gravZ - baseAz);
+        float tPitch = (fabs(baseAy) > fabs(baseAx)) ? (gravX - baseAx) : (gravY - baseAy);
+        if (gyInvertY) tPitch = -tPitch;
+        float normRoll = constrain((tRoll + 5.6f) / 11.2f, 0.0f, 0.999f);
+        int idx = constrain((int)(normRoll * 10.0f), 0, 9);
+        thereminNoteIdx = (int8_t)idx;
+        thereminTargetHz = THEREMIN_SCALE_HZ[idx];
+        float normPitch = constrain((tPitch + 5.5f) / 11.0f, 0.0f, 1.0f);
+        thereminVibDepth = 0.004f + normPitch * 0.042f;
+        thereminBright = 0.18f + normPitch * 0.78f;
+        targetX = constrain(tRoll * 2.4f, -14.0f, 14.0f);
+        targetY = constrain(tPitch * 1.6f, -8.0f, 8.0f);
+        stateStartTime = now;
+        lastInteractionTime = now;
+        return;
+      }
+
+      static unsigned long lastUpsideDownDropTime = 0;
+      if (dotGravity < -0.65f) {
+        if (currentMood != MOOD_SAD_MAC) {
+          if (oledIsOff) setOledPower(true);
+          if (isPickedUp) {
+            isPickedUp = false;
+            touchWaitRelease = (digitalRead(TOUCH_PIN) == HIGH);
+            touchCooldownUntil = now + 800UL;
+            pickupCooldownUntil = now + 1500UL;
+          }
+          pickupChillMode = false;
+          handHoldSamples = 0;
+          deskRestSamples = 0;
+          petHappiness = max(5, petHappiness - 22);
+          lastUpsideDownDropTime = now;
+          forceMood(MOOD_SAD_MAC);
+        } else if (now - lastUpsideDownDropTime >= 2000UL) {
+          lastUpsideDownDropTime = now;
+          petHappiness = max(5, petHappiness - 3);
+        }
+      }
+      else if (!isPickedUp && deltaMag > 12.5f && currentMood != MOOD_DIZZY) {
+        if (oledIsOff) setOledPower(true);
+        isPickedUp = false;
+        pickupChillMode = false;
+        petHappiness = max(5, petHappiness - 20);
+        forceMood(MOOD_DIZZY);
+      }
+      else if (!isPickedUp && gyroMag < 300.0f && (accel2D > slamThreshold)) {
+        // Priorità assoluta: scatta subito anche se il polso ruota leggermente!
+        unsigned long sinceSlam = now - lastSlamTriggerTime;
+        bool canTriggerNew = (sinceSlam > 900);
+        bool strongerStopPeak = (currentMood == MOOD_SLAM) && (sinceSlam < 85) && (accel2D > lastSlamPeak * 1.15f);
+        if (canTriggerNew || strongerStopPeak) {
+          int8_t dir;
+          if (fabs(inertiaX) >= fabs(inertiaY)) {
+            dir = (inertiaX > 0.0f) ? 1 : 2; // 1=DESTRA, 2=SINISTRA
+          } else {
+            dir = (inertiaY > 0.0f) ? 3 : 4; // 3=ALTO, 4=BASSO
+          }
+          triggerEyeSlam(dir, accel2D);
+        }
+      }
+      else if (!isPickedUp && deltaMag > 1.4f && accel2D <= slamThreshold && (now - lastInteractionTime > 1800)) {
+        // Colpetto sulla scrivania o movimento leggero
+        if (oledIsOff || currentMood == MOOD_ASLEEP || currentMood == MOOD_SLEEPY) {
+          if (oledIsOff) setOledPower(true);
+          forceMood(MOOD_SURPRISED);
+        } else if (now - lastKnockTime > 120 && now - lastKnockTime < 650) {
+          // Doppio colpetto sulla scrivania -> attira l'attenzione!
+          lastKnockTime = 0;
+          forceMood(MOOD_SURPRISED);
+        } else {
+          lastKnockTime = now;
+          if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) {
+            targetX = 0;
+            targetY = -6.0f;
+            targetEyeW = 40.0f;
+            targetEyeH = 44.0f;
+            if (activeSound == SND_NONE) triggerSound(SND_CHATTER_CURIOUS, 320);
+          }
+        }
+      }
+
+      // Inclinazione 2D (Roll + Pitch) sul vettore gravità fuso: super reattiva e con ricentraggio immediato!
+      float dRoll  = gyInvertX ? -(gravZ - baseAz) : (gravZ - baseAz);
+      float dPitch = (fabs(baseAy) > fabs(baseAx)) ? (gravX - baseAx) : (gravY - baseAy);
+      if (gyInvertY) dPitch = -dPitch;
+      float dynMag = sqrt(dynX * dynX + dynY * dynY + dynZ * dynZ);
+      float tiltMag = sqrt(dRoll * dRoll + dPitch * dPitch);
+      bool strongTilt = (fabs(dRoll) > 1.35f || fabs(dPitch) > 1.35f);
+      isTiltedNow = (fabs(dRoll) > 0.95f || fabs(dPitch) > 0.95f);
+
+      // Rilevamento CADUTA DI LATO (DESTRA / SINISTRA, ~90°) tramite fusione 6-DOF accel+gyro!
+      bool lyingOnSideNow = (dotGravity > -0.50f && dotGravity < 0.55f &&
+                             fabs(dRoll) > 5.8f && fabs(dRoll) > fabs(dPitch) * 1.25f &&
+                             gyroMag < 45.0f);
+      if (!isFallenSide) {
+        if (lyingOnSideNow && currentMood != MOOD_SAD_MAC && currentMood != MOOD_DIZZY) {
+          sideFallSamples++;
+          if (sideFallSamples >= 16) { // ~0,16s sdraiato su un fianco (reazione immediata!)
+            isFallenSide = true;
+            fallenSideDir = (dRoll > 0.0f) ? 1 : -1; // +1=DESTRA, -1=SINISTRA
+            sideFallSamples = 0;
+            sideUprightSamples = 0;
+            isPickedUp = false;
+            pickupChillMode = false;
+            handHoldSamples = 0;
+            deskRestSamples = 0;
+            chillDeskSamples = 0;
+            pendingTapCount = 0;
+            holdStage = 0;
+            storyLen = 0;
+            storyIdx = 0;
+            storyStepVoicePending = false;
+            if (oledIsOff) setOledPower(true);
+            display.invertDisplay(false);
+            currentMood = MOOD_FALLEN_SIDE;
+            nextMood = MOOD_FALLEN_SIDE;
+            isTransitioning = false;
+            isBlinking = false;
+            lidClose = 0.0f;
+            targetLidClose = 0.0f;
+            stateStartTime = now;
+            stateDuration = 5000;
+            lastInteractionTime = now;
+            lastFallenCryTime = now;
+            petHappiness = max(5, petHappiness - 10);
+            triggerSound(SND_SURPRISE, 360);
+          }
+        } else if (sideFallSamples > 0) {
+          sideFallSamples = (sideFallSamples > 2) ? (sideFallSamples - 2) : 0;
+        }
+      } else {
+        // Finché resta sdraiato di lato: mantiene MOOD_FALLEN_SIDE ("Aiuto! Rimettimi dritto!")
+        currentMood = MOOD_FALLEN_SIDE;
+        nextMood = MOOD_FALLEN_SIDE;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        stateStartTime = now;
+        stateDuration = 5000;
+        lastInteractionTime = now;
+        if (fabs(dRoll) > 5.0f) fallenSideDir = (dRoll > 0.0f) ? 1 : -1;
+
+        if (dotGravity > 0.72f) {
+          sideUprightSamples++;
+          if (sideUprightSamples >= 14) { // Rimesso dritto (~0,14s)!
+            isFallenSide = false;
+            sideUprightSamples = 0;
+            sideFallSamples = 0;
+            touchWaitRelease = (digitalRead(TOUCH_PIN) == HIGH);
+            touchCooldownUntil = now + 600UL;
+            pickupCooldownUntil = now + 1500UL;
+            if (dotGravity > 0.94f && gyroMag < 6.0f) {
+              gravX = baseAx;
+              gravY = baseAy;
+              gravZ = baseAz;
+            }
+            petHappiness = min(100, petHappiness + 6); // Grazie per avermi rialzato!
+            forceMood(MOOD_HAPPY);
+            triggerSound(SND_VOICE_GREET, 620);
+          }
+        } else if (sideUprightSamples > 0) {
+          sideUprightSamples--;
+        }
+      }
+
+      // Rilevamento SOLLEVATO DA TERRA: in base all'Umore (petHappiness) può restare tranquillo (occhi inclinabili)
+      // oppure entrare nell'escalation a 3 fasi (Sorpreso -> Si altera -> Furibondo)!
+      if (isFallenSide) {
+        // Sospende rilevamento sollevamento finché è sdraiato su un fianco
+      } else if (!isPickedUp) {
+        if (pickupChillMode) {
+          // Modalità tranquilla in mano: gli occhi seguono liberamente l'inclinazione 2D finché non torna sul tavolo!
+          if (dotGravity > 0.972f && gyroMag < 2.2f && dynMag < 0.35f) {
+            chillDeskSamples++;
+            if (chillDeskSamples >= 35) { // Tornato fermo sul tavolo (~0,35s): pronto per una nuova scelta al prossimo sollevamento
+              pickupChillMode = false;
+              chillDeskSamples = 0;
+              handHoldSamples = 0;
+              liftImpulseTime = 0;
+              pickupCooldownUntil = now + 800UL;
+            }
+          } else if (chillDeskSamples > 0) {
+            chillDeskSamples--;
+          }
+        } else if ((long)(now - pickupCooldownUntil) >= 0 &&
+            currentMood != MOOD_SLAM && currentMood != MOOD_SAD_MAC && currentMood != MOOD_DIZZY) {
+          // 1. Impulso di sollevamento (anche dolce o diagonale!)
+          if (rawDynY > 0.85f && fabs(rawDynY) > fabs(rawDynX) * 0.50f) {
+            liftImpulseTime = now;
+          }
+          bool recentLift = (liftImpulseTime > 0 && (now - liftImpulseTime) > 80UL && (now - liftImpulseTime) < 1800UL);
+          bool inHandMotion = (gyroMag > 3.0f || dynMag > 0.30f || tiltMag > 0.55f);
+          bool sustainedHold = (dotGravity > -0.65f) &&
+                               (tiltMag > 1.25f ||
+                                (tiltMag > 0.70f && (gyroMag > 2.5f || dynMag > 0.25f)) ||
+                                gyroMag > 7.5f);
+
+          bool triggeredPickup = false;
+          if (recentLift && inHandMotion) {
+            handHoldSamples++;
+            if (handHoldSamples >= 10) triggeredPickup = true; // ~0.18s dopo sollevamento
+          } else if (sustainedHold) {
+            handHoldSamples++;
+            if (handHoldSamples >= 35) triggeredPickup = true; // ~0.35s tenuto sollevato/inclinato in mano
+          } else if (dotGravity > 0.96f && gyroMag < 2.5f && dynMag < 0.30f) {
+            if (handHoldSamples > 0) handHoldSamples--;
+            if (liftImpulseTime > 0 && (now - liftImpulseTime) > 1800UL) liftImpulseTime = 0;
+          }
+
+          if (triggeredPickup) {
+            // Probabilità di entrare nei 3 stati guidata dall'Umore:
+            // Umore basso (<45): 85% | Umore medio (45..74): 50% | Umore alto (>=75, coccolato): 25%
+            int rageChance = (petHappiness < 45) ? 85 : ((petHappiness < 75) ? 50 : 25);
+            if ((int)(esp_random() % 100) < rageChance) {
+              enterPickedUpRage(now);
+            } else {
+              // Oggi è di buon umore! Resta tranquillo in mano così puoi giocare a inclinare gli occhi in 2D!
+              pickupChillMode = true;
+              chillDeskSamples = 0;
+              handHoldSamples = 0;
+              liftImpulseTime = 0;
+              if (oledIsOff) setOledPower(true);
+              if (activeSound == SND_NONE) triggerSound(SND_CHATTER_HAPPY, 420);
+            }
+          }
+        }
+      } else {
+        // Finché è sollevato: BLOCCATO esclusivamente in MOOD_PICKED_UP (niente gag, niente touch)!
+        currentMood = MOOD_PICKED_UP;
+        nextMood = MOOD_PICKED_UP;
+        isTransitioning = false;
+        lidClose = 0.0f;
+        targetLidClose = 0.0f;
+        lastInteractionTime = now;
+        stateStartTime = now;
+        stateDuration = 5000;
+        // Rileva eventuale discesa/urto di appoggio sulla scrivania per uscita rapida (~0,35s)
+        if (rawDynY < -0.75f || deltaMag > 1.1f) {
+          setDownImpulseTime = now;
+        }
+        bool recentSetDown = (setDownImpulseTime > 0 && (now - setDownImpulseTime) < 1500UL);
+        // Distinzione netta tra mano ferma a mezz'aria (micro-rotazioni >2 deg/s) e scrivania solida!
+        bool flatAndStillOnDesk;
+        if (activeSound == SND_NONE) {
+          flatAndStillOnDesk = (dotGravity > 0.972f && gyroMag < 2.0f && dynMag < 0.35f && deltaMag < 0.50f);
+        } else {
+          // Con speaker attivo in Fase 3 tollera la micro-vibrazione ma pretende base ben dritta sul tavolo
+          flatAndStillOnDesk = (dotGravity > 0.965f && gyroMag < 5.5f && deltaMag < 1.25f);
+        }
+        if (flatAndStillOnDesk) {
+          deskRestSamples++;
+        } else if (deskRestSamples > 0) {
+          deskRestSamples = (deskRestSamples > 2) ? (deskRestSamples - 2) : 0;
+        }
+        uint16_t restTarget = recentSetDown ? 25 : 50; // ~0.25s dopo appoggio deciso, ~0.50s se appoggiato dolcissimo
+        bool safetyTimeout = (now - pickedUpStartTime > 30000UL);
+        if (deskRestSamples >= restTarget || safetyTimeout) {
+          uint8_t reachedStage = pickupStage;
+          isPickedUp = false;
+          deskRestSamples = 0;
+          handHoldSamples = 0;
+          liftImpulseTime = 0;
+          setDownImpulseTime = 0;
+          pickupStage = 0;
+          touchWaitRelease = (digitalRead(TOUCH_PIN) == HIGH);
+          touchCooldownUntil = now + 800UL;
+          pickupCooldownUntil = now + 1500UL;
+          if (flatAndStillOnDesk) {
+            gravX = baseAx;
+            gravY = baseAy;
+            gravZ = baseAz;
+          }
+          if (reachedStage >= 1) {
+            forceMood(MOOD_EYEROLL);
+            triggerSound(SND_SIGH, 780);
+          } else {
+            forceMood(MOOD_IDLE);
+          }
+        }
+      }
+
+      if (strongTilt && holdStage == 0 && !isPickedUp && !isFallenSide && !alarmRinging &&
+          currentMood != MOOD_SLAM && currentMood != MOOD_SAD_MAC && currentMood != MOOD_DIZZY &&
+          currentMood != MOOD_PICKED_UP && currentMood != MOOD_FALLEN_SIDE && currentMood != MOOD_ALARM) {
+        if (oledIsOff) setOledPower(true);
+        if (currentMood != MOOD_IDLE && currentMood != MOOD_LOOK) {
+          display.invertDisplay(false);
+          currentMood = MOOD_IDLE;
+          nextMood = MOOD_IDLE;
+          isTransitioning = false;
+          isBlinking = false;
+          lidClose = 0.0f;
+          targetLidClose = 0.0f;
+          targetEyeW = 36.0f;
+          targetEyeH = 42.0f;
+          stateDuration = 2800;
+          calmMovesSinceGag = 0;
+        }
+        stateStartTime = now;
+        lastIdleShiftTime = now;
+        lastInteractionTime = now;
+      }
+
+      if (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) {
+        if (isTiltedNow) {
+          if (!wasTilted && strongTilt && activeSound == SND_NONE && (now - lastTiltVoiceTime > 3200UL)) {
+            lastTiltVoiceTime = now;
+            triggerSound(SND_CHATTER_CURIOUS, 340);
+          }
+          wasTilted = true;
+          targetX = (fabs(dRoll) > 0.95f)  ? constrain(dRoll * 3.8f, -15.0f, 15.0f)  : 0.0f;
+          targetY = (fabs(dPitch) > 0.95f) ? constrain(dPitch * 3.2f, -11.0f, 11.0f) : 0.0f;
+          lastIdleShiftTime = now; // Finché inclinato gli occhi restano bloccati sull'inclinazione
+          stateStartTime = now;
+          if (fabs(dRoll) > 3.5f || fabs(dPitch) > 3.5f) {
+            targetEyeW = 40.0f;
+            targetEyeH = 45.0f;
+          } else {
+            targetEyeW = 36.0f;
+            targetEyeH = 42.0f;
+          }
+        } else if (wasTilted) {
+          // Appena lo raddrizzi: ricentra subito gli occhi senza restare "addormentato" sul lato!
+          wasTilted = false;
+          targetX = 0.0f;
+          targetY = 0.0f;
+          targetEyeW = 36.0f;
+          targetEyeH = 42.0f;
+          lastIdleShiftTime = now;
+        }
+      } else {
+        wasTilted = false;
+      }
+    }
+  }
+}
+
+// =========================================================================
+// LOOP PRINCIPALE (60 FPS)
+// =========================================================================
+void loop() {
+  unsigned long now = millis();
+
+  cachedNightAudio = isNightHours();
+  applyPendingWeatherIfReady();
+  processPendingBleNotify(now);
+  checkSensors(now);
+  updateApds9960(now);
+  updateMacNet(now);
+
+  bool wifiNow = (WiFi.status() == WL_CONNECTED);
+  if (wifiNow && !wasWifiConnected) {
+    // WiFi / Tethering appena connesso dopo il boot: avvia subito NTP, Web Dashboard, MacNet e Meteo!
+    wasWifiConnected = true;
+    if (!ntpConfigured) {
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+      tzset();
+      ntpConfigured = true;
+    }
+    if (!webServerRunning) {
+      setupLocalWebServer();
+    }
+    setupMacNet(); // Riallinea ESP-NOW al canale WiFi attivo
+    nextWeatherAttempt = now + 2500UL; // Lascia 2,5s al tethering/DNS poi scarica subito il meteo!
+  } else if (!wifiNow && wasWifiConnected) {
+    wasWifiConnected = false;
+  }
+
+  if (webServerRunning) {
+    localServer.handleClient();
+  } else if (wifiNow) {
+    setupLocalWebServer();
+  }
+
+  if (wifiNow && savedApiKey.length() > 0 && !weatherFetchInProgress) {
+    bool dueNormal = weatherValid && (now - lastWeatherFetch >= WEATHER_INTERVAL);
+    bool dueRetry  = !weatherValid && ((long)(now - nextWeatherAttempt) >= 0);
+    if (dueNormal || dueRetry) {
+      lastWeatherFetch = now;
+      nextWeatherAttempt = now + WEATHER_RETRY_INTERVAL;
+      startAsyncWeatherFetch();
+    }
+  }
+
+  // Tick Motore Emotivo stile EMO (ogni 60 secondi)
+  if (now - lastEmotionTick >= 60000UL) {
+    lastEmotionTick = now;
+    if (oledIsOff || currentMood == MOOD_ASLEEP) {
+      petEnergy = min(100, petEnergy + 3);
+    } else {
+      petEnergy = max(15, petEnergy - 1);
+      if ((now - lastPetTime > 300000UL) && (now - lastInteractionTime > 300000UL)) { // 5 min senza carezze/interazione
+        petHappiness = max(20, petHappiness - 1);
+      }
+      // Piccola probabilità di raffreddore virtuale con freddo (<10°C) o pioggia/neve
+      if (!petIsSick && weatherValid &&
+          (weatherTemp < 10.0f || (weatherCode >= 300 && weatherCode < 700)) &&
+          random(100) < 2) {
+        petIsSick = true;
+      }
+    }
+  }
+
+  // Controllo SVEGLIA Classic Mac (eseguito PRIMA del check oledIsOff così riaccende lo schermo anche di notte!)
+  static unsigned long lastAlarmCheckMs = 0;
+  if (!alarmRinging && (alarmEnabled || alarmSnoozeActive) && (now - lastAlarmCheckMs >= 1000UL)) {
+    lastAlarmCheckMs = now;
+    if (alarmSnoozeActive && (long)(now - alarmSnoozeEndMs) >= 0) {
+      triggerAlarmRing(true);
+    } else if (alarmEnabled) {
+      struct tm ti;
+      if (getFastLocalTime(ti)) {
+        int curMin = ti.tm_hour * 60 + ti.tm_min;
+        if (curMin == alarmTimeMin && ti.tm_sec < 5 && ti.tm_yday != lastAlarmDay) {
+          triggerAlarmRing(false);
+        }
+      }
+    }
+  }
+
+  // Gestione spegnimento / riaccensione automatica OLED (Notte + Presenza Automatica iPhone)
+  if (oledIsOff) {
+    if (!manualSleepOff && !oledAutoAway && (!nightModeEnabled || !isNightHours() || !nightOledOff || pomodoroActive)) {
+      setOledPower(true);
+      startMorningWakeStory(now); // Risveglio mattutino: sbadiglio -> Happy Mac -> caffè!
+    } else {
+      return; // Schermo spento: risparmio OLED e nessuna animazione
+    }
+  } else if (nightModeEnabled && nightOledOff && isNightHours() && !pomodoroActive &&
+             holdStage == 0 && (now - lastInteractionTime > 45000UL)) {
+    setOledPower(false);
+    return;
+  } else if (bleEnabled && blePresenceAuto && bleEverConnected && !bleIphoneConnected &&
+             !pomodoroActive && holdStage == 0 &&
+             bleDisconnectedAt > 0 && (now - bleDisconnectedAt > 180000UL) &&
+             (now - lastInteractionTime > 180000UL)) {
+    oledAutoAway = true;
+    setOledPower(false);
+    return;
+  }
+
+  // Controllo scadenza timer Pomodoro
+  if (pomodoroActive && (long)(now - pomodoroEndTime) >= 0) {
+    if (!pomodoroBreak) {
+      pomodoroBreak = true;
+      pomodoroEndTime = now + POMODORO_BREAK_MS;
+      lastPomodoroCameo = now;
+      lastInteractionTime = now;
+      triggerSound(SND_POMODORO_DONE, 1100);
+      forceMood(MOOD_POMODORO);
+    } else {
+      pomodoroActive = false;
+      pomodoroBreak = false;
+      lastInteractionTime = now;
+      triggerSound(SND_POMODORO_DONE, 900);
+      forceMood(MOOD_OVERJOYED);
+    }
+  }
+
+  // Rintocco Carillon Orario automatico (allo scoccare di ogni ora esatta, solo di giorno con OLED acceso)
+  static unsigned long lastChimeCheckMs = 0;
+  if (hourlyChimeEnabled && !oledIsOff && !cachedNightAudio &&
+      !thereminActive && !jukeboxPlaying && !amsPlaying && !isPickedUp && !isFallenSide &&
+      currentMood != MOOD_NOTIFY && currentMood != MOOD_SLAM &&
+      (now - lastChimeCheckMs >= 1000UL)) {
+    lastChimeCheckMs = now;
+    struct tm ti;
+    if (getFastLocalTime(ti)) {
+      if (ti.tm_min == 0 && ti.tm_sec < 4 && ti.tm_hour != lastChimeHour) {
+        lastChimeHour = ti.tm_hour;
+        lastInteractionTime = now;
+        triggerSound(SND_HOURLY_CHIME, 1250);
+        forceMood(MOOD_CLOCK);
+      }
+    }
+  }
+
+  // Jukebox Automatico Periodico (ogni N minuti configurabili da Dashboard, solo di giorno e se non occupato)
+  if (jukeboxAutoEnabled && jukeboxAutoMins > 0 && savedVolume > 0 && talkLevel > 0 &&
+      !oledIsOff && !cachedNightAudio && !amsPlaying && !jukeboxPlaying && !thereminActive &&
+      !alarmRinging && !isPickedUp && !isFallenSide && holdStage == 0 &&
+      (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+    unsigned long jbPeriodMs = (unsigned long)jukeboxAutoMins * 60000UL;
+    if (now - lastAutoJukeboxTime >= jbPeriodMs) {
+      // Sceglie un brano a rotazione casuale senza ripetere il precedente (include Natale/Auguri nei giorni di festa!)
+      uint8_t hol = getActiveHoliday();
+      int8_t pool[8];
+      int poolCount = 0;
+      for (int8_t t = 0; t < 6; t++) pool[poolCount++] = t; // Marcia Imp, Popcorn, Stranger, Indy, Super Mario, Tetris
+      if (hol == 5) pool[poolCount++] = 6;                  // Jingle Bells a Natale
+      if (hol == 1 || hol == 2) pool[poolCount++] = 7;      // Tanti Auguri a Capodanno / Compleanno Mac
+      int8_t pick = pool[esp_random() % poolCount];
+      if (pick == lastAutoJukeboxTrack && poolCount > 1) {
+        pick = pool[(esp_random() % (poolCount - 1) + 1 + pick) % poolCount];
+      }
+      lastAutoJukeboxTrack = pick;
+      startJukeboxSong(pick);
+    }
+  }
+
+  now = millis(); // Rileggi millis() DOPO checkSensors() e handleClient() per evitare underflow su elapsed!
+  if (now - lastFrameTime < 16) return;
+  lastFrameTime = now;
+
+  unsigned long elapsed = (now >= stateStartTime) ? (now - stateStartTime) : 0;
+
+  if (!isTransitioning && (holdStage == 0) && (elapsed >= stateDuration)) {
+    scheduleNextMood();
+    if (nextMood != currentMood) {
+      isTransitioning = true;
+      targetLidClose = 1.0f;
+    } else {
+      stateStartTime = now;
+      elapsed = 0;
+    }
+  }
+
+  if (isTransitioning && lidClose > 0.85f) {
+    currentMood = nextMood;
+    applyMoodTargets(currentMood);
+    if (storyStepVoicePending) {
+      storyStepVoicePending = false;
+      if (pendingStoryMoodDur > 0) stateDuration = pendingStoryMoodDur;
+      if (pendingStoryVoiceSnd != SND_NONE) {
+        triggerSound((SoundEffect)pendingStoryVoiceSnd, pendingStoryVoiceDur);
+      }
+    }
+    isTransitioning = false;
+    elapsed = 0;
+  }
+
+  if (!isTransitioning) {
+    updateMoodDynamics(now, elapsed);
+  }
+
+  if (!isTransitioning && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+    if (!isBlinking && (now - lastBlinkTime >= nextBlinkInterval)) {
+      isBlinking = true;
+      targetLidClose = 1.0f;
+      lastBlinkTime = now;
+    } else if (isBlinking && lidClose > 0.85f) {
+      isBlinking = false;
+      targetLidClose = 0.0f;
+      lastBlinkTime = now;
+      nextBlinkInterval = (random(100) < 28) ? 180 : random(1900, 4400);
+    }
+  }
+
+  float lookLerp = isTiltedNow ? 0.44f : 0.24f;
+  lookX += (targetX - lookX) * lookLerp;
+  lookY += (targetY - lookY) * lookLerp;
+  eyeW  += (targetEyeW - eyeW) * 0.25f;
+  eyeH  += (targetEyeH - eyeH) * 0.25f;
+  lidClose += (targetLidClose - lidClose) * 0.35f;
+
+  renderFace(now, elapsed);
+}
+
+// =========================================================================
+// MOTORE PERSONALITÀ: 8 MINI-STORIE LOGORROICHE + RISVEGLIO + RITMO CALMO
+// =========================================================================
+static void queueNextStoryStep() {
+  if (storyIdx < storyLen) {
+    StoryStep &st = activeStory[storyIdx++];
+    allowAutoSoundWindow = true;
+    nextMood = (Mood)st.mood;
+    pendingStoryVoiceSnd = st.voiceSnd;
+    pendingStoryVoiceDur = st.voiceDurMs;
+    pendingStoryMoodDur  = st.moodDurMs;
+    storyStepVoicePending = true;
+    isTransitioning = true;
+    targetLidClose = 1.0f;
+  }
+}
+
+void startMorningWakeStory(unsigned long now) {
+  storyLen = 3;
+  storyIdx = 0;
+  activeStory[0] = {(uint8_t)MOOD_YAWN,      (uint8_t)SND_YAWN,      1300, 3200};
+  activeStory[1] = {(uint8_t)MOOD_HAPPY_MAC, (uint8_t)SND_MAC_CHIME, 1000, 3200};
+  activeStory[2] = {(uint8_t)MOOD_EAT,       (uint8_t)SND_VOICE_GREET, 680, 4200};
+  lastGagTime = now;
+  nextStoryTime = now + (unsigned long)random(300000, 600000);
+  queueNextStoryStep();
+}
+
+void startRandomMiniStory(unsigned long now) {
+  // Memoria umore & noia guidano la scelta tra le 8 mini-storie coerenti!
+  uint8_t pick;
+  if (petHappiness < 40 && random(100) < 55) {
+    pick = (random(2) == 0) ? 7 : 5; // Borbottio/coccole o crisi Mac 1984
+  } else if ((now - lastInteractionTime > 600000UL) && random(100) < 40) {
+    pick = 7; // Richiesta coccole se ignorato >10 min
+  } else if (petHappiness >= 75 && random(100) < 45) {
+    uint8_t happyStories[] = {0, 1, 2, 4};
+    pick = happyStories[esp_random() % 4];
+  } else {
+    pick = (uint8_t)(esp_random() % 8);
+  }
+  if (pick == lastStoryPicked) pick = (pick + 1) % 8;
+  lastStoryPicked = pick;
+
+  storyIdx = 0;
+  switch (pick) {
+    case 0: // "Ti devo raccontare una cosa!" (discorso logorroico)
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_SURPRISED, (uint8_t)SND_VOICE_GREET,  620, 1700};
+      activeStory[1] = {(uint8_t)MOOD_HAPPY,     (uint8_t)SND_VOICE_BABBLE, 1150, 3000};
+      activeStory[2] = {(uint8_t)MOOD_WINK,      (uint8_t)SND_GIGGLE,       680, 2200};
+      break;
+    case 1: // "Ho un'idea geniale!"
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_SUSPICIOUS, (uint8_t)SND_VOICE_THINK,   820, 2400};
+      activeStory[1] = {(uint8_t)MOOD_STARSTRUCK, (uint8_t)SND_VOICE_EXCITED, 760, 2400};
+      activeStory[2] = {(uint8_t)MOOD_MAGIC,      (uint8_t)SND_NONE,          0,   4200};
+      break;
+    case 2: // "Canticchia di nascosto e arrossisce!"
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_LOOK,  (uint8_t)SND_VOICE_WHISTLE,   680, 2000};
+      activeStory[1] = {(uint8_t)MOOD_HAPPY, (uint8_t)SND_VOICE_SING,      1180, 3000};
+      activeStory[2] = {(uint8_t)MOOD_SHY,   (uint8_t)SND_VOICE_AFFECTION, 740, 2700};
+      break;
+    case 3: // "Pausa caffè / carica!"
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_YAWN,     (uint8_t)SND_NONE,          0,   3200};
+      activeStory[1] = {(uint8_t)MOOD_EAT,      (uint8_t)SND_NONE,          0,   3800};
+      activeStory[2] = {(uint8_t)MOOD_CAFFEINE, (uint8_t)SND_VOICE_EXCITED, 750, 2800};
+      break;
+    case 4: { // "Momento Star del Cinema!"
+      Mood cinema[] = {MOOD_STARWARS, MOOD_VADER, MOOD_INDY, MOOD_JAWS, MOOD_STRANGER, MOOD_BTTF};
+      Mood cPick = cinema[esp_random() % 6];
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_SUSPICIOUS, (uint8_t)SND_HMM,           650, 1900};
+      activeStory[1] = {(uint8_t)cPick,           (uint8_t)SND_NONE,          0,   4800};
+      activeStory[2] = {(uint8_t)MOOD_COOL,       (uint8_t)SND_VOICE_WHISTLE, 650, 2800};
+      break;
+    }
+    case 5: // "Crisi comica da vecchio Mac 1984!"
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_GLITCH,    (uint8_t)SND_NONE,      0,    2400};
+      activeStory[1] = {(uint8_t)MOOD_BOMB,      (uint8_t)SND_NONE,      0,    3400};
+      activeStory[2] = {(uint8_t)MOOD_HAPPY_MAC, (uint8_t)SND_MAC_CHIME, 1000, 3200};
+      break;
+    case 6: // "Caccia alla mosca!"
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_SURPRISED, (uint8_t)SND_CHATTER_CURIOUS, 440, 1600};
+      activeStory[1] = {(uint8_t)MOOD_FLY,       (uint8_t)SND_NONE,            0,   4000};
+      activeStory[2] = {(uint8_t)((esp_random() % 2 == 0) ? MOOD_DERP : MOOD_SNEEZE), (uint8_t)SND_NONE, 0, 3000};
+      break;
+    default: // 7: "Toc-toc! Ci sei? Borbottio & Richiesta coccole"
+      storyLen = 3;
+      activeStory[0] = {(uint8_t)MOOD_KNOCK, (uint8_t)SND_NONE,            0,   4200};
+      activeStory[1] = {(uint8_t)MOOD_BORED, (uint8_t)SND_VOICE_GRUMBLE,   860, 2600};
+      activeStory[2] = {(uint8_t)MOOD_SHY,   (uint8_t)SND_VOICE_AFFECTION, 760, 3000};
+      break;
+  }
+
+  lastGagTime = now;
+  nextStoryTime = now + (unsigned long)random(300000, 600000); // Prossima mini-storia tra 5 e 10 minuti!
+  queueNextStoryStep();
+}
+
+void scheduleNextMood() {
+  unsigned long now = millis();
+
+  if (currentMood == MOOD_MUSIC && amsPlaying) {
+    lastAmsDjCameoTime = now; // Pausa ~10s di espressioni tra un giro di cuffie DJ e il successivo
+  }
+
+  // Se era in corso una Mini-Storia (2-3 scene attaccate), esegue subito lo step successivo!
+  if (storyIdx < storyLen) {
+    StoryStep &st = activeStory[storyIdx++];
+    allowAutoSoundWindow = true;
+    nextMood = (Mood)st.mood;
+    pendingStoryVoiceSnd = st.voiceSnd;
+    pendingStoryVoiceDur = st.voiceDurMs;
+    pendingStoryMoodDur  = st.moodDurMs;
+    storyStepVoicePending = true;
+    return;
+  } else if (storyLen > 0) {
+    // Mini-storia appena conclusa: torna subito tranquillo alla normalità!
+    storyLen = 0;
+    storyIdx = 0;
+    allowAutoSoundWindow = false;
+    lastGagTime = now;
+    nextMood = (random(100) < 60) ? MOOD_LOOK : MOOD_IDLE;
+    return;
+  }
+
+  // Se sta uscendo da una gag sonora (non IDLE/LOOK/WEATHER_REACT), azzera la finestra audio e riparte l'attesa calma!
+  if (allowAutoSoundWindow) {
+    allowAutoSoundWindow = false;
+    lastGagTime = now;
+  }
+
+  // 1. Modalità Notte automatica (23:00 - 07:30 dopo 45s di quiete)
+  if (nightModeEnabled && isNightHours() && !pomodoroActive && (now - lastInteractionTime > 45000UL)) {
+    nextMood = (currentMood == MOOD_ASLEEP && random(100) < 12) ? MOOD_YAWN : MOOD_ASLEEP;
+    return;
+  }
+
+  // 2. Promemoria Pomodoro ogni 60 secondi quando il timer è attivo
+  if (pomodoroActive && (now - lastPomodoroCameo >= 60000UL) && currentMood != MOOD_POMODORO) {
+    lastPomodoroCameo = now;
+    nextMood = MOOD_POMODORO;
+    return;
+  }
+
+  // 2B. DJ Mode ricorrente finché la musica iPhone (AMS) è attiva (~9s cuffie+titolo / ~10s espressioni)
+  if (amsPlaying && currentMood != MOOD_MUSIC && (now - lastAmsDjCameoTime >= 10000UL)) {
+    lastAmsDjCameoTime = now;
+    nextMood = MOOD_MUSIC;
+    return;
+  }
+
+  // 3. Easter Egg Festività (solo nei giorni speciali NTP)
+  if (getActiveHoliday() > 0 && (now - lastHolidayCameoTime >= HOLIDAY_CAMEO_INTERVAL) &&
+      currentMood != MOOD_HOLIDAY && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+    lastHolidayCameoTime = now;
+    allowAutoSoundWindow = true;
+    nextMood = MOOD_HOLIDAY;
+    return;
+  }
+
+  // 4. Scatto di Personalità: Mini-Storia Logorroica (2-3 animazioni attaccate) ogni 2-5 minuti!
+  if (!amsPlaying && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) &&
+      (long)(now - nextStoryTime) >= 0) {
+    startRandomMiniStory(now);
+    return;
+  }
+
+  // 5. Gag Sonora schedulata ogni intervallo scelto in Personalità (es. 30s Loquace, 90s Introverso, 15s, 7s)!
+  unsigned long gagInterval = (talkLevel == 0) ? 30000UL : getTalkIntervalMs();
+  if ((currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) && (now - lastGagTime >= gagInterval)) {
+    lastGagTime = now;
+    allowAutoSoundWindow = true; // Questa singola gag ha diritto al suo suono completo!
+
+    if (petIsSick && random(100) < 28) {
+      nextMood = MOOD_SICK;
+      return;
+    }
+
+    // Mazzo Mescolato ("Shuffle Bag" Fisher-Yates con TRNG hardware esp_random()):
+    // tutte le 40 animazioni escono almeno una volta prima che qualsiasi animazione si ripeta!
+    static Mood gagDeck[] = {
+      MOOD_HAPPY, MOOD_WINK, MOOD_SUSPICIOUS, MOOD_EYEROLL, MOOD_FLY,
+      MOOD_LOVE, MOOD_SHIVER, MOOD_SNEEZE, MOOD_DERP, MOOD_MATRIX,
+      MOOD_CYCLOPS, MOOD_PINGPONG, MOOD_COOL, MOOD_STARSTRUCK, MOOD_CAFFEINE,
+      MOOD_YAWN, MOOD_GLITCH, MOOD_STARWARS, MOOD_VADER, MOOD_INDY,
+      MOOD_BOULDER, MOOD_JAWS, MOOD_BTTF, MOOD_CRACKED, MOOD_CRT_OFF, MOOD_STRANGER, MOOD_ELEVEN,
+      MOOD_HAPPY_MAC, MOOD_BOMB, MOOD_SLEEPY, MOOD_SURPRISED, MOOD_KNOCK,
+      MOOD_OVERJOYED, MOOD_LASER_EYES,
+      MOOD_MUSIC, MOOD_GAMING, MOOD_MAGIC, MOOD_EAT, MOOD_SHY, MOOD_BORED
+    };
+    static const int deckSize = (int)(sizeof(gagDeck) / sizeof(gagDeck[0]));
+    static int deckIdx = deckSize;
+    static Mood lastPickedDeckMood = MOOD_IDLE;
+
+    if (deckIdx >= deckSize) {
+      for (int i = deckSize - 1; i > 0; i--) {
+        int j = (int)(esp_random() % (uint32_t)(i + 1));
+        Mood tmp = gagDeck[i];
+        gagDeck[i] = gagDeck[j];
+        gagDeck[j] = tmp;
+      }
+      if (gagDeck[0] == lastPickedDeckMood || gagDeck[0] == currentMood) {
+        Mood tmp = gagDeck[0];
+        gagDeck[0] = gagDeck[deckSize - 1];
+        gagDeck[deckSize - 1] = tmp;
+      }
+      deckIdx = 0;
+    }
+
+    nextMood = gagDeck[deckIdx++];
+    lastPickedDeckMood = nextMood;
+    return;
+  }
+
+  // 6. Fase calma silenziosa: si guarda intorno (IDLE/LOOK) + eventuale Meteo silenzioso o Pre-nanna!
+  allowAutoSoundWindow = false;
+  if (weatherValid && (now - lastWeatherCameoTime >= WEATHER_CAMEO_INTERVAL) &&
+      currentMood != MOOD_WEATHER_REACT && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+    lastWeatherCameoTime = now;
+    weatherVariant = (weatherVariant + 1) % 2;
+    nextMood = MOOD_WEATHER_REACT; // Meteo silenzioso durante la fase calma!
+    return;
+  }
+  if (isPreBedtime() && currentMood != MOOD_SLEEPY && random(100) < 22) {
+    nextMood = MOOD_SLEEPY; // Si fa assonnato silenziosamente 30 min prima della notte!
+    return;
+  }
+
+  nextMood = (random(100) < 65) ? MOOD_LOOK : MOOD_IDLE;
+}
+
+void applyMoodTargets(enum Mood m) {
+  display.invertDisplay(false); // Reset sicurezza contro inversione bloccata dopo temporale
+  if (m != MOOD_RPS) {
+    rpsBattleActive = false;
+    rpsPeerChoice = -1;
+    rpsOutcomeScheduled = false;
+  }
+  if (m != MOOD_DICE) {
+    diceBattleActive = false;
+    dicePeerValue = -1;
+    diceOutcomeScheduled = false;
+  }
+  stateStartTime = millis();
+  targetLidClose = 0.0f;
+  targetEyeW = 36;
+  targetEyeH = 42;
+  targetX = 0;
+  targetY = 0;
+
+  switch (m) {
+    case MOOD_IDLE:
+      targetX = random(-7, 8);
+      targetY = random(-5, 6);
+      lastIdleShiftTime = millis();
+      nextIdleShiftInterval = random(900, 1800);
+      stateDuration = random(2800, 4800);
+      break;
+    case MOOD_LOOK: {
+      int dirsX[] = {-13, -9, -4, 0, 4, 9, 13};
+      int dirsY[] = {-9, -5, 0, 5, 9};
+      targetX = dirsX[random(7)];
+      targetY = dirsY[random(5)];
+      if (targetX == 0 && targetY == 0) {
+        targetX = (random(2) == 0) ? -10 : 10;
+      }
+      targetEyeH = (random(100) < 25) ? 37 : 42;
+      stateDuration = random(1500, 2800);
+      break;
+    }
+    case MOOD_HAPPY: {
+      targetEyeW = 38; targetEyeH = 38; stateDuration = 2500;
+      SoundEffect hSnd[] = {SND_VOICE_GREET, SND_VOICE_SING, SND_CHATTER_HAPPY, SND_VOICE_BABBLE, SND_HAPPY_TRILL};
+      triggerSound(hSnd[random(5)], random(560, 950));
+      break;
+    }
+    case MOOD_PURR:       targetEyeW = 40; targetEyeH = 36; stateDuration = 2500; triggerSound(SND_PURR, 650); break;
+    case MOOD_OVERJOYED:  stateDuration = 3000; triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 740); break;
+    case MOOD_LASER_EYES: targetEyeW = 34; targetEyeH = 30; stateDuration = 3800; triggerSound(SND_LASER_SABER, 1200); break;
+    case MOOD_WINK:       stateDuration = 1850; triggerSound((random(2) == 0) ? SND_VOICE_WHISTLE : SND_VOICE_GREET, 560); break;
+    case MOOD_SURPRISED:  targetY = -2; targetEyeW = 40; targetEyeH = 46; stateDuration = 2400; triggerSound(SND_SURPRISE, 320); break;
+    case MOOD_SLEEPY:     targetY = 5; targetEyeH = 26; targetLidClose = 0.45f; stateDuration = 4000; triggerSound(SND_SIGH, 750); break;
+    case MOOD_ASLEEP:     targetY = 4; targetEyeW = 36; targetEyeH = 36; targetLidClose = 0.0f; stateDuration = 8000; break;
+    case MOOD_SUSPICIOUS: targetEyeW = 38; targetEyeH = 14; stateDuration = 3600; triggerSound((random(2) == 0) ? SND_HMM : SND_VOICE_THINK, 760); break;
+    case MOOD_EYEROLL:    targetEyeH = 38; stateDuration = 3000; triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 720); break;
+    case MOOD_LOVE:       stateDuration = 3500; triggerSound((random(2) == 0) ? SND_VOICE_AFFECTION : SND_GIGGLE, 720); break;
+    case MOOD_DIZZY:      stateDuration = 3600; triggerSound(SND_DIZZY, 900); break;
+    case MOOD_SHIVER:     targetEyeW = 34; targetEyeH = 30; stateDuration = 3300; triggerSound(SND_SHIVER, 900); break;
+    case MOOD_FLY:        flyPassedAway = false; flyAngle = random(0, 628) / 100.0f; stateDuration = 4800; triggerSound(SND_BUZZ, 2200); break;
+    case MOOD_SNEEZE:     stateDuration = 3500; break;
+    case MOOD_DERP:       stateDuration = 3200; triggerSound(SND_BOING, 650); break;
+    case MOOD_MATRIX:     stateDuration = 4000; triggerSound(SND_MATRIX, 1600); break;
+    case MOOD_CYCLOPS:    targetEyeW = 48; targetEyeH = 46; stateDuration = 4000; triggerSound(SND_SCAN, 1800); break;
+    case MOOD_PINGPONG:   ballIsHere = true; ballAwaySince = 0; ballX = 64; ballY = 32; ballVX = 3.4f; ballVY = 1.8f; targetEyeW = 30; targetEyeH = 32; stateDuration = 5000; break;
+    case MOOD_COOL:       glassesY = -26.0f; stateDuration = 4200; triggerSound((random(2) == 0) ? SND_VOICE_WHISTLE : SND_MAC_CHIME, 650); break;
+    case MOOD_STARSTRUCK: stateDuration = 3500; triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 700); break;
+    case MOOD_CAFFEINE:   targetEyeW = 40; targetEyeH = 44; stateDuration = 3200; triggerSound(SND_HYPER, 1400); break;
+    case MOOD_YAWN:
+      stateDuration = 4200;
+      triggerSound(SND_YAWN, 1400);
+      if (isSocialPeerReady() && (millis() - lastYawnSyncTime > 8000UL)) {
+        lastYawnSyncTime = millis();
+        macNetSend(MN_YAWN, peerNodeId, 0, 0);
+      }
+      break;
+    case MOOD_GLITCH:     stateDuration = 2900; triggerSound(SND_GLITCH, 700); break;
+    case MOOD_STARWARS:   targetEyeW = 34; targetEyeH = 34; stateDuration = 4500; triggerSound(SND_LASER_SABER, 1400); break;
+    case MOOD_VADER:      stateDuration = 4500; triggerSound(SND_VADER_BREATH, 3000); break;
+    case MOOD_INDY:       targetEyeW = 34; targetEyeH = 34; stateDuration = 4000; triggerSound(SND_WHIP, 850); break;
+    case MOOD_BOULDER:    targetEyeW = 38; targetEyeH = 42; stateDuration = 4000; triggerSound(SND_RUMBLE, 2400); break;
+    case MOOD_JAWS:       targetEyeW = 34; targetEyeH = 28; targetY = -5; stateDuration = 5000; triggerSound(SND_JAWS, 3600); break;
+    case MOOD_CRACKED:    targetEyeW = 38; targetEyeH = 42; stateDuration = 4800; break;
+    case MOOD_CRT_OFF:    stateDuration = 4000; triggerSound(SND_CRT_OFF, 900); break;
+    case MOOD_STRANGER:   targetEyeW = 34; targetEyeH = 34; targetY = 5; stateDuration = 5200; triggerSound(SND_STRANGER, 2600); break;
+    case MOOD_ELEVEN:     targetEyeW = 34; targetEyeH = 30; stateDuration = 4500; triggerSound(SND_LASER_SABER, 1200); break;
+    case MOOD_HAPPY_MAC:  stateDuration = 3800; triggerSound(SND_MAC_CHIME, 1100); break;
+    case MOOD_SAD_MAC:    stateDuration = 4200; triggerSound(SND_SAD_MAC, 1200); break;
+    case MOOD_BOMB:       stateDuration = 4000; break;
+    case MOOD_CLOCK:      stateDuration = 8000; triggerSound(SND_MAC_CHIME, 450); break;
+    case MOOD_POMODORO:
+      stateDuration = 5500;
+      if (activeSound != SND_POMODORO_DONE) triggerSound(SND_MAC_CHIME, 450);
+      break;
+    case MOOD_HOLIDAY:
+      stateDuration = 5500;
+      for (int i = 0; i < 12; i++) {
+        weatherDropX[i] = random(4, 124);
+        weatherDropY[i] = random(0, 64);
+      }
+      triggerSound(SND_GIGGLE, 700);
+      break;
+    case MOOD_WEATHER:
+      stateDuration = 8000;
+      // Inizializza subito le gocce dentro il riquadro meteo (40x36)
+      for (int i = 0; i < 9; i++) {
+        weatherDropX[i] = 9.0f + (i * 3.8f);
+        weatherDropY[i] = 27.0f + random(0, 20);
+      }
+      if (weatherCode >= 200 && weatherCode < 300) triggerSound(SND_BOMB_EXPLODE, 450);
+      else if (weatherCode >= 300 && weatherCode < 600) triggerSound(SND_GLITCH, 350);
+      else triggerSound(SND_MAC_CHIME, 650);
+      break;
+    case MOOD_WEATHER_REACT:
+      stateDuration = 5500;
+      glassesY = -26.0f;
+      for (int i = 0; i < 12; i++) {
+        weatherDropX[i] = random(4, 124);
+        weatherDropY[i] = random(0, 64);
+      }
+      if (weatherCode >= 200 && weatherCode < 300) {
+        targetEyeW = 40; targetEyeH = 44;
+        triggerSound(SND_BOMB_EXPLODE, 500);
+      } else if (weatherCode >= 300 && weatherCode < 600) {
+        targetEyeW = 34; targetEyeH = 34; targetY = 5;
+        triggerSound(SND_SIGH, 650);
+      } else if (weatherCode >= 600 && weatherCode < 700) {
+        targetEyeW = 34; targetEyeH = 30;
+        triggerSound(SND_SHIVER, 750);
+      } else if (weatherCode == 800 && isWeatherDaytime()) {
+        triggerSound(SND_CHATTER_HAPPY, 550);
+      } else {
+        triggerSound(SND_CHATTER_CURIOUS, 450);
+      }
+      break;
+    // --- Personalità, Attività & Mini-Giochi stile EMO ---
+    case MOOD_MUSIC:
+      targetEyeW = 34; targetEyeH = 34;
+      stateDuration = amsPlaying ? 9000 : 5000;
+      if (amsPlaying) lastAmsDjCameoTime = millis();
+      else triggerSound(SND_EMO_BEAT, 2600);
+      if (isSocialPeerReady() && (millis() - lastPartySyncTime > 8000UL)) {
+        lastPartySyncTime = millis();
+        macNetSend(MN_PARTY, peerNodeId, 0, 0);
+      }
+      break;
+    case MOOD_GAMING:
+      targetEyeW = 34; targetEyeH = 30; targetY = -4; stateDuration = 4600;
+      triggerSound(SND_ARCADE, 1200);
+      break;
+    case MOOD_MAGIC:
+      targetEyeW = 34; targetEyeH = 36; stateDuration = 4600;
+      triggerSound(SND_MAGIC, 1300);
+      break;
+    case MOOD_EAT:
+      targetEyeW = 34; targetEyeH = 32; targetY = -5; stateDuration = 4600;
+      triggerSound(SND_MUNCH, 1400);
+      break;
+    case MOOD_ANGRY:
+      targetEyeW = 36; targetEyeH = 26; stateDuration = 3600;
+      triggerSound(SND_ANGRY, 850);
+      break;
+    case MOOD_SHY:
+      targetEyeW = 36; targetEyeH = 38; targetX = 8; targetY = 5; stateDuration = 3800;
+      triggerSound((random(2) == 0) ? SND_VOICE_AFFECTION : SND_SHY, 640);
+      break;
+    case MOOD_BORED:
+      targetEyeW = 36; targetEyeH = 28; targetLidClose = 0.45f; stateDuration = 4500;
+      triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 850);
+      break;
+    case MOOD_SICK:
+      targetEyeW = 34; targetEyeH = 26; targetY = 4; targetLidClose = 0.40f; stateDuration = 4500;
+      triggerSound(SND_SHIVER, 700);
+      break;
+    case MOOD_RPS:
+      rpsChoice = random(3); // 0=Sasso, 1=Carta, 2=Forbice
+      stateDuration = 5000;
+      triggerSound(SND_DICE_ROLL, 1400);
+      break;
+    case MOOD_DICE:
+      diceValue = random(1, 7); // 1..6
+      stateDuration = 4800;
+      triggerSound(SND_DICE_ROLL, 1400);
+      break;
+    case MOOD_SLAM:
+      stateDuration = 1950;
+      break;
+    case MOOD_NOTIFY:
+      stateDuration = notifyDurMs;
+      break;
+    case MOOD_PICKED_UP:
+      targetEyeW = 36; targetEyeH = 26; stateDuration = 5000;
+      break;
+    case MOOD_KNOCK:
+      targetEyeW = 40; targetEyeH = 44; targetY = -3; stateDuration = 4500;
+      break;
+    case MOOD_BTTF:
+      targetEyeW = 30; targetEyeH = 34; stateDuration = 5400;
+      triggerSound(SND_BTTF, 3400);
+      break;
+    case MOOD_FALLEN_SIDE:
+      targetEyeW = 34; targetEyeH = 36; stateDuration = 5000;
+      break;
+    case MOOD_THEREMIN:
+      targetEyeW = 32; targetEyeH = 30; targetY = -5; stateDuration = 60000;
+      break;
+    case MOOD_ALARM:
+      stateDuration = ALARM_MAX_RING_MS;
+      break;
+    case MOOD_LASER_DUEL:
+      stateDuration = 4800;
+      break;
+    case MOOD_HOT_POTATO:
+      stateDuration = 14000;
+      break;
+  }
+}
+
+void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
+  static uint8_t knockSoundStage = 0;
+  if (currentMood != MOOD_KNOCK) knockSoundStage = 0;
+  if (currentMood != MOOD_MUSIC && currentMood != MOOD_ALARM && jukeboxPlaying) {
+    jukeboxStopReq = true;
+  }
+  if (currentMood != MOOD_THEREMIN && thereminActive) {
+    thereminActive = false;
+  }
+  switch (currentMood) {
+    case MOOD_ALARM:
+      if (alarmRinging) {
+        lastInteractionTime = now;
+        // Failsafe 3 minuti: spegne da sola se nessuno è in stanza
+        if (now - alarmStartMs >= ALARM_MAX_RING_MS) {
+          stopAlarm();
+          break;
+        }
+        // Riavvia la suoneria scelta finché l'utente non fa Snooze (1x) o Stop (Hold/2x)!
+        if (alarmSoundMode >= 1 && alarmSoundMode <= 4) {
+          if (!jukeboxPlaying && (now - alarmLastSoundMs >= 1500UL)) {
+            startAlarmSoundBurst(now);
+          }
+        } else {
+          if (activeSound == SND_NONE && (now - alarmLastSoundMs >= 1450UL)) {
+            startAlarmSoundBurst(now);
+          }
+        }
+      }
+      break;
+    case MOOD_THEREMIN:
+      stateStartTime = now; // Resta attivo finché non esci con 2x/3x tap o da Dashboard
+      break;
+    case MOOD_LASER_DUEL: {
+      // Gestisce invio raggio cross-screen, parata con scudo + contrattacco e colpo KO!
+      if (laserRole == 1 && !laserPacketSent && elapsed >= 820) {
+        laserPacketSent = true;
+        if (isSocialPeerReady()) {
+          macNetSend(MN_LASER_FIRE, peerNodeId, (int16_t)laserVolley, 0);
+          laserRole = 4; // Osserva verso l'amico in attesa di contrattacco o KO!
+          stateStartTime = now;
+          stateDuration = 4400;
+        }
+      } else if (laserRole == 2) {
+        if (!laserImpactDone && elapsed >= 420) {
+          laserImpactDone = true;
+          triggerSound(SND_PING, 110); // Scudo deflettore attivato!
+        }
+        if (!laserPacketSent && elapsed >= 1150) {
+          laserPacketSent = true;
+          triggerSound(SND_LASER_SABER, 500);
+          if (isSocialPeerReady()) {
+            macNetSend(MN_LASER_FIRE, peerNodeId, (int16_t)laserVolley, 0);
+            laserRole = 4;
+            stateStartTime = now;
+            stateDuration = 4400;
+          }
+        }
+      } else if (laserRole == 3) {
+        if (!laserImpactDone && elapsed >= 400) {
+          laserImpactDone = true;
+          triggerSound(SND_BONK, 380);
+          if (isSocialPeerReady()) macNetSend(MN_LASER_HIT, peerNodeId, 0, 0);
+        }
+        if (elapsed >= 1650) {
+          display.invertDisplay(false);
+          laserRole = 0;
+          forceMood(MOOD_DIZZY);
+        }
+      }
+      break;
+    }
+    case MOOD_HOT_POTATO: {
+      if (bombExploded) {
+        if (elapsed >= 1950) {
+          display.invertDisplay(false);
+          bombExploded = false;
+          forceMood(MOOD_BOMB);
+        }
+      } else if (bombIsHere) {
+        unsigned long dt = now - bombLastTickMs;
+        bombLastTickMs = now;
+        if (dt > 500) dt = 500;
+        bombFuseMs = (int16_t)max<long>(0, (long)bombFuseMs - (long)dt);
+        // Bip che accelera man mano che la miccia si accorcia!
+        unsigned long beepGap = (unsigned long)constrain(bombFuseMs / 8, 95, 520);
+        if (now - bombLastBeepMs >= beepGap) {
+          bombLastBeepMs = now;
+          triggerSound((bombFuseMs < 2000) ? SND_PONG : SND_PING, 55);
+        }
+        if (bombFuseMs <= 0) {
+          // BOOM!! Esplosa in mano!
+          bombIsHere = false;
+          bombExploded = true;
+          stateStartTime = now;
+          stateDuration = 2100;
+          triggerSound(SND_BOMB_EXPLODE, 950);
+          if (isSocialPeerReady()) macNetSend(MN_BOMB_BOOM, peerNodeId, 0, 0);
+        } else if (isSocialPeerReady() && bombFuseMs > 420 && now >= bombAutoTossAt) {
+          tossHotPotatoToPeer(now);
+        }
+      } else {
+        // Bomba dall'amico: controlla timeout sicurezza
+        if (bombTossingAnim && (now - bombTossAnimStart > 280UL)) {
+          bombTossingAnim = false;
+        }
+        if (now - bombWaitingSince > 11000UL) {
+          forceMood(MOOD_IDLE);
+        }
+      }
+      break;
+    }
+    case MOOD_HAPPY:
+      // Rimbalzo allegro e dondolio morbido (mai statico dopo le carezze!)
+      targetX = sin(now / 260.0f) * 4.5f;
+      targetY = -fabs(sin(now / 210.0f)) * 4.0f;
+      break;
+    case MOOD_WINK:
+      // Leggero dondolio complice durante l'occhiolino
+      targetX = sin(now / 320.0f) * 3.0f;
+      targetY = -fabs(sin(now / 260.0f)) * 2.5f;
+      break;
+    case MOOD_FALLEN_SIDE:
+      // Ogni ~2,6s prova a divincolarsi e lancia un versetto lamentoso chiedendo aiuto!
+      targetX = (fallenSideDir > 0) ? -5.0f : 5.0f; // Guarda verso l'alto reale (lato opposto al tavolo)
+      targetY = sin(now / 350.0f) * 3.0f;
+      if (activeSound == SND_NONE && (now - lastFallenCryTime >= 2600UL)) {
+        lastFallenCryTime = now;
+        static uint8_t cryIdx = 0;
+        SoundEffect crySeq[3] = {SND_VOICE_AFFECTION, SND_SIGH, SND_SHY};
+        triggerSound(crySeq[cryIdx % 3], 640);
+        cryIdx++;
+      }
+      break;
+    case MOOD_KNOCK:
+      // 3 colpetti ritmati sul vetro (650 / 1250 / 1850 ms) + sbirciata curiosa verso l'esterno!
+      if (knockSoundStage == 0 && elapsed >= 620) {
+        knockSoundStage = 1;
+        triggerSound(SND_KNOCK, 150);
+      } else if (knockSoundStage == 1 && elapsed >= 1220) {
+        knockSoundStage = 2;
+        triggerSound(SND_KNOCK, 150);
+      } else if (knockSoundStage == 2 && elapsed >= 1820) {
+        knockSoundStage = 3;
+        triggerSound(SND_KNOCK, 150);
+      } else if (knockSoundStage == 3 && elapsed >= 2550 && activeSound == SND_NONE) {
+        knockSoundStage = 4;
+        triggerSound(SND_CHATTER_CURIOUS, 440);
+      }
+      if (elapsed < 2300) {
+        targetX = 0.0f;
+        targetY = -2.0f;
+      } else if (elapsed < 3300) {
+        targetX = -8.0f;
+        targetY = -3.0f;
+      } else {
+        targetX = 8.0f;
+        targetY = -3.0f;
+      }
+      break;
+    case MOOD_BTTF:
+      if (elapsed < 1850) {
+        targetX = 0.0f;
+        targetY = 0.0f;
+      } else {
+        targetX = sin(now / 180.0f) * 3.0f;
+        targetY = -3.0f;
+      }
+      break;
+    case MOOD_PICKED_UP: {
+      unsigned long airMs = (now >= pickedUpStartTime) ? (now - pickedUpStartTime) : 0;
+      bool settlingOnDesk = (deskRestSamples >= 4); // Appena appoggiato sul tavolo congela subito l'escalation!
+
+      if (!settlingOnDesk) {
+        if (pickupStage == 0 && airMs >= 2500UL) pickupStage = 1;
+        else if (pickupStage == 1 && airMs >= 5000UL) pickupStage = 2;
+      }
+
+      if (pickupStage == 0) {
+        // Fase 1 (0..2,5s): Sorpreso/spaesato, guarda in basso e intorno senza arrabbiarsi ancora!
+        int lookStep = (airMs / 550) % 3;
+        targetX = (lookStep == 0) ? -7.0f : ((lookStep == 1) ? 7.0f : 0.0f);
+        targetY = 6.0f;
+      } else if (pickupStage == 1) {
+        // Fase 2 (2,5..5,0s): Inizia ad alterarsi e borbotta irritato!
+        int dart = (now / 400) % 4;
+        targetX = (dart == 0) ? -8.0f : ((dart == 2) ? 8.0f : 0.0f);
+        targetY = 1.0f;
+        if (!settlingOnDesk) {
+          if (pickupRantStep == 0 && activeSound == SND_NONE) {
+            pickupRantStep = 1;
+            lastPickupRantTime = now;
+            triggerSound(SND_VOICE_GRUMBLE, 760);
+          } else if (pickupRantStep == 1 && airMs >= 3900UL && activeSound == SND_NONE) {
+            pickupRantStep = 2;
+            lastPickupRantTime = now;
+            triggerSound(SND_HMM, 680);
+          }
+        }
+      } else {
+        // Fase 3 (>5,0s): Furibondo! Sguardo nervoso + raffica continua di litigi finché non torna giù!
+        int dart = (now / 260) % 4;
+        targetX = (dart == 0) ? -10.0f : ((dart == 2) ? 10.0f : 0.0f);
+        targetY = ((now / 190) % 2 == 0) ? -3.0f : 2.0f;
+        if (!settlingOnDesk) {
+          if (pickupRantStep <= 2) {
+            pickupRantStep = 3;
+            lastPickupRantTime = now;
+            petHappiness = max(5, petHappiness - 12);
+            triggerSound(SND_ANGRY, 820);
+          } else if (activeSound == SND_NONE && (now - lastPickupRantTime >= 220UL)) {
+            lastPickupRantTime = now;
+            static const SoundEffect rantSeq[6] = {
+              SND_VOICE_BABBLE, SND_ANGRY, SND_VOICE_GRUMBLE,
+              SND_VOICE_EXCITED, SND_ANGRY, SND_GLITCH
+            };
+            static const uint16_t rantDur[6] = {920, 780, 740, 680, 760, 440};
+            uint8_t idx = (pickupRantStep - 3) % 6;
+            pickupRantStep++;
+            triggerSound(rantSeq[idx], rantDur[idx]);
+          }
+        }
+      }
+      break;
+    }
+    case MOOD_SLAM:
+      // Scatta il BONK esattamente all'istante dell'impatto contro la cornice (85 ms)
+      if (!slamBonkPlayed && elapsed >= 85) {
+        slamBonkPlayed = true;
+        triggerSound(SND_BONK, 380);
+      }
+      targetX = 0;
+      targetY = 0;
+      break;
+    case MOOD_IDLE:
+      if (now - lastIdleShiftTime >= nextIdleShiftInterval) {
+        lastIdleShiftTime = now;
+        nextIdleShiftInterval = random(950, 1900);
+        int idleX[] = {-9, -5, 0, 0, 5, 9};
+        int idleY[] = {-6, -3, 0, 0, 3, 6};
+        targetX = idleX[random(6)];
+        targetY = idleY[random(6)];
+        // Micro-espressione curiosa: ogni tanto spalanca gli occhi un attimo come se sentisse un rumore!
+        if (random(100) < 18) {
+          targetEyeW = 40.0f;
+          targetEyeH = 46.0f;
+          targetY = -4.0f;
+        } else {
+          targetEyeW = 36.0f;
+          targetEyeH = 42.0f;
+        }
+      }
+      break;
+    case MOOD_LOOK:
+      if (elapsed > 1100 && elapsed < 1140 && random(100) < 50) {
+        targetX = constrain(targetX + random(-5, 6), -13.0f, 13.0f);
+        targetY = constrain(targetY + random(-4, 5), -9.0f, 9.0f);
+      }
+      break;
+    case MOOD_MUSIC:
+      targetX = sin(now / 180.0f) * 6.0f;
+      targetY = -fabs(sin(now / 180.0f)) * 5.0f;
+      break;
+    case MOOD_GAMING:
+      targetX = sin(now / 210.0f) * 8.0f;
+      targetY = -4.0f;
+      break;
+    case MOOD_SHY:
+      targetX = ((elapsed / 1400) % 2 == 0) ? 8.0f : -8.0f;
+      targetY = 5.0f;
+      break;
+    case MOOD_BORED:
+      targetX = sin(now / 950.0f) * 10.0f;
+      targetY = 2.0f;
+      break;
+    case MOOD_SICK:
+      if (elapsed >= 2200 && elapsed < 2240 && activeSound == SND_NONE) {
+        triggerSound(SND_SNEEZE, 380);
+        if (isSocialPeerReady()) macNetSend(MN_SNEEZE, peerNodeId, 0, 0);
+      }
+      break;
+    case MOOD_SLEEPY:
+      targetY = 5.0f + sin(now / 700.0f) * 2.0f;
+      targetLidClose = 0.48f + sin(now / 900.0f) * 0.14f;
+      break;
+    case MOOD_ASLEEP:
+      targetX = 0.0f;
+      targetY = 4.0f + sin(now / 1100.0f) * 2.2f;
+      break;
+    case MOOD_PURR:
+      targetX = sin(now / 260.0f) * 4.0f;
+      targetY = -2.0f + cos(now / 180.0f) * 2.0f;
+      break;
+    case MOOD_OVERJOYED:
+      targetY = sin(now / 140.0f) * 3.0f;
+      break;
+    case MOOD_LASER_EYES:
+      targetX = sin(now / 120.0f) * 6.0f;
+      targetY = -2.0f;
+      break;
+    case MOOD_SUSPICIOUS:
+      if (elapsed < 1350)      targetX = 12;
+      else if (elapsed < 2700) targetX = -12;
+      else                     targetX = 0;
+      break;
+    case MOOD_EYEROLL: {
+      float t = min(1.0f, elapsed / 1800.0f) * PI;
+      targetX = -cos(t) * 10.0f;
+      targetY = -sin(t) * 8.0f;
+      break;
+    }
+    case MOOD_FLY: {
+      if (!flyPassedAway) {
+        flyAngle += 0.10f;
+        flyX = 64.0f + sin(flyAngle) * 48.0f;
+        flyY = 32.0f + sin(flyAngle * 2.1f) * 20.0f;
+        targetX = (flyX - 64.0f) * 0.28f;
+        targetY = (flyY - 32.0f) * 0.28f;
+        if (isSocialPeerReady() && elapsed > 2600) {
+          int8_t mySide = getEffectiveSide();
+          if ((mySide == 1 && flyX > 108.0f) || (mySide == 2 && flyX < 20.0f)) {
+            flyPassedAway = true;
+            macNetSend(MN_FLY_PASS, peerNodeId, (int16_t)(flyY * 10.0f), 0);
+          }
+        }
+      } else {
+        targetX = (getEffectiveSide() == 1) ? 14.0f : -14.0f;
+        targetY = 0.0f;
+      }
+      break;
+    }
+    case MOOD_SNEEZE:
+      if (elapsed >= 1950 && elapsed < 1990 && activeSound == SND_NONE) {
+        triggerSound(SND_SNEEZE, 420);
+        if (isSocialPeerReady()) macNetSend(MN_SNEEZE, peerNodeId, 0, 0);
+      }
+      if (elapsed < 1950) {
+        float p = elapsed / 1950.0f;
+        targetY = -6.0f * p;
+        targetLidClose = 0.75f * p;
+      } else if (elapsed < 2475) {
+        targetY = 4.0f;
+        targetLidClose = 1.0f;
+      } else {
+        targetY = 0.0f;
+        targetLidClose = 0.2f;
+      }
+      break;
+    case MOOD_CYCLOPS:
+      if (elapsed < 1350)      targetX = -10;
+      else if (elapsed < 2850) targetX = 10;
+      else                     targetX = 0;
+      break;
+    case MOOD_PINGPONG:
+      if (ballIsHere) {
+        ballX += ballVX;
+        ballY += ballVY;
+        bool hasPeer = isSocialPeerReady();
+        int8_t mySide = getEffectiveSide();
+        if (ballX <= 12) {
+          if (hasPeer && mySide == 2 && ballVX < 0) {
+            // La pallina esce a SINISTRA verso lo schermo dell'amico!
+            macNetSend(MN_BALL_PASS, peerNodeId, (int16_t)(ballY * 10.0f), (int16_t)(ballVY * 10.0f));
+            ballIsHere = false;
+            ballAwaySince = now;
+            if (stateDuration < elapsed + 4000) stateDuration = elapsed + 4000;
+          } else {
+            ballX = 12;
+            ballVX = fabs(ballVX);
+            triggerSound(SND_PING, 65);
+          }
+        } else if (ballX >= 116) {
+          if (hasPeer && mySide == 1 && ballVX > 0) {
+            // La pallina esce a DESTRA verso lo schermo dell'amico!
+            macNetSend(MN_BALL_PASS, peerNodeId, (int16_t)(ballY * 10.0f), (int16_t)(ballVY * 10.0f));
+            ballIsHere = false;
+            ballAwaySince = now;
+            if (stateDuration < elapsed + 4000) stateDuration = elapsed + 4000;
+          } else {
+            ballX = 116;
+            ballVX = -fabs(ballVX);
+            triggerSound(SND_PONG, 65);
+          }
+        }
+        if (ballY <= 6  || ballY >= 58)  ballVY = -ballVY;
+        targetX = (ballX - 64.0f) * 0.22f;
+        targetY = (ballY - 32.0f) * 0.18f;
+      } else {
+        // In attesa che l'amico ribatta la pallina: gli occhi fissano il bordo verso l'amico!
+        targetX = (getEffectiveSide() == 1) ? 14.0f : -14.0f;
+        targetY = 0.0f;
+        if (now - ballAwaySince > 3500UL) {
+          // Fallback: se l'amico non rimanda entro 3,5s la pallina rientra da sola
+          ballIsHere = true;
+          ballX = (getEffectiveSide() == 1) ? 114.0f : 14.0f;
+          ballVX = (getEffectiveSide() == 1) ? -3.4f : 3.4f;
+        }
+      }
+      break;
+    case MOOD_HOLIDAY:
+      for (int i = 0; i < 12; i++) {
+        weatherDropY[i] += 0.75f;
+        weatherDropX[i] += sin((now / 280.0f) + i) * 0.45f;
+        if (weatherDropY[i] > 63) {
+          weatherDropY[i] = 0;
+          weatherDropX[i] = random(4, 124);
+        }
+      }
+      break;
+    case MOOD_COOL:
+      if (glassesY < 22.0f) glassesY += (23.0f - glassesY) * 0.13f;
+      break;
+    case MOOD_YAWN:
+      if (elapsed < 2700) {
+        float p = elapsed / 2700.0f;
+        targetLidClose = 0.65f * p;
+        targetY = -3.0f * p;
+      } else {
+        targetLidClose = 0.25f;
+        targetY = 2.0f;
+      }
+      break;
+    case MOOD_BOULDER:
+      if (elapsed < 1950) {
+        targetX = -12 + (elapsed / 1950.0f) * 24.0f;
+        targetY = -6;
+        targetLidClose = 0.0f;
+      } else if (elapsed < 3000) {
+        targetY = 12;
+        targetLidClose = 0.85f;
+      } else {
+        targetX = 0; targetY = 0; targetLidClose = 0.0f;
+      }
+      break;
+    case MOOD_JAWS: {
+      float sharkProgress = min(1.0f, elapsed / 3900.0f);
+      targetX = -12.0f + sharkProgress * 24.0f;
+      targetY = 4.0f;
+      if (elapsed > 3900 && elapsed < 4350) targetY = -6.0f;
+      break;
+    }
+    case MOOD_CRACKED:
+      if (elapsed >= 900 && elapsed < 930 && activeSound == SND_NONE) triggerSound(SND_GLASS_CRACK, 650);
+      if (elapsed > 900) {
+        targetX = (elapsed % 1400 < 700) ? 4 : -4;
+        targetY = -2;
+      }
+      break;
+    case MOOD_BOMB:
+      if (elapsed >= 2350 && elapsed < 2380 && activeSound == SND_NONE) triggerSound(SND_BOMB_EXPLODE, 850);
+      break;
+    case MOOD_STRANGER: {
+      int activeBulb = (elapsed / 360) % 7;
+      targetX = -12.0f + activeBulb * 4.0f;
+      targetY = -8.0f;
+      for (int i = 0; i < 10; i++) {
+        sporeY[i] -= 0.42f;
+        sporeX[i] += sin((now / 260.0f) + i) * 0.4f;
+        if (sporeY[i] < 18) { sporeY[i] = 63; sporeX[i] = random(4, 124); }
+      }
+      break;
+    }
+    case MOOD_WEATHER: {
+      float speedY = (weatherCode >= 600 && weatherCode < 700) ? 0.45f : 1.75f;
+      float driftX = (weatherCode >= 600 && weatherCode < 700) ? 0.0f : -0.45f;
+      for (int i = 0; i < 9; i++) {
+        weatherDropY[i] += speedY;
+        weatherDropX[i] += driftX;
+        if (weatherCode >= 600 && weatherCode < 700) {
+          weatherDropX[i] += sin((now / 280.0f) + i) * 0.35f;
+        }
+        if (weatherDropY[i] > 50.0f || weatherDropX[i] < 6.0f) {
+          weatherDropY[i] = 27.0f + random(0, 5);
+          weatherDropX[i] = 9.0f + (i * 3.8f);
+        }
+      }
+      break;
+    }
+    case MOOD_WEATHER_REACT: {
+      if (weatherCode == 800 && isWeatherDaytime()) {
+        if (weatherVariant == 0) {
+          if (elapsed < 1200) {
+            targetLidClose = 0.55f;
+            targetX = 8; targetY = -5;
+          } else {
+            targetLidClose = 0.0f;
+            targetX = 0; targetY = 0;
+            if (glassesY < 24.0f) glassesY += (25.0f - glassesY) * 0.16f;
+          }
+        } else {
+          targetLidClose = 0.38f;
+          targetX = -5; targetY = 4;
+        }
+      } else if (weatherCode == 800 && !isWeatherDaytime()) {
+        if (weatherVariant == 0) {
+          targetX = 7; targetY = -4;
+          targetLidClose = (elapsed > 2800) ? 0.45f : 0.1f;
+        } else {
+          float p = (elapsed % 2600) / 2600.0f;
+          targetX = 12.0f - p * 24.0f;
+          targetY = -6.0f;
+        }
+      } else if (weatherCode >= 300 && weatherCode < 600) {
+        if (weatherVariant == 0) {
+          targetY = 6;
+          targetX = (int)(sin(now / 500.0f) * 4.0f);
+        } else {
+          targetX = (int)(sin(now / 320.0f) * 12.0f);
+          targetY = -3;
+        }
+        for (int i = 0; i < 12; i++) {
+          weatherDropY[i] += 2.3f;
+          weatherDropX[i] -= 0.5f;
+          if (weatherVariant == 0) {
+            float dx = weatherDropX[i] - 64.0f;
+            float dy = weatherDropY[i] - 22.0f;
+            if (dy < 0 && (dx * dx + dy * dy) < (42.0f * 42.0f)) {
+              weatherDropY[i] = 0;
+              weatherDropX[i] = random(15, 118);
+            }
+          }
+          if (weatherDropY[i] > 63 || weatherDropX[i] < 2) {
+            weatherDropY[i] = 0;
+            weatherDropX[i] = random(10, 125);
+          }
+        }
+      } else if (weatherCode >= 200 && weatherCode < 300) {
+        targetY = -4;
+        targetX = ((now / 900) % 2 == 0) ? -6 : 6;
+        for (int i = 0; i < 12; i++) {
+          weatherDropY[i] += 2.8f;
+          weatherDropX[i] -= 0.7f;
+          if (weatherDropY[i] > 63 || weatherDropX[i] < 2) {
+            weatherDropY[i] = 0;
+            weatherDropX[i] = random(10, 125);
+          }
+        }
+      } else if (weatherCode >= 600 && weatherCode < 700) {
+        targetX = (int)(sin(now / 600.0f) * 6.0f);
+        targetY = 2;
+        for (int i = 0; i < 12; i++) {
+          weatherDropY[i] += 0.65f;
+          weatherDropX[i] += sin((now / 260.0f) + i) * 0.45f;
+          if (weatherDropY[i] > 63) {
+            weatherDropY[i] = 0;
+            weatherDropX[i] = random(4, 124);
+          }
+        }
+      } else {
+        targetLidClose = (weatherCode >= 700 && weatherCode < 800) ? 0.55f : 0.15f;
+        targetX = (int)(sin(now / 700.0f) * 8.0f);
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
+// --- Helper Grafici ---
+void drawHeart(int cx, int cy, int r) {
+  int d = r / 2;
+  display.fillCircle(cx - d, cy - d / 2, d, SSD1306_WHITE);
+  display.fillCircle(cx + d, cy - d / 2, d, SSD1306_WHITE);
+  display.fillTriangle(cx - r, cy, cx + r, cy, cx, cy + r + 2, SSD1306_WHITE);
+}
+
+void drawMusicNote(int x, int y) {
+  display.fillCircle(x, y, 2, SSD1306_WHITE);
+  display.drawFastVLine(x + 2, y - 6, 7, SSD1306_WHITE);
+  display.drawLine(x + 2, y - 6, x + 5, y - 4, SSD1306_WHITE);
+}
+
+void drawSpiral(int cx, int cy, int maxR, float phase) {
+  float prevX = cx, prevY = cy;
+  for (float a = 0; a < 4.5f * PI; a += 0.35f) {
+    float r = (a / (4.5f * PI)) * maxR;
+    float x = cx + cos(a + phase) * r;
+    float y = cy + sin(a + phase) * r;
+    display.drawLine((int)prevX, (int)prevY, (int)x, (int)y, SSD1306_WHITE);
+    prevX = x; prevY = y;
+  }
+}
+
+void drawStar(int cx, int cy, int rOuter, int rInner, float angleOffset) {
+  int vx[10], vy[10];
+  for (int i = 0; i < 10; i++) {
+    float r = (i % 2 == 0) ? rOuter : rInner;
+    float a = angleOffset + (i * PI / 5.0f) - (PI / 2.0f);
+    vx[i] = cx + (int)(cos(a) * r);
+    vy[i] = cy + (int)(sin(a) * r);
+  }
+  for (int i = 0; i < 10; i++) {
+    int next = (i + 1) % 10;
+    display.fillTriangle(cx, cy, vx[i], vy[i], vx[next], vy[next], SSD1306_WHITE);
+  }
+}
+
+void drawCrackBranch(int x0, int y0, int x1, int y1, int x2, int y2) {
+  display.drawLine(x0, y0, x1, y1, SSD1306_BLACK);
+  display.drawLine(x1, y1, x2, y2, SSD1306_BLACK);
+  display.drawLine(x0 + 1, y0, x1 + 1, y1, SSD1306_WHITE);
+  display.drawLine(x1 + 1, y1, x2 + 1, y2, SSD1306_WHITE);
+}
+
+void drawCloudShape(int cx, int cy) {
+  display.fillCircle(cx - 7, cy + 1, 5, SSD1306_WHITE);
+  display.fillCircle(cx - 1, cy - 2, 7, SSD1306_WHITE);
+  display.fillCircle(cx + 6, cy, 5, SSD1306_WHITE);
+  display.fillRect(cx - 8, cy + 1, 15, 5, SSD1306_WHITE);
+}
+
+// =========================================================================
+// ANIMAZIONI METEO PERSONALIZZATE NELLA FINESTRA MAC OS (2 VARIANTI PER METEO)
+// =========================================================================
+void drawCustomWeatherScene(int cx, int cy, int code, bool daytime, uint8_t variant, unsigned long now) {
+  // 1. CIELO SERENO (800)
+  if (code == 800) {
+    if (daytime) {
+      if (variant == 0) {
+        float rot = now / 500.0f;
+        int pulse = (int)(sin(now / 220.0f) * 2.0f);
+        for (int i = 0; i < 10; i++) {
+          float a = rot + i * (2.0f * PI / 10.0f);
+          int rEnd = ((i % 2 == 0) ? 15 : 13) + pulse;
+          display.drawLine(cx + cos(a) * 10, cy + sin(a) * 10, cx + cos(a) * rEnd, cy + sin(a) * rEnd, SSD1306_WHITE);
+        }
+        display.fillCircle(cx, cy, 8, SSD1306_WHITE);
+        display.drawFastHLine(cx - 7, cy - 2, 14, SSD1306_BLACK);
+        display.fillRect(cx - 6, cy - 2, 5, 3, SSD1306_BLACK);
+        display.fillRect(cx + 1, cy - 2, 5, 3, SSD1306_BLACK);
+        display.drawFastHLine(cx - 3, cy + 3, 6, SSD1306_BLACK);
+      } else {
+        display.fillCircle(cx, cy - 3, 8, SSD1306_WHITE);
+        display.drawPixel(cx - 3, cy - 5, SSD1306_BLACK);
+        display.drawPixel(cx + 3, cy - 5, SSD1306_BLACK);
+        display.drawFastHLine(cx - 3, cy - 1, 6, SSD1306_BLACK);
+        int wave = (int)(sin(now / 240.0f) * 2.0f);
+        display.drawFastHLine(cx - 10 + wave, cy + 9, 20, SSD1306_WHITE);
+        display.drawFastHLine(cx - 8 - wave, cy + 13, 16, SSD1306_WHITE);
+      }
+    } else {
+      if (variant == 0) {
+        int sway = (int)(sin(now / 650.0f) * 2.0f);
+        display.fillCircle(cx - 2, cy + sway, 9, SSD1306_WHITE);
+        display.fillCircle(cx + 3, cy - 2 + sway, 8, SSD1306_BLACK);
+        int phase = (now / 250) % 3;
+        if (phase != 0) display.drawPixel(cx + 11, cy - 8, SSD1306_WHITE);
+        else { display.drawFastHLine(cx + 9, cy - 8, 5, SSD1306_WHITE); display.drawFastVLine(cx + 11, cy - 10, 5, SSD1306_WHITE); }
+        if (phase != 1) display.drawPixel(cx + 13, cy + 3, SSD1306_WHITE);
+        else { display.drawFastHLine(cx + 11, cy + 3, 5, SSD1306_WHITE); display.drawFastVLine(cx + 13, cy + 1, 5, SSD1306_WHITE); }
+      } else {
+        display.fillCircle(cx - 5, cy + 4, 7, SSD1306_WHITE);
+        display.fillCircle(cx - 2, cy + 2, 6, SSD1306_BLACK);
+        int shoot = (now / 70) % 24;
+        int sx = cx + 14 - shoot;
+        int sy = cy - 12 + (shoot / 2);
+        display.fillCircle(sx, sy, 1, SSD1306_WHITE);
+        display.drawLine(sx, sy, sx + 7, sy - 4, SSD1306_WHITE);
+      }
+    }
+  }
+  // 2. POCO NUVOLOSO (801-802)
+  else if (code == 801 || code == 802) {
+    int cloudShift = (int)(sin(now / 550.0f) * 4.0f);
+    if (daytime) {
+      display.fillCircle(cx - 5, cy - 5, 6, SSD1306_WHITE);
+      float rot = now / 700.0f;
+      for (int i = 0; i < 6; i++) {
+        float a = rot + i * (PI / 3.0f);
+        display.drawLine(cx - 5 + cos(a) * 8, cy - 5 + sin(a) * 8, cx - 5 + cos(a) * 11, cy - 5 + sin(a) * 11, SSD1306_WHITE);
+      }
+    } else {
+      display.fillCircle(cx - 5, cy - 5, 6, SSD1306_WHITE);
+      display.fillCircle(cx - 2, cy - 7, 5, SSD1306_BLACK);
+    }
+    display.fillCircle(cx + cloudShift, cy + 1, 8, SSD1306_BLACK);
+    drawCloudShape(cx + 1 + cloudShift, cy + 2);
+    if (variant == 1) {
+      drawCloudShape(cx + 7 - cloudShift, cy - 9);
+    }
+  }
+  // 3. NUVOLOSO / COPERTO (803-804)
+  else if (code == 803 || code == 804) {
+    int shiftBack = (int)(cos(now / 700.0f) * 3.0f);
+    int shiftFront = (int)(sin(now / 500.0f) * 4.0f);
+    drawCloudShape(cx - 3 + shiftBack, cy - 4);
+    display.fillRect(cx - 8 + shiftFront, cy, 18, 8, SSD1306_BLACK);
+    drawCloudShape(cx + 2 + shiftFront, cy + 3);
+    if (variant == 1) {
+      int windX = ((now / 60) % 20) - 10;
+      display.drawFastHLine(cx - 8 + windX, cy + 12, 12, SSD1306_WHITE);
+    }
+  }
+  // 4. TEMPORALE (200-299)
+  else if (code >= 200 && code < 300) {
+    int shake = ((now / 70) % 2 == 0) ? -1 : 1;
+    drawCloudShape(cx + shake, cy - 7);
+    for (int i = 0; i < 9; i += 2) {
+      int dx = (int)weatherDropX[i], dy = (int)weatherDropY[i];
+      display.drawLine(dx, dy, dx - 2, dy + 3, SSD1306_WHITE);
+    }
+    if (variant == 0) {
+      if ((now % 1100) < 320) {
+        display.drawLine(cx + 1, cy - 1, cx - 4, cy + 7, SSD1306_WHITE);
+        display.drawLine(cx - 4, cy + 7, cx + 2, cy + 7, SSD1306_WHITE);
+        display.drawLine(cx + 2, cy + 7, cx - 2, cy + 16, SSD1306_WHITE);
+      }
+    } else {
+      if ((now % 800) < 200) {
+        display.drawLine(cx - 6, cy, cx - 9, cy + 8, SSD1306_WHITE);
+        display.drawLine(cx - 9, cy + 8, cx - 5, cy + 15, SSD1306_WHITE);
+      } else if ((now % 800) > 400 && (now % 800) < 600) {
+        display.drawLine(cx + 6, cy, cx + 3, cy + 8, SSD1306_WHITE);
+        display.drawLine(cx + 3, cy + 8, cx + 8, cy + 15, SSD1306_WHITE);
+      }
+    }
+  }
+  // 5. PIOGGIA / PIOGGERELLA (300-599)
+  else if (code >= 300 && code < 600) {
+    if (variant == 0) {
+      drawCloudShape(cx, cy - 7);
+      for (int i = 0; i < 9; i++) {
+        int dx = (int)weatherDropX[i], dy = (int)weatherDropY[i];
+        display.drawLine(dx, dy, dx - 2, dy + 3, SSD1306_WHITE);
+        if (dy > 47) {
+          display.drawPixel(dx - 3, 49, SSD1306_WHITE);
+          display.drawPixel(dx + 1, 49, SSD1306_WHITE);
+        }
+      }
+    } else {
+      display.fillCircle(cx, cy + 4, 11, SSD1306_WHITE);
+      display.fillRect(cx - 12, cy + 3, 24, 12, SSD1306_BLACK);
+      display.drawFastVLine(cx, cy + 3, 10, SSD1306_WHITE);
+      display.drawFastHLine(cx - 2, cy + 13, 3, SSD1306_WHITE);
+      for (int i = 0; i < 9; i += 2) {
+        int dx = (int)weatherDropX[i], dy = (int)weatherDropY[i];
+        if (dy < cy + 1) display.drawLine(dx, dy, dx - 1, dy + 3, SSD1306_WHITE);
+      }
+    }
+  }
+  // 6. NEVE (600-699)
+  else if (code >= 600 && code < 700) {
+    if (variant == 0) {
+      drawCloudShape(cx, cy - 7);
+      for (int i = 0; i < 9; i++) {
+        int sx = (int)weatherDropX[i], sy = (int)weatherDropY[i];
+        display.drawPixel(sx, sy, SSD1306_WHITE);
+        display.drawPixel(sx - 1, sy, SSD1306_WHITE);
+        display.drawPixel(sx + 1, sy, SSD1306_WHITE);
+        display.drawPixel(sx, sy - 1, SSD1306_WHITE);
+        display.drawPixel(sx, sy + 1, SSD1306_WHITE);
+      }
+    } else {
+      display.fillCircle(cx, cy + 8, 6, SSD1306_WHITE);
+      display.fillCircle(cx, cy - 1, 4, SSD1306_WHITE);
+      display.drawPixel(cx - 1, cy - 2, SSD1306_BLACK);
+      display.drawPixel(cx + 1, cy - 2, SSD1306_BLACK);
+      display.drawFastHLine(cx - 5, cy - 5, 10, SSD1306_WHITE);
+      display.fillRect(cx - 3, cy - 9, 6, 4, SSD1306_WHITE);
+    }
+  }
+  // 7. NEBBIA / FOSCHIA (700-799)
+  else {
+    for (int row = 0; row < 4; row++) {
+      int yLine = cy - 9 + row * 6;
+      int offset = (int)(sin((now / 550.0f) + row * 1.4f) * 5.0f);
+      display.drawFastHLine(cx - 11 + offset, yLine, 22, SSD1306_WHITE);
+      if (variant == 1) {
+        display.drawFastHLine(cx - 9 - offset, yLine + 2, 18, SSD1306_WHITE);
+      }
+    }
+  }
+}
+
+void drawMacWindowFrame(const char *title) {
+  display.drawRect(0, 0, 128, 64, SSD1306_WHITE);
+  display.drawFastHLine(0, 12, 128, SSD1306_WHITE);
+  // Tipiche righe orizzontali Classic Mac OS sulla barra del titolo
+  for (int y = 2; y <= 10; y += 2) {
+    display.drawFastHLine(2, y, 124, SSD1306_WHITE);
+  }
+  // Quadratino di chiusura a sinistra
+  display.fillRect(4, 2, 9, 9, SSD1306_BLACK);
+  display.drawRect(5, 3, 7, 7, SSD1306_WHITE);
+  // Titolo centrato con sfondo nero sopra le righe
+  int titleLen = strlen(title);
+  int titleW = titleLen * 6 + 6;
+  int titleX = (128 - titleW) / 2;
+  display.fillRect(titleX, 1, titleW, 10, SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(titleX + 3, 3);
+  display.print(title);
+}
+
+void renderFace(unsigned long now, unsigned long elapsed) {
+  display.clearDisplay();
+
+  int w = (int)round(eyeW);
+  int h = (int)round(eyeH * (1.0f - lidClose * 0.88f));
+  if (h < 4) h = 4;
+
+  int jitterX = 0, jitterY = 0;
+  if (currentMood == MOOD_SHIVER || currentMood == MOOD_SICK ||
+      (currentMood == MOOD_WEATHER_REACT && weatherCode >= 600 && weatherCode < 700)) {
+    jitterX = ((now / 35) % 2 == 0) ? -2 : 2;
+    jitterY = ((now / 50) % 2 == 0) ? -1 : 1;
+  } else if (currentMood == MOOD_CAFFEINE || currentMood == MOOD_LASER_EYES) {
+    jitterX = random(-2, 3); jitterY = random(-2, 3);
+  } else if (currentMood == MOOD_ANGRY) {
+    jitterX = ((now / 45) % 2 == 0) ? -1 : 1;
+  } else if (currentMood == MOOD_CRACKED && elapsed >= 900 && elapsed < 1180) {
+    jitterX = random(-4, 5); jitterY = random(-4, 5);
+  } else if (currentMood == MOOD_ELEVEN) {
+    jitterX = ((now / 40) % 2 == 0) ? -1 : 1;
+  } else if (currentMood == MOOD_WEATHER_REACT && weatherCode >= 200 && weatherCode < 300 && (now % 900) < 220) {
+    jitterX = random(-3, 4); jitterY = random(-2, 3);
+  }
+
+  int baseCenterY = 35 + (int)round(lookY) + jitterY;
+  int eyeY = baseCenterY - (h / 2);
+  int leftX  = 38 - (w / 2) + (int)round(lookX) + jitterX;
+  int rightX = 90 - (w / 2) + (int)round(lookX) + jitterX;
+
+  switch (currentMood) {
+    case MOOD_IDLE:
+    case MOOD_LOOK:
+    case MOOD_FLY: {
+      int browY = max(2, eyeY - 7);
+      display.fillRoundRect(leftX + 4, browY, w - 8, 3, 1, SSD1306_WHITE);
+      display.fillRoundRect(rightX + 4, browY, w - 8, 3, 1, SSD1306_WHITE);
+
+      int radius = min(10, h / 2);
+      display.fillRoundRect(leftX, eyeY, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, radius, SSD1306_WHITE);
+
+      if (lidClose < 0.45f) {
+        int px = (int)round(lookX * 0.65f);
+        int py = (int)round(lookY * 0.70f);
+        display.fillCircle(leftX + (w / 2) + px, baseCenterY + py, 5, SSD1306_BLACK);
+        display.fillCircle(rightX + (w / 2) + px, baseCenterY + py, 5, SSD1306_BLACK);
+        display.fillCircle(leftX + (w / 2) + px - 2, baseCenterY + py - 2, 1, SSD1306_WHITE);
+        display.fillCircle(rightX + (w / 2) + px - 2, baseCenterY + py - 2, 1, SSD1306_WHITE);
+      }
+
+      if (currentMood == MOOD_FLY && !flyPassedAway) {
+        int fx = (int)flyX, fy = (int)flyY;
+        display.fillCircle(fx, fy, 2, SSD1306_BLACK);
+        display.drawPixel(fx, fy, SSD1306_WHITE);
+        if ((now / 40) % 2 == 0) display.drawLine(fx - 3, fy - 2, fx + 3, fy - 2, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_HAPPY: {
+      int bounce = (int)round(lookY * 0.5f);
+      display.fillCircle(leftX + (w / 2), baseCenterY + 4 + bounce, 18, SSD1306_WHITE);
+      display.fillCircle(leftX + (w / 2), baseCenterY + 12 + bounce, 17, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2), baseCenterY + 4 + bounce, 18, SSD1306_WHITE);
+      display.fillCircle(rightX + (w / 2), baseCenterY + 12 + bounce, 17, SSD1306_BLACK);
+      // Piccole stelline felici che lampeggiano ai lati!
+      if ((now / 220) % 2 == 0) {
+        display.drawFastHLine(10, 14, 5, SSD1306_WHITE); display.drawFastVLine(12, 12, 5, SSD1306_WHITE);
+        display.drawFastHLine(113, 18, 5, SSD1306_WHITE); display.drawFastVLine(115, 16, 5, SSD1306_WHITE);
+      } else {
+        display.drawPixel(12, 14, SSD1306_WHITE);
+        display.drawPixel(115, 18, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_PURR: {
+      int sway = (int)round(lookX);
+      display.fillCircle(38 + sway, baseCenterY + 4, 18, SSD1306_WHITE);
+      display.fillCircle(38 + sway, baseCenterY + 12, 17, SSD1306_BLACK);
+      display.fillCircle(90 + sway, baseCenterY + 4, 18, SSD1306_WHITE);
+      display.fillCircle(90 + sway, baseCenterY + 12, 17, SSD1306_BLACK);
+      int floatY = (now / 60) % 14;
+      drawMusicNote(14, 24 - floatY);
+      drawMusicNote(110, 28 - ((floatY + 7) % 14));
+      drawHeart(64, 14 - (floatY / 2), 4);
+      break;
+    }
+
+    case MOOD_OVERJOYED: {
+      float pulse = sin((now % 450) / 450.0f * PI);
+      int r = 14 + (int)(pulse * 5.0f);
+      drawHeart(38, baseCenterY, r);
+      drawStar(90, baseCenterY, 18 + (int)(pulse * 4.0f), 8, now / 220.0f);
+      int spY = (now / 35) % 24;
+      drawHeart(64, 54 - spY, 4);
+      display.drawPixel(14, 48 - spY, SSD1306_WHITE);
+      display.drawPixel(114, 42 - ((spY + 12) % 24), SSD1306_WHITE);
+      break;
+    }
+
+    case MOOD_LASER_EYES: {
+      display.drawLine(leftX + 2, eyeY - 6, leftX + w, eyeY - 2, SSD1306_WHITE);
+      display.drawLine(rightX, eyeY - 2, rightX + w - 2, eyeY - 6, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY, w, h, 7, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 7, SSD1306_WHITE);
+      int lx = leftX + (w / 2);
+      int rx = rightX + (w / 2);
+      display.fillCircle(lx, baseCenterY, 4, SSD1306_BLACK);
+      display.fillCircle(rx, baseCenterY, 4, SSD1306_BLACK);
+      int beamW = ((now / 40) % 2 == 0) ? 3 : 5;
+      int targetOff = (int)(lookX * 2.5f);
+      for (int b = -beamW / 2; b <= beamW / 2; b++) {
+        display.drawLine(lx + b, baseCenterY, lx + b + targetOff - 8, 63, SSD1306_WHITE);
+        display.drawLine(rx + b, baseCenterY, rx + b + targetOff + 8, 63, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_WINK: {
+      int radius = min(10, h / 2);
+      display.fillRoundRect(leftX + 4, max(2, eyeY - 9), w - 8, 3, 1, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY, w, h, radius, SSD1306_WHITE);
+      if (lidClose < 0.45f) display.fillCircle(leftX + 12, baseCenterY - 6, 5, SSD1306_BLACK);
+      display.fillRoundRect(rightX, baseCenterY - 2, w, 6, 3, SSD1306_WHITE);
+      display.fillTriangle(rightX + 6, baseCenterY - 2, rightX + w - 6, baseCenterY - 9, rightX + w - 6, baseCenterY - 2, SSD1306_WHITE);
+      break;
+    }
+
+    case MOOD_SUSPICIOUS: {
+      display.drawLine(leftX + 2, eyeY - 4, leftX + w - 2, eyeY - 2, SSD1306_WHITE);
+      display.drawLine(rightX + 2, eyeY - 7, rightX + w - 2, eyeY - 10, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY, w, h, 4, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 4, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.5f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY, 4, SSD1306_BLACK);
+      break;
+    }
+
+    case MOOD_EYEROLL: {
+      display.fillRoundRect(leftX, eyeY, w, h, 10, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 10, SSD1306_WHITE);
+      display.fillRect(leftX, eyeY, w, 10, SSD1306_BLACK);
+      display.fillRect(rightX, eyeY, w, 10, SSD1306_BLACK);
+      int px = (int)round(lookX * 0.6f);
+      int py = (int)round(lookY * 0.7f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY - 2 + py, 5, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY - 2 + py, 5, SSD1306_BLACK);
+      break;
+    }
+
+    case MOOD_LOVE: {
+      float pulse = sin((now % 650) / 650.0f * PI);
+      int r = 13 + (int)(pulse * 4.0f);
+      drawHeart(38, 34, r);
+      drawHeart(90, 34, r);
+      break;
+    }
+
+    case MOOD_DIZZY: {
+      float phase = -(now / 90.0f);
+      drawSpiral(38, 34, 18, phase);
+      drawSpiral(90, 34, 18, phase);
+      break;
+    }
+
+    case MOOD_SHIVER:
+      display.drawLine(leftX, eyeY - 3, leftX + w, eyeY - 8, SSD1306_WHITE);
+      display.drawLine(rightX, eyeY - 8, rightX + w, eyeY - 3, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY, w, h, 7, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 7, SSD1306_WHITE);
+      display.fillCircle(leftX + (w / 2), baseCenterY, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2), baseCenterY, 4, SSD1306_BLACK);
+      break;
+
+    case MOOD_SNEEZE:
+      if (elapsed >= 1950 && elapsed < 2475) {
+        display.drawLine(24, 24, 46, 34, SSD1306_WHITE);
+        display.drawLine(24, 44, 46, 34, SSD1306_WHITE);
+        display.drawLine(104, 24, 82, 34, SSD1306_WHITE);
+        display.drawLine(104, 44, 82, 34, SSD1306_WHITE);
+        display.drawCircle(64, 52, (elapsed - 1950) / 40, SSD1306_WHITE);
+      } else {
+        int radius = min(10, h / 2);
+        display.fillRoundRect(leftX, eyeY, w, h, radius, SSD1306_WHITE);
+        display.fillRoundRect(rightX, eyeY, w, h, radius, SSD1306_WHITE);
+      }
+      break;
+
+    case MOOD_DERP:
+      display.fillCircle(38, 34, 20, SSD1306_WHITE);
+      display.fillCircle(46, 31, 6, SSD1306_BLACK);
+      display.fillCircle(90, 36, 13, SSD1306_WHITE);
+      display.fillCircle(84, 39, 4, SSD1306_BLACK);
+      break;
+
+    case MOOD_MATRIX:
+      display.drawRoundRect(20, 14, 36, 40, 8, SSD1306_WHITE);
+      display.drawRoundRect(72, 14, 36, 40, 8, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      for (int c = 0; c < 16; c++) {
+        int x = c * 8 + 2;
+        matrixCols[c] = (matrixCols[c] + 3) % 64;
+        if ((x >= 22 && x <= 50) || (x >= 74 && x <= 102)) {
+          display.setCursor(x, 16 + (matrixCols[c] % 32));
+          display.print((char)('0' + ((c + now / 100) % 2)));
+        }
+      }
+      break;
+
+    case MOOD_CYCLOPS: {
+      int cx = 64 + (int)round(lookX);
+      display.fillRoundRect(cx - 22, eyeY - 8, 44, 4, 2, SSD1306_WHITE);
+      display.fillCircle(cx, baseCenterY + 2, 22, SSD1306_WHITE);
+      display.fillCircle(cx + (int)(lookX * 0.5f), baseCenterY + 2, 8, SSD1306_BLACK);
+      break;
+    }
+
+    case MOOD_PINGPONG: {
+      int padY = constrain((int)ballY - 7, 4, 46);
+      bool hasPeer = isSocialPeerReady();
+      int8_t mySide = getEffectiveSide();
+      // In modalità 2x MacPlus nasconde la racchetta centrale così i 2 OLED formano un solo tavolo!
+      if (!hasPeer || mySide == 1) display.fillRect(4, padY, 3, 14, SSD1306_WHITE);
+      if (!hasPeer || mySide == 2) display.fillRect(121, padY, 3, 14, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY, w, h, 8, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 8, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.6f), py = (int)round(lookY * 0.6f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY + py, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY + py, 4, SSD1306_BLACK);
+      if (ballIsHere) {
+        display.fillCircle((int)ballX, (int)ballY, 4, SSD1306_BLACK);
+        display.fillCircle((int)ballX, (int)ballY, 2, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_COOL: {
+      display.fillRoundRect(leftX, eyeY + 2, w, h - 4, 8, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 2, w, h - 4, 8, SSD1306_WHITE);
+      int gy = (int)round(glassesY);
+      display.fillRect(14, gy - 2, 100, 22, SSD1306_BLACK);
+      display.fillRect(10, gy + 2, 108, 4, SSD1306_WHITE);
+      display.drawRect(18, gy, 40, 18, SSD1306_WHITE);
+      display.drawRect(70, gy, 40, 18, SSD1306_WHITE);
+      display.drawLine(23, gy + 14, 33, gy + 4, SSD1306_WHITE);
+      display.drawLine(75, gy + 14, 85, gy + 4, SSD1306_WHITE);
+      break;
+    }
+
+    case MOOD_STARSTRUCK: {
+      float rot = now / 350.0f;
+      int pulse = (int)(sin(now / 150.0f) * 2.0f);
+      drawStar(38, 34, 19 + pulse, 8 + (pulse / 2), rot);
+      drawStar(90, 34, 19 + pulse, 8 + (pulse / 2), -rot);
+      break;
+    }
+
+    case MOOD_CAFFEINE:
+      display.fillCircle(38 + jitterX, 34 + jitterY, 21, SSD1306_WHITE);
+      display.fillCircle(38 + jitterX, 34 + jitterY, 3, SSD1306_BLACK);
+      display.fillCircle(90 - jitterX, 34 - jitterY, 21, SSD1306_WHITE);
+      display.fillCircle(90 - jitterX, 34 - jitterY, 3, SSD1306_BLACK);
+      break;
+
+    case MOOD_YAWN: {
+      int radius = min(8, h / 2);
+      display.fillRoundRect(leftX, eyeY - 4, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY - 4, w, h, radius, SSD1306_WHITE);
+      float mouthOpen = sin(min(1.0f, elapsed / 3600.0f) * PI);
+      int mrX = 4 + (int)(mouthOpen * 7.0f), mrY = 2 + (int)(mouthOpen * 9.0f);
+      display.fillEllipse(64, 51, mrX, mrY, SSD1306_WHITE);
+      if (mrX > 5 && mrY > 4) display.fillEllipse(64, 51, mrX - 2, mrY - 2, SSD1306_BLACK);
+      break;
+    }
+
+    case MOOD_GLITCH:
+      if ((now / 90) % 2 == 0) {
+        display.drawLine(24, 20, 52, 48, SSD1306_WHITE);
+        display.drawLine(52, 20, 24, 48, SSD1306_WHITE);
+        display.drawLine(76, 20, 104, 48, SSD1306_WHITE);
+        display.drawLine(104, 20, 76, 48, SSD1306_WHITE);
+      }
+      for (int i = 0; i < 5; i++) display.fillRect(random(0, 90), random(0, 62), random(15, 45), 2, SSD1306_WHITE);
+      display.setTextSize(1); display.setTextColor(SSD1306_WHITE);
+      display.setCursor(38, 2); display.print("ERR: MAC_404");
+      break;
+
+    case MOOD_STARWARS: {
+      display.drawPixel(14, 10, SSD1306_WHITE);
+      display.drawPixel(114, 14, SSD1306_WHITE);
+      display.drawPixel(22, 52, SSD1306_WHITE);
+      display.drawPixel(106, 48, SSD1306_WHITE);
+
+      display.drawLine(leftX + 2, eyeY - 6, leftX + w, eyeY - 1, SSD1306_WHITE);
+      display.drawLine(leftX + 2, eyeY - 5, leftX + w, eyeY, SSD1306_WHITE);
+      display.drawLine(rightX, eyeY - 1, rightX + w - 2, eyeY - 6, SSD1306_WHITE);
+      display.drawLine(rightX, eyeY, rightX + w - 2, eyeY - 5, SSD1306_WHITE);
+
+      display.fillRoundRect(leftX - 3, eyeY, w, h, 8, SSD1306_WHITE);
+      display.fillRoundRect(rightX + 3, eyeY, w, h, 8, SSD1306_WHITE);
+      display.fillCircle(leftX + w - 11, baseCenterY, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + 11, baseCenterY, 4, SSD1306_BLACK);
+
+      int bladeLen = min(48, (int)(elapsed / 12));
+      int flicker = ((now / 40) % 2 == 0) ? 0 : 1;
+      display.fillRect(61, 51, 7, 13, SSD1306_WHITE);
+      display.drawFastHLine(60, 51, 9, SSD1306_WHITE);
+      display.drawFastHLine(61, 55, 7, SSD1306_BLACK);
+      display.drawFastHLine(61, 59, 7, SSD1306_BLACK);
+      if (bladeLen > 0) {
+        display.fillRoundRect(63 - flicker, 50 - bladeLen, 3 + (flicker * 2), bladeLen, 1, SSD1306_WHITE);
+        display.drawPixel(60 - flicker, 49, SSD1306_WHITE);
+        display.drawPixel(68 + flicker, 47, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_VADER: {
+      display.drawCircle(64, 34, 31, SSD1306_WHITE);
+      display.fillRect(28, 48, 72, 16, SSD1306_BLACK);
+      display.drawLine(33, 34, 24, 56, SSD1306_WHITE);
+      display.drawLine(95, 34, 104, 56, SSD1306_WHITE);
+
+      display.fillTriangle(26, 26, 56, 31, 29, 46, SSD1306_WHITE);
+      display.fillTriangle(56, 31, 54, 46, 29, 46, SSD1306_WHITE);
+      display.fillTriangle(102, 26, 72, 31, 99, 46, SSD1306_WHITE);
+      display.fillTriangle(72, 31, 74, 46, 99, 46, SSD1306_WHITE);
+
+      int breath = (int)(sin(now / 340.0f) * 1.5f);
+      display.drawTriangle(52, 60 + breath, 76, 60 + breath, 64, 48 + breath, SSD1306_WHITE);
+      display.drawFastVLine(60, 53 + breath, 7, SSD1306_WHITE);
+      display.drawFastVLine(64, 49 + breath, 11, SSD1306_WHITE);
+      display.drawFastVLine(68, 53 + breath, 7, SSD1306_WHITE);
+      break;
+    }
+
+    case MOOD_INDY: {
+      display.fillRoundRect(leftX, eyeY, w, h, 8, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 4, w, h - 8, 6, SSD1306_WHITE);
+      display.fillCircle(leftX + (w / 2), baseCenterY, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2), baseCenterY + 2, 4, SSD1306_BLACK);
+      float whipPhase = (elapsed % 1600) / 1600.0f;
+      if (whipPhase < 0.65f) {
+        int endX = 10 + (int)(whipPhase * 165.0f), endY = 58 - (int)(whipPhase * 75.0f);
+        int ctrlY = 48 + (int)(sin(whipPhase * PI * 3.0f) * 12.0f);
+        display.drawLine(4, 60, 64, ctrlY, SSD1306_WHITE);
+        display.drawLine(64, ctrlY, endX, endY, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_BOULDER: {
+      display.fillRoundRect(leftX, eyeY, w, h, 10, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 10, SSD1306_WHITE);
+      if (elapsed < 3150) {
+        int bx = -24 + (int)((elapsed / 3150.0f) * 180.0f);
+        int by = 24 + (int)(fabs(sin(elapsed / 210.0f)) * 6.0f);
+        display.fillCircle(bx, by, 22, SSD1306_BLACK);
+        display.drawCircle(bx, by, 21, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_JAWS: {
+      display.fillRoundRect(leftX, eyeY, w, h, 7, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 7, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.6f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY + 2, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY + 2, 4, SSD1306_BLACK);
+      for (int wx = 0; wx < 128; wx += 8) display.drawLine(wx, 56, wx + 4, 56, SSD1306_WHITE);
+      if (elapsed < 4050) {
+        int sx = -10 + (int)((elapsed / 4050.0f) * 145.0f);
+        display.fillTriangle(sx - 6, 55, sx + 3, 55, sx + 1, 45, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_CRACKED: {
+      display.fillRoundRect(leftX, eyeY, w, h, 10, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 10, SSD1306_WHITE);
+      if (elapsed >= 900) {
+        int ix = 64, iy = 32;
+        display.fillCircle(ix, iy, 3, SSD1306_WHITE);
+        drawCrackBranch(ix, iy, 42, 22, 18, 10);
+        drawCrackBranch(ix, iy, 36, 40, 14, 54);
+        drawCrackBranch(ix, iy, 86, 20, 112, 8);
+        drawCrackBranch(ix, iy, 92, 42, 116, 56);
+      }
+      break;
+    }
+
+    case MOOD_CRT_OFF: {
+      if (elapsed < 1050) {
+        float p = elapsed / 1050.0f;
+        int crtH = max(2, (int)(42 * (1.0f - p)));
+        int crtW = 36 + (int)(p * 26);
+        display.fillRoundRect(38 - crtW / 2, 32 - crtH / 2, crtW, crtH, 2, SSD1306_WHITE);
+        display.fillRoundRect(90 - crtW / 2, 32 - crtH / 2, crtW, crtH, 2, SSD1306_WHITE);
+      } else if (elapsed < 1950) {
+        float p = (elapsed - 1050) / 900.0f;
+        int lineHalfW = max(1, (int)(62 * (1.0f - p)));
+        display.drawFastHLine(64 - lineHalfW, 32, lineHalfW * 2, SSD1306_WHITE);
+      } else if (elapsed < 3300) {
+        display.drawPixel(64, 32, SSD1306_WHITE);
+      } else {
+        float p = min(1.0f, (elapsed - 3300) / 600.0f);
+        int hOpen = max(2, (int)(42 * p));
+        display.fillRoundRect(20, 32 - hOpen / 2, 36, hOpen, 6, SSD1306_WHITE);
+        display.fillRoundRect(72, 32 - hOpen / 2, 36, hOpen, 6, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_STRANGER: {
+      int activeBulb = (elapsed / 360) % 7;
+      for (int x = 0; x < 127; x++) {
+        int y1 = 6 + (int)(sin(x / 18.0f) * 3.0f);
+        int y2 = 6 + (int)(sin((x + 1) / 18.0f) * 3.0f);
+        display.drawLine(x, y1, x + 1, y2, SSD1306_WHITE);
+      }
+      for (int b = 0; b < 7; b++) {
+        int bx = 10 + b * 18;
+        int by = 6 + (int)(sin(bx / 18.0f) * 3.0f);
+        display.fillRect(bx - 1, by, 3, 3, SSD1306_WHITE);
+        if (b == activeBulb) {
+          display.fillCircle(bx, by + 6, 4, SSD1306_WHITE);
+          display.drawPixel(bx - 6, by + 6, SSD1306_WHITE);
+          display.drawPixel(bx + 6, by + 6, SSD1306_WHITE);
+        } else {
+          display.drawCircle(bx, by + 5, 2, SSD1306_WHITE);
+        }
+      }
+
+      int riftPulse = (int)(sin(now / 180.0f) * 2.0f);
+      display.drawLine(64, 24 - riftPulse, 61, 34, SSD1306_WHITE);
+      display.drawLine(61, 34, 66, 43, SSD1306_WHITE);
+      display.drawLine(66, 43, 63, 52 + riftPulse, SSD1306_WHITE);
+
+      display.fillRoundRect(leftX, eyeY + 5, w, h - 2, 8, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 5, w, h - 2, 8, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.55f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY + 3, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY + 3, 4, SSD1306_BLACK);
+      for (int i = 0; i < 10; i++) {
+        display.fillCircle((int)sporeX[i], (int)sporeY[i], (i % 3 == 0) ? 1 : 0, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    case MOOD_ELEVEN: {
+      display.drawLine(leftX + 2, eyeY - 4, leftX + w, eyeY, SSD1306_WHITE);
+      display.drawLine(rightX, eyeY, rightX + w - 2, eyeY - 4, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY, w, h, 7, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, 7, SSD1306_WHITE);
+      display.fillCircle(leftX + (w / 2), baseCenterY, 5, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2), baseCenterY, 5, SSD1306_BLACK);
+
+      int waveR = (now / 45) % 18;
+      display.drawCircle(12, 32, waveR, SSD1306_WHITE);
+      display.drawCircle(116, 32, waveR, SSD1306_WHITE);
+
+      int floatOff = (int)(sin(now / 150.0f) * 3.0f);
+      display.fillRect(8, 14 + floatOff, 3, 3, SSD1306_WHITE);
+      display.fillRect(117, 46 - floatOff, 3, 2, SSD1306_WHITE);
+      display.fillCircle(64, 10 - floatOff, 2, SSD1306_WHITE);
+
+      int dropLen = min(11, (int)(elapsed / 320));
+      display.drawFastVLine(63, 47, dropLen, SSD1306_WHITE);
+      display.drawFastVLine(64, 49, max(0, dropLen - 2), SSD1306_WHITE);
+      break;
+    }
+
+    case MOOD_HAPPY_MAC: {
+      display.drawRoundRect(34, 4, 60, 56, 6, SSD1306_WHITE);
+      display.drawRoundRect(35, 5, 58, 54, 5, SSD1306_WHITE);
+      display.drawRoundRect(41, 10, 46, 34, 3, SSD1306_WHITE);
+      display.fillRect(52, 17, 3, 5, SSD1306_WHITE);
+      display.fillRect(73, 17, 3, 5, SSD1306_WHITE);
+      display.drawFastVLine(64, 18, 11, SSD1306_WHITE);
+      display.drawFastHLine(61, 29, 5, SSD1306_WHITE);
+      display.drawFastHLine(54, 36, 20, SSD1306_WHITE);
+      display.drawPixel(53, 35, SSD1306_WHITE);
+      display.drawPixel(74, 35, SSD1306_WHITE);
+      display.drawFastHLine(64, 50, 22, SSD1306_WHITE);
+      display.drawFastHLine(72, 51, 6, SSD1306_WHITE);
+      display.drawRect(42, 49, 4, 4, SSD1306_WHITE);
+      break;
+    }
+
+    case MOOD_SAD_MAC: {
+      display.drawRoundRect(36, 2, 56, 48, 6, SSD1306_WHITE);
+      display.drawRoundRect(42, 7, 44, 30, 3, SSD1306_WHITE);
+      display.drawLine(51, 13, 57, 19, SSD1306_WHITE);
+      display.drawLine(57, 13, 51, 19, SSD1306_WHITE);
+      display.drawLine(71, 13, 77, 19, SSD1306_WHITE);
+      display.drawLine(77, 13, 71, 19, SSD1306_WHITE);
+      display.drawFastHLine(54, 29, 20, SSD1306_WHITE);
+      display.drawPixel(53, 30, SSD1306_WHITE);
+      display.drawPixel(74, 30, SSD1306_WHITE);
+      display.drawFastHLine(64, 42, 20, SSD1306_WHITE);
+      display.setTextSize(1); display.setTextColor(SSD1306_WHITE);
+      display.setCursor(46, 54); display.print("0F0003");
+      break;
+    }
+
+    case MOOD_BOMB: {
+      if (elapsed < 2350) {
+        display.fillCircle(58, 39, 16, SSD1306_WHITE);
+        display.drawCircle(53, 34, 5, SSD1306_BLACK);
+        display.fillRect(54, 19, 8, 5, SSD1306_WHITE);
+        int fuseEnd = 78 - (elapsed / 180);
+        display.drawLine(58, 19, 66, 12, SSD1306_WHITE);
+        display.drawLine(66, 12, max(67, fuseEnd), 14, SSD1306_WHITE);
+        int sx = max(67, fuseEnd);
+        display.drawLine(sx - 3, 11, sx + 3, 17, SSD1306_WHITE);
+        display.drawLine(sx - 3, 17, sx + 3, 11, SSD1306_WHITE);
+      } else if (elapsed < 2750) {
+        int r = (elapsed - 2350) / 8;
+        for (int a = 0; a < 12; a++) {
+          float ang = a * (PI / 6.0f);
+          display.drawLine(64, 32, 64 + cos(ang) * r, 32 + sin(ang) * r, SSD1306_WHITE);
+        }
+      } else {
+        display.drawRect(14, 18, 100, 28, SSD1306_WHITE);
+        display.setTextSize(1); display.setTextColor(SSD1306_WHITE);
+        display.setCursor(28, 28); display.print("SYSTEM ERROR");
+      }
+      break;
+    }
+
+    // --- REAZIONI METEO SUGLI OCCHI DEL PET (2 VARIANTI PER CONDIZIONE) ---
+    case MOOD_WEATHER_REACT: {
+      bool daytime = isWeatherDaytime();
+      int radius = min(10, h / 2);
+      int px = (int)round(lookX * 0.55f);
+      int py = (int)round(lookY * 0.55f);
+
+      display.fillRoundRect(leftX, eyeY, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, radius, SSD1306_WHITE);
+      if (lidClose < 0.45f) {
+        display.fillCircle(leftX + (w / 2) + px, baseCenterY + py, 5, SSD1306_BLACK);
+        display.fillCircle(rightX + (w / 2) + px, baseCenterY + py, 5, SSD1306_BLACK);
+      }
+
+      if (weatherCode == 800 && daytime) {
+        display.fillCircle(116, 10, 6, SSD1306_WHITE);
+        float rot = now / 500.0f;
+        for (int i = 0; i < 8; i++) {
+          float a = rot + i * (PI / 4.0f);
+          display.drawLine(116 + cos(a) * 8, 10 + sin(a) * 8, 116 + cos(a) * 11, 10 + sin(a) * 11, SSD1306_WHITE);
+        }
+        if (weatherVariant == 0) {
+          if (elapsed >= 1200) {
+            int gy = (int)round(glassesY);
+            display.fillRect(14, gy - 2, 100, 22, SSD1306_BLACK);
+            display.fillRect(10, gy + 2, 108, 4, SSD1306_WHITE);
+            display.drawRect(18, gy, 40, 18, SSD1306_WHITE);
+            display.drawRect(70, gy, 40, 18, SSD1306_WHITE);
+            display.drawLine(23, gy + 14, 33, gy + 4, SSD1306_WHITE);
+            display.drawLine(75, gy + 14, 85, gy + 4, SSD1306_WHITE);
+          }
+        } else {
+          int sweatY = 18 + ((now / 70) % 24);
+          display.fillCircle(14, sweatY, 2, SSD1306_WHITE);
+          display.drawPixel(14, sweatY - 3, SSD1306_WHITE);
+        }
+      } else if (weatherCode == 800 && !daytime) {
+        display.fillCircle(112, 12, 8, SSD1306_WHITE);
+        display.fillCircle(116, 10, 7, SSD1306_BLACK);
+        if (weatherVariant == 0) {
+          if ((now / 300) % 2 == 0) {
+            display.drawFastHLine(12, 10, 5, SSD1306_WHITE); display.drawFastVLine(14, 8, 5, SSD1306_WHITE);
+          } else {
+            display.drawFastHLine(62, 8, 5, SSD1306_WHITE); display.drawFastVLine(64, 6, 5, SSD1306_WHITE);
+          }
+        } else {
+          int shoot = (now / 40) % 110;
+          int sx = 120 - shoot;
+          int sy = 4 + (shoot / 8);
+          display.fillCircle(sx, sy, 1, SSD1306_WHITE);
+          display.drawLine(sx, sy, sx + 12, sy - 2, SSD1306_WHITE);
+        }
+      } else if (weatherCode >= 300 && weatherCode < 600) {
+        if (weatherVariant == 0) {
+          display.fillCircle(64, 22, 42, SSD1306_WHITE);
+          display.fillRect(20, 17, 88, 47, SSD1306_BLACK);
+          display.fillRoundRect(leftX, eyeY + 5, w, h - 4, radius, SSD1306_WHITE);
+          display.fillRoundRect(rightX, eyeY + 5, w, h - 4, radius, SSD1306_WHITE);
+          display.fillCircle(leftX + (w / 2) + px, baseCenterY + 3 + py, 5, SSD1306_BLACK);
+          display.fillCircle(rightX + (w / 2) + px, baseCenterY + 3 + py, 5, SSD1306_BLACK);
+          display.drawFastVLine(64, 17, 36, SSD1306_WHITE);
+          display.drawFastHLine(60, 53, 5, SSD1306_WHITE);
+          display.drawFastVLine(60, 50, 4, SSD1306_WHITE);
+        } else {
+          float wiperAng = -0.8f + sin(now / 320.0f) * 0.8f;
+          int wx = 64 + (int)(sin(wiperAng) * 52.0f);
+          int wy = 62 - (int)(cos(wiperAng) * 52.0f);
+          display.drawLine(64, 62, wx, wy, SSD1306_BLACK);
+          display.drawLine(65, 62, wx + 1, wy, SSD1306_WHITE);
+        }
+        for (int i = 0; i < 12; i++) {
+          int dx = (int)weatherDropX[i], dy = (int)weatherDropY[i];
+          display.drawLine(dx, dy, dx - 2, dy + 4, SSD1306_WHITE);
+        }
+      } else if (weatherCode >= 200 && weatherCode < 300) {
+        drawCloudShape(24, 7);
+        drawCloudShape(104, 7);
+        for (int i = 0; i < 12; i++) {
+          int dx = (int)weatherDropX[i], dy = (int)weatherDropY[i];
+          display.drawLine(dx, dy, dx - 2, dy + 4, SSD1306_WHITE);
+        }
+        if ((now % 900) < 220) {
+          display.drawLine(64, 4, 58, 28, SSD1306_WHITE);
+          display.drawLine(58, 28, 68, 28, SSD1306_WHITE);
+          display.drawLine(68, 28, 61, 56, SSD1306_WHITE);
+          if (weatherVariant == 1) display.invertDisplay(true);
+        } else {
+          display.invertDisplay(false);
+        }
+      } else if (weatherCode >= 600 && weatherCode < 700) {
+        for (int i = 0; i < 12; i++) {
+          int sx = (int)weatherDropX[i], sy = (int)weatherDropY[i];
+          display.fillCircle(sx, sy, 1, SSD1306_WHITE);
+        }
+        if (weatherVariant == 1) {
+          display.fillCircle(64, 54, 6, SSD1306_WHITE);
+          display.fillCircle(64, 45, 4, SSD1306_WHITE);
+          display.drawPixel(63, 44, SSD1306_BLACK);
+          display.drawPixel(65, 44, SSD1306_BLACK);
+        }
+      } else {
+        int shift = (int)(sin(now / 600.0f) * 14.0f);
+        drawCloudShape(34 + shift, 8);
+        drawCloudShape(94 - shift, 8);
+        if ((weatherCode >= 700 && weatherCode < 800) || weatherVariant == 1) {
+          display.drawFastHLine(10 + shift, 30, 108, SSD1306_BLACK);
+          display.drawFastHLine(16 - shift, 40, 96, SSD1306_BLACK);
+        }
+      }
+      break;
+    }
+
+    // --- FINESTRA METEO MAC OS CON ANIMAZIONI PERSONALIZZATE ---
+    case MOOD_WEATHER: {
+      display.invertDisplay(false);
+      int winShakeX = (weatherValid && weatherCode >= 200 && weatherCode < 300 && (now % 1100) < 180) ? random(-1, 2) : 0;
+
+      display.drawRect(winShakeX, 0, 128, 64, SSD1306_WHITE);
+      display.fillRect(winShakeX, 0, 128, 12, SSD1306_WHITE);
+      display.fillRect(3 + winShakeX, 3, 6, 6, SSD1306_BLACK);
+
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+      String cityUpper = String(savedCity);
+      cityUpper.toUpperCase();
+      display.setCursor(14 + winShakeX, 2);
+      display.print(cityUpper);
+
+      display.setTextColor(SSD1306_WHITE);
+
+      if (!weatherValid) {
+        display.setCursor(14, 24);
+        display.print(WiFi.status() == WL_CONNECTED ? weatherDesc : "WIFI OFFLINE");
+        display.setCursor(14, 38);
+        display.print("AP: MacPlus-Pet");
+      } else {
+        display.drawRect(4 + winShakeX, 15, 40, 36, SSD1306_WHITE);
+        drawCustomWeatherScene(24 + winShakeX, 33, weatherCode, isWeatherDaytime(), weatherVariant, now);
+
+        display.setTextSize(2);
+        display.setCursor(49 + winShakeX, 17);
+        display.print(String(weatherTemp, 1));
+        display.setTextSize(1);
+        display.print("C");
+
+        display.setCursor(49 + winShakeX, 36);
+        display.print(weatherDesc);
+        display.setCursor(49 + winShakeX, 48);
+        display.print("UMID: " + String(weatherHum) + "%");
+      }
+
+      struct tm timeinfo;
+      if (getFastLocalTime(timeinfo)) {
+        char timeBuf[6];
+        strftime(timeBuf, sizeof(timeBuf), "%H:%M", &timeinfo);
+        display.setTextSize(1);
+        display.setCursor(9 + winShakeX, 53);
+        display.print(timeBuf);
+      }
+      break;
+    }
+
+    // --- OCCHI SORPRESI (sveglia, doppio colpetto, gag) ---
+    case MOOD_SURPRISED: {
+      int radius = min(12, h / 2);
+      // Sopracciglia alte inarcate
+      display.drawFastHLine(leftX + 6, max(1, eyeY - 7), w - 12, SSD1306_WHITE);
+      display.drawFastHLine(leftX + 4, max(2, eyeY - 6), w - 8, SSD1306_WHITE);
+      display.drawFastHLine(rightX + 6, max(1, eyeY - 7), w - 12, SSD1306_WHITE);
+      display.drawFastHLine(rightX + 4, max(2, eyeY - 6), w - 8, SSD1306_WHITE);
+      // Occhi spalancati
+      display.fillRoundRect(leftX, eyeY, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, radius, SSD1306_WHITE);
+      // Pupille piccolissime da spavento/stupore
+      display.fillCircle(leftX + (w / 2), baseCenterY, 3, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2), baseCenterY, 3, SSD1306_BLACK);
+      display.drawPixel(leftX + (w / 2) - 1, baseCenterY - 1, SSD1306_WHITE);
+      display.drawPixel(rightX + (w / 2) - 1, baseCenterY - 1, SSD1306_WHITE);
+      // Linee di stupore negli angoli durante il primo istante
+      if (elapsed < 750) {
+        display.drawLine(3, 8, 12, 14, SSD1306_WHITE);
+        display.drawLine(124, 8, 115, 14, SSD1306_WHITE);
+        display.drawLine(3, 24, 10, 26, SSD1306_WHITE);
+        display.drawLine(124, 24, 117, 26, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    // --- OCCHI ASSONNATI CON ZZZ ---
+    case MOOD_SLEEPY: {
+      int radius = min(8, h / 2);
+      display.fillRoundRect(leftX, eyeY + 3, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 3, w, h, radius, SSD1306_WHITE);
+      // Palpebre pesanti inclinate
+      display.fillRect(leftX - 1, eyeY, w + 2, 5, SSD1306_BLACK);
+      display.fillRect(rightX - 1, eyeY, w + 2, 5, SSD1306_BLACK);
+      display.drawFastHLine(leftX + 1, eyeY + 5, w - 2, SSD1306_WHITE);
+      display.drawFastHLine(rightX + 1, eyeY + 5, w - 2, SSD1306_WHITE);
+      if (h > 8) {
+        display.fillCircle(leftX + (w / 2), baseCenterY + 3, 4, SSD1306_BLACK);
+        display.fillCircle(rightX + (w / 2), baseCenterY + 3, 4, SSD1306_BLACK);
+      }
+      // Zzz fluttuanti in alto a destra
+      int zOff = (now / 90) % 16;
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(108 + (int)(sin(now / 350.0f) * 2.0f), 18 - zOff);
+      display.print("z");
+      display.setCursor(116, 12 - ((zOff + 8) % 16));
+      display.print("Z");
+      break;
+    }
+
+    // --- SONNO PROFONDO NOTTURNO (occhi chiusi rilassati + respiro + Zzz) ---
+    case MOOD_ASLEEP: {
+      int breathY = (int)round(lookY);
+      // Archi chiusi verso il basso (palpebre addormentate U  U)
+      display.fillCircle(38, 34 + breathY, 15, SSD1306_WHITE);
+      display.fillCircle(38, 28 + breathY, 15, SSD1306_BLACK);
+      display.fillCircle(90, 34 + breathY, 15, SSD1306_WHITE);
+      display.fillCircle(90, 28 + breathY, 15, SSD1306_BLACK);
+
+      // Piccola falce di luna in alto a sinistra
+      display.fillCircle(12, 11, 6, SSD1306_WHITE);
+      display.fillCircle(15, 9, 5, SSD1306_BLACK);
+
+      // Tre Zzz che salgono dolcemente
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      int z1 = (now / 110) % 24;
+      int z2 = ((now / 110) + 12) % 24;
+      display.setCursor(106 + (int)(sin(now / 420.0f) * 3.0f), 28 - z1);
+      display.print("z");
+      display.setCursor(115 - (int)(sin(now / 420.0f) * 2.0f), 26 - z2);
+      display.print("Z");
+      break;
+    }
+
+    // --- OROLOGIO CLASSIC MAC OS (Triplo tap) ---
+    case MOOD_CLOCK: {
+      drawMacWindowFrame("OROLOGIO");
+      struct tm ti;
+      if (!getFastLocalTime(ti)) {
+        display.setTextSize(1);
+        display.setCursor(18, 28);
+        display.print("ATTESA ORA NTP");
+        display.setCursor(22, 42);
+        display.print(WiFi.status() == WL_CONNECTED ? "SYNC IN CORSO..." : "WIFI OFFLINE");
+      } else {
+        static const char* giorniIT[] = {"DOM", "LUN", "MAR", "MER", "GIO", "VEN", "SAB"};
+        static const char* mesiIT[]   = {"GEN", "FEB", "MAR", "APR", "MAG", "GIU",
+                                         "LUG", "AGO", "SET", "OTT", "NOV", "DIC"};
+        char hhBuf[3], mmBuf[3];
+        snprintf(hhBuf, sizeof(hhBuf), "%02d", ti.tm_hour);
+        snprintf(mmBuf, sizeof(mmBuf), "%02d", ti.tm_min);
+
+        display.setTextSize(3);
+        display.setCursor(19, 17);
+        display.print(hhBuf);
+        display.print(((now / 500) % 2 == 0) ? ":" : " ");
+        display.print(mmBuf);
+
+        // Data in italiano + stato Pomodoro o temperatura
+        display.setTextSize(1);
+        char dateBuf[16];
+        snprintf(dateBuf, sizeof(dateBuf), "%s %02d %s",
+                 giorniIT[ti.tm_wday % 7], ti.tm_mday, mesiIT[ti.tm_mon % 12]);
+        display.setCursor(8, 44);
+        display.print(dateBuf);
+
+        if (weatherValid) {
+          display.setCursor(82, 44);
+          display.print(String(weatherTemp, 1) + "C");
+        }
+        // Alterna in basso IP locale, stato Sveglia (se attiva) e hint Pomodoro
+        display.setCursor(8, 54);
+        int rotSlot = (alarmEnabled || alarmSnoozeActive) ? ((now / 2200) % 3) : ((now / 2500) % 2);
+        if (rotSlot == 0 && WiFi.status() == WL_CONNECTED) {
+          display.print(WiFi.localIP().toString());
+        } else if (rotSlot == 2 && (alarmEnabled || alarmSnoozeActive)) {
+          if (alarmSnoozeActive) {
+            display.print("SNOOZE 5m ATTIVO");
+          } else {
+            display.print("SVEGLIA ");
+            display.print(formatHHMM(alarmTimeMin));
+          }
+        } else {
+          display.print(pomodoroActive ? "2xTAP: STOP POMO" : "2xTAP: POMODORO");
+        }
+      }
+      break;
+    }
+
+    // --- TIMER POMODORO STILE MAC OS (25m / 5m) ---
+    case MOOD_POMODORO: {
+      drawMacWindowFrame(pomodoroBreak ? "PAUSA!" : "POMODORO");
+      unsigned long remMs = 0;
+      if (pomodoroActive && (long)(pomodoroEndTime - now) > 0) {
+        remMs = pomodoroEndTime - now;
+      }
+      unsigned long remSec = remMs / 1000UL;
+      int mins = remSec / 60;
+      int secs = remSec % 60;
+      char timerBuf[8];
+      snprintf(timerBuf, sizeof(timerBuf), "%02d:%02d", mins, secs);
+
+      // Piccola icona pomodoro a sinistra
+      display.fillCircle(20, 33, 9, SSD1306_WHITE);
+      display.fillCircle(20, 33, 6, SSD1306_BLACK);
+      display.fillCircle(20, 33, 3, SSD1306_WHITE);
+      display.drawLine(20, 23, 20, 19, SSD1306_WHITE);
+      display.drawLine(17, 22, 23, 22, SSD1306_WHITE);
+
+      display.setTextSize(2);
+      display.setCursor(38, 24);
+      display.print(timerBuf);
+
+      // Barra di avanzamento Classic Mac OS
+      unsigned long totalDur = pomodoroBreak ? POMODORO_BREAK_MS : POMODORO_WORK_MS;
+      float pct = 1.0f - ((float)remMs / (float)totalDur);
+      pct = constrain(pct, 0.0f, 1.0f);
+      display.drawRect(10, 48, 108, 9, SSD1306_WHITE);
+      int fillW = (int)(pct * 104.0f);
+      if (fillW > 0) display.fillRect(12, 50, fillW, 5, SSD1306_WHITE);
+      break;
+    }
+
+    // --- EASTER EGG FESTIVITÀ (via data NTP) ---
+    case MOOD_HOLIDAY: {
+      uint8_t hol = getActiveHoliday();
+      if (hol == 1) {
+        // 1 Gennaio: Fuochi d'artificio + BUON ANNO!
+        int r1 = (now / 35) % 18;
+        int r2 = ((now / 35) + 9) % 18;
+        for (int a = 0; a < 8; a++) {
+          float ang = a * (PI / 4.0f);
+          display.drawLine(28, 22, 28 + cos(ang) * r1, 22 + sin(ang) * r1, SSD1306_WHITE);
+          display.drawLine(100, 20, 100 + cos(ang) * r2, 20 + sin(ang) * r2, SSD1306_WHITE);
+        }
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(34, 48);
+        display.print("BUON ANNO!");
+      } else if (hol == 2) {
+        // 24 Gennaio: Compleanno Macintosh 1984!
+        display.drawRoundRect(42, 6, 44, 40, 5, SSD1306_WHITE);
+        display.drawRoundRect(47, 11, 34, 22, 2, SSD1306_WHITE);
+        display.fillRect(55, 16, 2, 4, SSD1306_WHITE);
+        display.fillRect(71, 16, 2, 4, SSD1306_WHITE);
+        display.drawFastHLine(57, 26, 14, SSD1306_WHITE);
+        // Candeline animate sopra il Mac
+        int flame = ((now / 120) % 2 == 0) ? 1 : 0;
+        display.drawFastVLine(56, 2, 4, SSD1306_WHITE);
+        display.drawPixel(56, 1 - flame, SSD1306_WHITE);
+        display.drawFastVLine(72, 2, 4, SSD1306_WHITE);
+        display.drawPixel(72, 1 + flame, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setCursor(28, 52);
+        display.print("HAPPY MAC 1984");
+      } else if (hol == 3) {
+        // 14 Febbraio: San Valentino (occhi a cuore + cuori che cadono)
+        float pulse = sin((now % 650) / 650.0f * PI);
+        int r = 13 + (int)(pulse * 3.0f);
+        drawHeart(38, 34, r);
+        drawHeart(90, 34, r);
+        for (int i = 0; i < 6; i++) {
+          drawHeart((int)weatherDropX[i], (int)weatherDropY[i], 3);
+        }
+      } else if (hol == 4) {
+        // 31 Ottobre: Halloween (zucca + pipistrello)
+        display.drawCircle(64, 38, 20, SSD1306_WHITE);
+        display.fillRect(62, 13, 5, 6, SSD1306_WHITE);
+        display.fillTriangle(51, 33, 59, 33, 55, 26, SSD1306_WHITE);
+        display.fillTriangle(69, 33, 77, 33, 73, 26, SSD1306_WHITE);
+        display.drawLine(51, 44, 57, 49, SSD1306_WHITE);
+        display.drawLine(57, 49, 64, 44, SSD1306_WHITE);
+        display.drawLine(64, 44, 71, 49, SSD1306_WHITE);
+        display.drawLine(71, 49, 77, 44, SSD1306_WHITE);
+        int batX = (now / 25) % 128;
+        int wing = ((now / 90) % 2 == 0) ? -4 : 4;
+        display.drawLine(batX - 6, 10 + wing, batX, 10, SSD1306_WHITE);
+        display.drawLine(batX, 10, batX + 6, 10 + wing, SSD1306_WHITE);
+      } else {
+        // 24-26 Dicembre: Natale (cappello di Babbo Natale + neve)
+        display.fillRoundRect(leftX, eyeY + 6, w, h - 6, 8, SSD1306_WHITE);
+        display.fillRoundRect(rightX, eyeY + 6, w, h - 6, 8, SSD1306_WHITE);
+        display.fillCircle(leftX + (w / 2), baseCenterY + 3, 5, SSD1306_BLACK);
+        display.fillCircle(rightX + (w / 2), baseCenterY + 3, 5, SSD1306_BLACK);
+        // Cappello natalizio sopra la testa
+        display.fillTriangle(42, 16, 86, 16, 68, 2, SSD1306_WHITE);
+        display.fillRoundRect(38, 14, 52, 5, 2, SSD1306_WHITE);
+        display.fillCircle(72, 4, 3, SSD1306_WHITE);
+        for (int i = 0; i < 12; i++) {
+          display.fillCircle((int)weatherDropX[i], (int)weatherDropY[i], 1, SSD1306_WHITE);
+        }
+      }
+      break;
+    }
+
+    // --- EMO MUSICA / DJ CON CUFFIE, BEAT & EQUALIZZATORE LIVE ---
+    case MOOD_MUSIC: {
+      int beat = jukeboxPlaying ? (int)((audioVizLevel * 5) / 100) : (int)(fabs(sin(now / 180.0f)) * 4.0f);
+      // Archetto cuffie stile EMO ben visibile in alto + padiglioni laterali
+      display.drawCircle(64, 56 - beat / 2, 54, SSD1306_WHITE);
+      display.drawCircle(64, 57 - beat / 2, 54, SSD1306_WHITE);
+      display.fillRect(0, 30, 128, 34, SSD1306_BLACK);
+      display.fillRoundRect(9, 25 - beat / 2, 9, 24, 3, SSD1306_WHITE);
+      display.fillRoundRect(110, 25 - beat / 2, 9, 24, 3, SSD1306_WHITE);
+      // Occhi felici che rimbalzano a ritmo
+      int cxL = 42 + (int)(lookX * 0.4f);
+      int cxR = 86 + (int)(lookX * 0.4f);
+      int cy = 36 - beat;
+      display.fillCircle(cxL, cy, 13, SSD1306_WHITE);
+      display.fillCircle(cxL, cy + 7, 12, SSD1306_BLACK);
+      display.fillCircle(cxR, cy, 13, SSD1306_WHITE);
+      display.fillCircle(cxR, cy + 7, 12, SSD1306_BLACK);
+      // Note musicali fluttuanti + barra Now Playing (iPhone/Android AMS o Jukebox!) + equalizzatore reale!
+      int nOff = (now / 55) % 16;
+      drawMusicNote(22, 22 - nOff);
+      drawMusicNote(101, 24 - ((nOff + 8) % 16));
+      if (jukeboxPlaying) {
+        // Equalizzatore live 7 barre guidato dall'ampiezza reale del segnale I2S!
+        for (int b = 0; b < 7; b++) {
+          int barH = 2 + (audioVizBands[b] * 9) / 100;
+          display.fillRect(36 + b * 8, 50 - barH, 5, barH, SSD1306_WHITE);
+        }
+        // Titolo brano Jukebox in basso
+        const char *jbName = jukeboxTracks[jukeboxCurrentId].title;
+        display.fillRect(4, 53, 120, 9, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_BLACK);
+        int tx = max(6, (128 - (int)strlen(jbName) * 6) / 2);
+        display.setCursor(tx, 54);
+        display.print(jbName);
+      } else if (amsPlaying && amsNowPlayingDisp[0] != '\0') {
+        // Barra Now Playing scorrevole pulita in basso (rispetta il margine 4px del guscio 3D)
+        display.fillRect(4, 52, 120, 10, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_BLACK);
+        display.setTextWrap(false);
+        int tLen = strlen(amsNowPlayingDisp);
+        int textW = tLen * 6;
+        int innerW = 114;
+        int sx;
+        if (textW <= innerW) {
+          sx = 7 + (innerW - textW) / 2;
+        } else {
+          int maxS = textW - innerW + 10;
+          unsigned long scrollMs = (unsigned long)(maxS * 38UL);
+          unsigned long cyc = 900UL + scrollMs + 700UL;
+          unsigned long tc = now % cyc;
+          int sh = 0;
+          if (tc > 900UL) sh = (tc < 900UL + scrollMs) ? (int)(((tc - 900UL) * (unsigned long)maxS) / scrollMs) : maxS;
+          sx = 7 - sh;
+        }
+        display.setCursor(sx, 53);
+        display.print(amsNowPlayingDisp);
+        display.setTextWrap(true);
+        display.fillRect(0, 51, 4, 12, SSD1306_BLACK);
+        display.fillRect(124, 51, 4, 12, SSD1306_BLACK);
+      } else {
+        for (int b = 0; b < 7; b++) {
+          int barH = (audioVizLevel > 5) ? (2 + (audioVizBands[b] * 10) / 100) : (3 + ((now / 90 + b * 3) % 9));
+          display.fillRect(36 + b * 8, 63 - barH, 5, barH, SSD1306_WHITE);
+        }
+      }
+      break;
+    }
+
+    // --- EMO GAMING (Occhi concentrati + mini arcade) ---
+    case MOOD_GAMING: {
+      int radius = min(8, h / 2);
+      // Sopracciglia da concentrazione
+      display.drawLine(leftX + 2, eyeY - 4, leftX + w - 2, eyeY - 1, SSD1306_WHITE);
+      display.drawLine(rightX + 2, eyeY - 1, rightX + w - 2, eyeY - 4, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY - 2, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY - 2, w, h, radius, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.5f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY - 2, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY - 2, 4, SSD1306_BLACK);
+      // Mini controller pixel in basso + LED/spari animati
+      display.drawRoundRect(34, 48, 60, 14, 5, SSD1306_WHITE);
+      // Croce direzionale a sinistra
+      display.drawFastHLine(41, 55, 7, SSD1306_WHITE);
+      display.drawFastVLine(44, 52, 7, SSD1306_WHITE);
+      // Pulsanti A/B che lampeggiano a destra
+      bool pressA = ((now / 130) % 2 == 0);
+      if (pressA) display.fillCircle(78, 56, 2, SSD1306_WHITE);
+      else        display.drawCircle(78, 56, 2, SSD1306_WHITE);
+      if (!pressA) display.fillCircle(85, 53, 2, SSD1306_WHITE);
+      else         display.drawCircle(85, 53, 2, SSD1306_WHITE);
+      break;
+    }
+
+    // --- EMO MAGIA (Cilindro + Scintille + Sorpresa!) ---
+    case MOOD_MAGIC: {
+      // Cilindro da mago centrato in basso
+      display.fillRect(42, 44, 44, 4, SSD1306_WHITE);
+      display.fillRect(49, 26, 30, 18, SSD1306_WHITE);
+      display.fillRect(49, 39, 30, 3, SSD1306_BLACK);
+      if (elapsed < 1800) {
+        // Fase 1: bacchetta & scintille che girano intorno al cilindro
+        int sp = (now / 80) % 4;
+        drawStar(28, 22 + (sp % 2) * 4, 6, 2, now / 200.0f);
+        drawStar(100, 24 - (sp % 2) * 4, 6, 2, -now / 200.0f);
+        display.drawLine(82, 34, 114, 12, SSD1306_WHITE);
+        display.drawLine(83, 34, 115, 12, SSD1306_WHITE);
+      } else {
+        // Fase 2: spunta un cuore/coniglietto magico dal cilindro + stelle!
+        float pop = min(1.0f, (elapsed - 1800) / 550.0f);
+        int py = 26 - (int)(pop * 14.0f);
+        // Orecchie da coniglio + faccina che spunta
+        display.fillRoundRect(56, py - 4, 5, 12, 2, SSD1306_WHITE);
+        display.fillRoundRect(67, py - 4, 5, 12, 2, SSD1306_WHITE);
+        display.fillCircle(64, py + 11, 8, SSD1306_WHITE);
+        display.drawPixel(61, py + 10, SSD1306_BLACK);
+        display.drawPixel(67, py + 10, SSD1306_BLACK);
+        drawStar(24, 18, 7, 3, now / 220.0f);
+        drawStar(104, 18, 7, 3, -now / 220.0f);
+        drawHeart(64, 54, 4);
+      }
+      break;
+    }
+
+    // --- EMO CAFFE' (Mattina) / SNACK BISCOTTO (Giorno) ---
+    case MOOD_EAT: {
+      struct tm ti;
+      bool isMorning = (!getFastLocalTime(ti) || ti.tm_hour < 12);
+      // Occhi felici in alto
+      display.fillCircle(42, 22, 12, SSD1306_WHITE);
+      display.fillCircle(42, 27, 11, SSD1306_BLACK);
+      display.fillCircle(86, 22, 12, SSD1306_WHITE);
+      display.fillCircle(86, 27, 11, SSD1306_BLACK);
+      if (isMorning) {
+        // Tazzina di caffè fumante
+        display.fillRoundRect(50, 42, 26, 17, 4, SSD1306_WHITE);
+        display.drawCircle(78, 49, 5, SSD1306_WHITE);
+        display.drawFastHLine(44, 60, 40, SSD1306_WHITE);
+        // Vapore che sale ondeggiando
+        int st = (now / 120) % 8;
+        int w1 = (int)(sin(now / 220.0f) * 2.0f);
+        display.drawLine(56 + w1, 39 - st / 2, 56 - w1, 32 - st / 2, SSD1306_WHITE);
+        display.drawLine(63 - w1, 38 - st / 2, 63 + w1, 31 - st / 2, SSD1306_WHITE);
+        display.drawLine(70 + w1, 39 - st / 2, 70 - w1, 32 - st / 2, SSD1306_WHITE);
+      } else {
+        // Biscotto pixel che viene sgranocchiato in 3 morsi!
+        int bites = min(3, (int)(elapsed / 1200));
+        display.fillCircle(64, 48, 12, SSD1306_WHITE);
+        display.drawPixel(60, 45, SSD1306_BLACK);
+        display.drawPixel(67, 49, SSD1306_BLACK);
+        display.drawPixel(62, 53, SSD1306_BLACK);
+        if (bites >= 1) display.fillCircle(74, 43, 6, SSD1306_BLACK);
+        if (bites >= 2) display.fillCircle(72, 52, 7, SSD1306_BLACK);
+        if (bites >= 3) display.fillCircle(58, 44, 7, SSD1306_BLACK);
+        // Briciole che saltano durante la masticazione
+        if ((now / 150) % 2 == 0) {
+          display.drawPixel(80, 42, SSD1306_WHITE);
+          display.drawPixel(48, 46, SSD1306_WHITE);
+        }
+      }
+      break;
+    }
+
+    // --- EMO ARRABBIATO / OFFESO ---
+    case MOOD_ANGRY: {
+      display.fillRoundRect(leftX, eyeY + 4, w, h, 5, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 4, w, h, 5, SSD1306_WHITE);
+      // Taglio obliquo a V per sopracciglia furiose
+      display.fillTriangle(leftX - 2, eyeY, leftX + w + 2, eyeY, leftX + w + 2, eyeY + 15, SSD1306_BLACK);
+      display.fillTriangle(rightX - 2, eyeY, rightX + w + 2, eyeY, rightX - 2, eyeY + 15, SSD1306_BLACK);
+      display.drawLine(leftX, eyeY + 1, leftX + w, eyeY + 14, SSD1306_WHITE);
+      display.drawLine(rightX + w, eyeY + 1, rightX, eyeY + 14, SSD1306_WHITE);
+      // Sbuffi di vapore laterali animati
+      int puff = (now / 80) % 10;
+      display.drawCircle(12 - puff / 2, 22 - puff, 3, SSD1306_WHITE);
+      display.drawCircle(116 + puff / 2, 22 - puff, 3, SSD1306_WHITE);
+      break;
+    }
+
+    // --- EMO TIMIDO / IMBARAZZATO ---
+    case MOOD_SHY: {
+      int radius = min(10, h / 2);
+      display.fillRoundRect(leftX, eyeY, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY, w, h, radius, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.6f);
+      int py = (int)round(lookY * 0.6f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY + py, 5, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY + py, 5, SSD1306_BLACK);
+      display.fillCircle(leftX + (w / 2) + px - 2, baseCenterY + py - 2, 2, SSD1306_WHITE);
+      display.fillCircle(rightX + (w / 2) + px - 2, baseCenterY + py - 2, 2, SSD1306_WHITE);
+      // Guancette arrossite tratteggiate /// sotto gli occhi
+      for (int i = 0; i < 3; i++) {
+        display.drawLine(14 + i * 5, 58, 17 + i * 5, 53, SSD1306_WHITE);
+        display.drawLine(100 + i * 5, 58, 103 + i * 5, 53, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    // --- EMO ANNOIATO ---
+    case MOOD_BORED: {
+      int radius = min(8, h / 2);
+      display.fillRoundRect(leftX, eyeY + 4, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 4, w, h, radius, SSD1306_WHITE);
+      // Palpebre perfettamente piatte
+      display.fillRect(leftX - 2, eyeY, w + 4, 8, SSD1306_BLACK);
+      display.fillRect(rightX - 2, eyeY, w + 4, 8, SSD1306_BLACK);
+      display.drawFastHLine(leftX, eyeY + 8, w, SSD1306_WHITE);
+      display.drawFastHLine(rightX, eyeY + 8, w, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.55f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY + 5, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY + 5, 4, SSD1306_BLACK);
+      // Nuvoletta di sospiro che esce piano in basso
+      int sOff = (now / 100) % 18;
+      display.drawCircle(64 + sOff, 56 - sOff / 3, 2 + (sOff / 8), SSD1306_WHITE);
+      break;
+    }
+
+    // --- EMO RAFFREDDATO (Cura con carezza lunga o da Web!) ---
+    case MOOD_SICK: {
+      int radius = min(8, h / 2);
+      // Occhi stanchi con sopracciglia tristi verso l'esterno
+      display.drawLine(leftX, eyeY + 2, leftX + w, eyeY - 4, SSD1306_WHITE);
+      display.drawLine(rightX, eyeY - 4, rightX + w, eyeY + 2, SSD1306_WHITE);
+      display.fillRoundRect(leftX, eyeY + 4, w, h, radius, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 4, w, h, radius, SSD1306_WHITE);
+      display.fillCircle(leftX + (w / 2), baseCenterY + 4, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2), baseCenterY + 4, 4, SSD1306_BLACK);
+      // Termometro animato a destra dello schermo
+      display.drawRoundRect(114, 10, 8, 36, 3, SSD1306_WHITE);
+      display.fillCircle(118, 48, 5, SSD1306_WHITE);
+      int fever = 10 + (int)(fabs(sin(now / 350.0f)) * 18.0f);
+      display.fillRect(116, 44 - fever, 4, fever, SSD1306_WHITE);
+      // Scritta discreta in basso
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(22, 55);
+      display.print("ETCIU! COCCOLAMI");
+      break;
+    }
+
+    // --- MINI-GIOCO EMO: SASSO / CARTA / FORBICE ---
+    case MOOD_RPS: {
+      drawMacWindowFrame("MORRA CINESE");
+      if (elapsed < 1650) {
+        int count = 3 - (int)(elapsed / 550);
+        display.setTextSize(3);
+        display.setCursor(56, 25);
+        display.print(count);
+      } else {
+        display.setTextSize(1);
+        if (rpsChoice == 0) {
+          // SASSO (Pugno chiuso pixel)
+          display.fillRoundRect(46, 20, 36, 28, 10, SSD1306_WHITE);
+          display.drawFastVLine(56, 20, 12, SSD1306_BLACK);
+          display.drawFastVLine(64, 20, 12, SSD1306_BLACK);
+          display.drawFastVLine(72, 20, 12, SSD1306_BLACK);
+          display.setCursor(49, 52);
+          display.print("SASSO!");
+        } else if (rpsChoice == 1) {
+          // CARTA (Foglio con piega)
+          display.fillRect(48, 17, 32, 32, SSD1306_WHITE);
+          display.fillTriangle(72, 17, 80, 17, 80, 25, SSD1306_BLACK);
+          display.drawFastHLine(52, 26, 18, SSD1306_BLACK);
+          display.drawFastHLine(52, 32, 22, SSD1306_BLACK);
+          display.drawFastHLine(52, 38, 22, SSD1306_BLACK);
+          display.setCursor(49, 52);
+          display.print("CARTA!");
+        } else {
+          // FORBICE (Due lame a V + anelli)
+          display.drawLine(46, 20, 74, 42, SSD1306_WHITE);
+          display.drawLine(47, 20, 75, 42, SSD1306_WHITE);
+          display.drawLine(82, 20, 54, 42, SSD1306_WHITE);
+          display.drawLine(81, 20, 53, 42, SSD1306_WHITE);
+          display.drawCircle(52, 44, 5, SSD1306_WHITE);
+          display.drawCircle(76, 44, 5, SSD1306_WHITE);
+          display.setCursor(43, 52);
+          display.print("FORBICE!");
+        }
+      }
+      break;
+    }
+
+    // --- MINI-GIOCO EMO: LANCIO DADO 1..6 (ANCHE SFIDA 2X MACNET!) ---
+    case MOOD_DICE: {
+      drawMacWindowFrame(diceBattleActive ? "SFIDA DADI 2X" : "LANCIO DADO");
+      uint8_t showVal = (elapsed < 1350) ? (uint8_t)(((now / 70) % 6) + 1) : diceValue;
+      int bounce = (elapsed < 1350) ? (int)(sin(now / 50.0f) * 3.0f) : 0;
+      int dSize = diceBattleActive ? 34 : 40;
+      int dx = (128 - dSize) / 2 + bounce;
+      int dy = (diceBattleActive ? 16 : 18) - abs(bounce);
+      display.drawRoundRect(dx, dy, dSize, dSize, 6, SSD1306_WHITE);
+      display.drawRoundRect(dx + 1, dy + 1, dSize - 2, dSize - 2, 5, SSD1306_WHITE);
+      // Coordinate puntini (pips) 3x3 dentro il dado
+      int pOff = diceBattleActive ? 9 : 11;
+      int pMid = dSize / 2;
+      int lx = dx + pOff, cx = dx + pMid, rx = dx + dSize - pOff;
+      int ty = dy + pOff, my = dy + pMid, by = dy + dSize - pOff;
+      int pRad = diceBattleActive ? 2 : 3;
+      if (showVal == 1 || showVal == 3 || showVal == 5) display.fillCircle(cx, my, pRad, SSD1306_WHITE);
+      if (showVal >= 2) { display.fillCircle(lx, ty, pRad, SSD1306_WHITE); display.fillCircle(rx, by, pRad, SSD1306_WHITE); }
+      if (showVal >= 4) { display.fillCircle(rx, ty, pRad, SSD1306_WHITE); display.fillCircle(lx, by, pRad, SSD1306_WHITE); }
+      if (showVal == 6) { display.fillCircle(lx, my, pRad, SSD1306_WHITE); display.fillCircle(rx, my, pRad, SSD1306_WHITE); }
+      if (diceBattleActive && elapsed >= 1350 && dicePeerValue > 0) {
+        char sc[22];
+        snprintf(sc, sizeof(sc), "TU:%u  VS  AMICO:%d", (unsigned)diceValue, (int)dicePeerValue);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(10, 53);
+        display.print(sc);
+      }
+      break;
+    }
+
+    // --- SCHIANTO CARTOON AD ALTO IMPATTO SULLA CORNICE (FLASH + ONDE D'URTO + STELLE + SPLAT) ---
+    case MOOD_SLAM: {
+      // Flash negativo secco di 75 ms esattamente all'istante dell'impatto (85..160 ms)
+      display.invertDisplay(elapsed >= 85 && elapsed < 160);
+
+      // Posizioni di partenza (centro) e di schianto contro la cornice (con margine 4px per il guscio 3D)
+      float xL0 = 38, yL0 = 32, wL0 = 36, hL0 = 42;
+      float xR0 = 90, yR0 = 32, wR0 = 36, hR0 = 42;
+      float xL1 = 38, yL1 = 32, wL1 = 36, hL1 = 42;
+      float xR1 = 90, yR1 = 32, wR1 = 36, hR1 = 42;
+
+      if (slamDir == 1) {
+        // SCHIANTO A DESTRA: entrambi gli occhi schiacciati sul lato destro (visibili dentro il bezel)
+        xR1 = 114; yR1 = 30; wR1 = 18; hR1 = 52;
+        xL1 = 87;  yL1 = 30; wL1 = 26; hL1 = 44;
+      } else if (slamDir == 2) {
+        // SCHIANTO A SINISTRA: entrambi gli occhi schiacciati sul lato sinistro
+        xL1 = 14;  yL1 = 30; wL1 = 18; hL1 = 52;
+        xR1 = 41;  yR1 = 30; wR1 = 26; hR1 = 44;
+      } else if (slamDir == 3) {
+        // SCHIANTO IN ALTO: schiacciati piatti sul tetto (y=4..19)
+        xL1 = 37; yL1 = 11; wL1 = 48; hL1 = 14;
+        xR1 = 91; yR1 = 11; wR1 = 48; hR1 = 14;
+      } else {
+        // SCHIANTO IN BASSO: schiacciati piatti sul fondo (y=45..60)
+        xL1 = 37; yL1 = 52; wL1 = 48; hL1 = 14;
+        xR1 = 91; yR1 = 52; wR1 = 48; hR1 = 14;
+      }
+
+      float cxL, cyL, wL, hL, cxR, cyR, wR, hR;
+      int shakeX = 0, shakeY = 0;
+
+      if (elapsed < 85) {
+        // FASE 1 (0..85 ms): Volo istantaneo verso la cornice con lunghe scie di velocità
+        float p = elapsed / 85.0f;
+        float e = p * p;
+        cxL = xL0 + (xL1 - xL0) * e; cyL = yL0 + (yL1 - yL0) * e;
+        cxR = xR0 + (xR1 - xR0) * e; cyR = yR0 + (yR1 - yR0) * e;
+        if (slamDir == 1 || slamDir == 2) {
+          wL = wR = 42; hL = hR = 26;
+          int sxStart = (slamDir == 1) ? 4 : 76;
+          for (int i = 0; i < 5; i++) {
+            display.drawFastHLine(sxStart + (i % 2) * 8, 10 + i * 11, 38, SSD1306_WHITE);
+          }
+        } else {
+          wL = wR = 26; hL = hR = 44;
+          int syStart = (slamDir == 4) ? 4 : 34;
+          for (int i = 0; i < 5; i++) {
+            display.drawFastVLine(16 + i * 24, syStart + (i % 2) * 4, 24, SSD1306_WHITE);
+          }
+        }
+      } else if (elapsed < 1200) {
+        // FASE 2 (85..1200 ms = 1,12s): SCHIANTO EVIDENTE + ONDE D'URTO + STELLE + SCIVOLATA!
+        float splatP = (elapsed - 85) / 1115.0f;
+        if (elapsed < 310) {
+          shakeX = random(-3, 4);
+          shakeY = random(-3, 4);
+        }
+        float slideP = max(0.0f, (splatP - 0.20f) / 0.80f);
+        float slideY = (slamDir == 1 || slamDir == 2) ? (slideP * 7.0f) : ((slamDir == 3) ? (slideP * 4.0f) : 0.0f);
+        cxL = xL1 + shakeX; cyL = yL1 + slideY + shakeY; wL = wL1; hL = hL1;
+        cxR = xR1 + shakeX; cyR = yR1 + slideY + shakeY; wR = wR1; hR = hR1;
+
+        // 1) Onda d'urto circolare che si espande nello spazio NERO davanti all'impatto (85..545 ms)
+        if (elapsed < 545) {
+          int waveR = 14 + (int)(((elapsed - 85) / 460.0f) * 65.0f);
+          if (slamDir == 1)      { display.drawCircle(124, 32, waveR, SSD1306_WHITE); display.drawCircle(124, 32, max(2, waveR - 7), SSD1306_WHITE); }
+          else if (slamDir == 2) { display.drawCircle(4,   32, waveR, SSD1306_WHITE); display.drawCircle(4,   32, max(2, waveR - 7), SSD1306_WHITE); }
+          else if (slamDir == 3) { display.drawCircle(64,  4,  waveR, SSD1306_WHITE); display.drawCircle(64,  4,  max(2, waveR - 7), SSD1306_WHITE); }
+          else                   { display.drawCircle(64,  60, waveR, SSD1306_WHITE); display.drawCircle(64,  60, max(2, waveR - 7), SSD1306_WHITE); }
+        }
+
+        // 2) Stelline cartoon che schizzano fuori nello spazio nero libero!
+        float starT = min(1.0f, (elapsed - 85) / 800.0f);
+        float rot = now / 180.0f;
+        if (slamDir == 1) {
+          drawStar(64 - (int)(starT * 42), 14 + (int)(sin(starT * PI) * 8), 6, 2, rot);
+          drawStar(58 - (int)(starT * 34), 48 - (int)(sin(starT * PI) * 8), 5, 2, -rot);
+          drawCrackBranch(124, 32, 70, 22, 42, 12);
+          drawCrackBranch(124, 32, 68, 42, 46, 54);
+        } else if (slamDir == 2) {
+          drawStar(64 + (int)(starT * 42), 14 + (int)(sin(starT * PI) * 8), 6, 2, rot);
+          drawStar(70 + (int)(starT * 34), 48 - (int)(sin(starT * PI) * 8), 5, 2, -rot);
+          drawCrackBranch(4, 32, 58, 22, 86, 12);
+          drawCrackBranch(4, 32, 60, 42, 82, 54);
+        } else if (slamDir == 3) {
+          drawStar(28, 26 + (int)(starT * 24), 6, 2, rot);
+          drawStar(100, 26 + (int)(starT * 24), 6, 2, -rot);
+          drawCrackBranch(64, 18, 48, 36, 36, 52);
+          drawCrackBranch(64, 18, 80, 36, 92, 52);
+        } else {
+          drawStar(28, 38 - (int)(starT * 24), 6, 2, rot);
+          drawStar(100, 38 - (int)(starT * 24), 6, 2, -rot);
+          drawCrackBranch(64, 46, 48, 28, 36, 12);
+          drawCrackBranch(64, 46, 80, 28, 92, 12);
+        }
+
+        // 3) Linea luminosa sulla cornice colpita
+        if (slamDir == 1)      display.fillRect(124, 2, 3, 60, SSD1306_WHITE);
+        else if (slamDir == 2) display.fillRect(1, 2, 3, 60, SSD1306_WHITE);
+        else if (slamDir == 3) display.fillRect(2, 1, 124, 3, SSD1306_WHITE);
+        else                   display.fillRect(2, 60, 124, 3, SSD1306_WHITE);
+      } else {
+        // FASE 3 (1200..1950 ms): Distacco elastico dalla cornice + rimbalzo gelatinoso al centro!
+        float p = min(1.0f, (elapsed - 1200) / 750.0f);
+        float elastic = 1.0f - exp(-4.2f * p) * cos(p * 2.5f * PI);
+        float startYOffset = (slamDir == 1 || slamDir == 2) ? 7.0f : ((slamDir == 3) ? 4.0f : 0.0f);
+        cxL = xL1 + (xL0 - xL1) * elastic; cyL = (yL1 + startYOffset) + (yL0 - (yL1 + startYOffset)) * elastic;
+        wL  = wL1 + (wL0 - wL1) * elastic; hL  = hL1 + (hL0 - hL1) * elastic;
+        cxR = xR1 + (xR0 - xR1) * elastic; cyR = (yR1 + startYOffset) + (yR0 - (yR1 + startYOffset)) * elastic;
+        wR  = wR1 + (wR0 - wR1) * elastic; hR  = hR1 + (hR0 - hR1) * elastic;
+      }
+
+      int iwL = max(8, (int)round(wL)), ihL = max(8, (int)round(hL));
+      int iwR = max(8, (int)round(wR)), ihR = max(8, (int)round(hR));
+      int rxL = constrain((int)round(cxL) - iwL / 2, 3, 124 - iwL);
+      int ryL = constrain((int)round(cyL) - ihL / 2, 3, 60 - ihL);
+      int rxR = constrain((int)round(cxR) - iwR / 2, 3, 124 - iwR);
+      int ryR = constrain((int)round(cyR) - ihR / 2, 3, 60 - ihR);
+
+      // Bordo nero di stacco per far risaltare entrambi gli occhi anche quando si accalcano!
+      display.fillRoundRect(rxL - 2, ryL - 2, iwL + 4, ihL + 4, min(10, min(iwL, ihL) / 2), SSD1306_BLACK);
+      display.fillRoundRect(rxL, ryL, iwL, ihL, min(8, min(iwL, ihL) / 2), SSD1306_WHITE);
+      display.fillRoundRect(rxR - 2, ryR - 2, iwR + 4, ihR + 4, min(10, min(iwR, ihR) / 2), SSD1306_BLACK);
+      display.fillRoundRect(rxR, ryR, iwR, ihR, min(8, min(iwR, ihR) / 2), SSD1306_WHITE);
+
+      int midLx = rxL + iwL / 2, midLy = ryL + ihL / 2;
+      int midRx = rxR + iwR / 2, midRy = ryR + ihR / 2;
+
+      if (elapsed < 85) {
+        // Pupille terrorizzate durante il volo
+        display.fillCircle(midLx, midLy, 3, SSD1306_BLACK);
+        display.fillCircle(midRx, midRy, 3, SSD1306_BLACK);
+      } else if (elapsed < 1200) {
+        // Grosse > < spesse 2 px ben visibili dentro gli occhi spiaccicati!
+        for (int t = 0; t <= 1; t++) {
+          display.drawLine(midLx - 4, midLy - 4 + t, midLx + 3, midLy + t, SSD1306_BLACK);
+          display.drawLine(midLx - 4, midLy + 4 + t, midLx + 3, midLy + t, SSD1306_BLACK);
+          display.drawLine(midRx + 4, midRy - 4 + t, midRx - 3, midRy + t, SSD1306_BLACK);
+          display.drawLine(midRx + 4, midRy + 4 + t, midRx - 3, midRy + t, SSD1306_BLACK);
+        }
+      } else {
+        // Pupille stordite che guardano verso la parete colpita
+        int px = (slamDir == 1) ? 4 : ((slamDir == 2) ? -4 : 0);
+        int py = (slamDir == 3) ? -4 : ((slamDir == 4) ? 4 : 0);
+        display.fillCircle(midLx + px, midLy + py, 4, SSD1306_BLACK);
+        display.fillCircle(midRx + px, midRy + py, 4, SSD1306_BLACK);
+      }
+      break;
+    }
+
+    // --- FINESTRA NOTIFICA IPHONE BLUETOOTH (APPLE ANCS) — TESTO GRANDE SIZE 2 SCORREVOLE ---
+    case MOOD_NOTIFY: {
+      // Cornice rientrata di 3 px per non essere mai coperta dal guscio 3D MacPlus
+      display.drawRect(3, 3, 122, 58, SSD1306_WHITE);
+      // Barra titolo compatta in alto (y=4..14) invertita bianco su nero
+      display.fillRect(4, 4, 120, 11, SSD1306_WHITE);
+
+      // Mini-icona animata 8x8 a sinistra dentro la barra titolo (x=6..14, y=5..13)
+      int bounce = ((now / 260) % 2 == 0) ? 0 : 1;
+      if (notifyIcon == NICON_CALL) {
+        // Cornetta che vibra
+        int vib = ((now / 70) % 2 == 0) ? -1 : 1;
+        display.fillRect(7 + vib, 6, 3, 3, SSD1306_BLACK);
+        display.fillRect(11 + vib, 10, 3, 3, SSD1306_BLACK);
+        display.drawLine(8 + vib, 8, 12 + vib, 11, SSD1306_BLACK);
+      } else if (notifyIcon == NICON_MSG) {
+        // Fumetto messaggio
+        display.fillRoundRect(6, 5 + bounce, 9, 7, 2, SSD1306_BLACK);
+        display.fillTriangle(7, 11 + bounce, 10, 11 + bounce, 6, 13 + bounce, SSD1306_BLACK);
+      } else if (notifyIcon == NICON_MAIL) {
+        // Busta email
+        display.drawRect(6, 6, 9, 7, SSD1306_BLACK);
+        display.drawLine(6, 6, 10, 10, SSD1306_BLACK);
+        display.drawLine(14, 6, 10, 10, SSD1306_BLACK);
+      } else if (notifyIcon == NICON_CAL) {
+        // Mini calendario
+        display.drawRect(6, 6, 9, 7, SSD1306_BLACK);
+        display.fillRect(6, 6, 9, 2, SSD1306_BLACK);
+        display.drawPixel(9, 10, SSD1306_BLACK);
+        display.drawPixel(12, 10, SSD1306_BLACK);
+      } else if (notifyIcon == NICON_HOME) {
+        // Casetta Bentornato!
+        display.fillTriangle(10, 5, 6, 9, 14, 9, SSD1306_BLACK);
+        display.fillRect(7, 9, 7, 4, SSD1306_BLACK);
+      } else if (notifyIcon == NICON_ALARM) {
+        // Sveglia / Timer animata che vibra!
+        int vib = ((now / 65) % 2 == 0) ? -1 : 1;
+        display.drawCircle(10 + vib, 9, 3, SSD1306_BLACK);
+        display.drawPixel(7 + vib, 6, SSD1306_BLACK);
+        display.drawPixel(13 + vib, 6, SSD1306_BLACK);
+        display.drawLine(10 + vib, 9, 10 + vib, 7, SSD1306_BLACK);
+        display.drawLine(10 + vib, 9, 12 + vib, 9, SSD1306_BLACK);
+      } else if (notifyIcon == NICON_VIP) {
+        // Cuoricino pulsante per contatti VIP!
+        int rH = ((now / 250) % 2 == 0) ? 2 : 1;
+        display.fillCircle(8, 8, rH, SSD1306_BLACK);
+        display.fillCircle(12, 8, rH, SSD1306_BLACK);
+        display.fillTriangle(6, 9, 14, 9, 10, 13, SSD1306_BLACK);
+      } else {
+        // Campanella generica
+        display.fillCircle(10, 8, 3, SSD1306_BLACK);
+        display.fillRect(7, 8, 7, 3, SSD1306_BLACK);
+        display.fillRect(9 + bounce, 12, 2, 1, SSD1306_BLACK);
+      }
+
+      // Titolo (mittente / app) in nero su barra bianca (size 1, max 16 char)
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+      display.setCursor(18, 6);
+      display.print(notifyTitle);
+
+      // Messaggio principale GRANDE (size 2 = 12x16 px!) centrato o scorrevole fluido
+      display.setTextSize(2);
+      display.setTextColor(SSD1306_WHITE);
+      display.setTextWrap(false);
+      int msgLen = strlen(notifyMsg);
+      int textW = msgLen * 12;
+      const int innerLeft = 7;
+      const int innerW = 114;
+      int drawX;
+      if (textW <= innerW) {
+        drawX = innerLeft + (innerW - textW) / 2;
+      } else {
+        int maxShift = textW - innerW + 12;
+        unsigned long scrollMs = (unsigned long)(maxShift * 24UL); // ~42 px/s ben leggibile
+        unsigned long cycleMs = 1100UL + scrollMs + 850UL;
+        unsigned long tCyc = elapsed % cycleMs;
+        int shift = 0;
+        if (tCyc > 1100UL) {
+          if (tCyc < 1100UL + scrollMs) {
+            shift = (int)(((tCyc - 1100UL) * (unsigned long)maxShift) / scrollMs);
+          } else {
+            shift = maxShift;
+          }
+        }
+        drawX = innerLeft - shift;
+      }
+      display.setCursor(drawX, 25);
+      display.print(notifyMsg);
+      display.setTextWrap(true);
+
+      // Maschere laterali pulite per non sporcare mai la cornice durante lo scorrimento
+      display.fillRect(0, 16, 6, 36, SSD1306_BLACK);
+      display.fillRect(122, 16, 6, 36, SSD1306_BLACK);
+      display.drawFastVLine(3, 15, 45, SSD1306_WHITE);
+      display.drawFastVLine(124, 15, 45, SSD1306_WHITE);
+
+      // Barra inferiore: su Chiamata mostra hint azioni (1x:NO HOLD:SI), altrimenti countdown!
+      if (notifyIcon == NICON_CALL && notifyAncsCat == 1) {
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(14, 51);
+        display.print("1x:NO   HOLD:SI");
+      } else {
+        float remFrac = 1.0f - min(1.0f, (float)elapsed / (float)max(1000UL, stateDuration));
+        int barW = (int)(remFrac * 112.0f);
+        display.drawRect(7, 52, 114, 5, SSD1306_WHITE);
+        if (barW > 0) display.fillRect(8, 53, barW, 3, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    // --- SOLLEVATO DA TERRA: 3 FASI (0-2,5s Sorpreso -> 2,5-5,0s Si altera -> >5,0s FURIBONDO!) ---
+    case MOOD_PICKED_UP: {
+      if (pickupStage == 0) {
+        // FASE 1: Sorpreso / spaesato ("Ehi, dove mi porti?")
+        int exL = leftX;
+        int exR = rightX;
+        int ey  = 16;
+        int ew  = 36;
+        int eh  = 36;
+        // Sopracciglia alte stupite
+        display.drawFastHLine(exL + 5, 10, ew - 10, SSD1306_WHITE);
+        display.drawFastHLine(exR + 5, 10, ew - 10, SSD1306_WHITE);
+        // Occhi grandi che guardano in basso verso la scrivania
+        display.fillRoundRect(exL, ey, ew, eh, 10, SSD1306_WHITE);
+        display.fillRoundRect(exR, ey, ew, eh, 10, SSD1306_WHITE);
+        int px = constrain((int)round(lookX * 0.55f), -6, 6);
+        int py = constrain((int)round(lookY * 0.65f), -3, 7);
+        display.fillCircle(exL + (ew / 2) + px, ey + (eh / 2) + py, 5, SSD1306_BLACK);
+        display.fillCircle(exR + (ew / 2) + px, ey + (eh / 2) + py, 5, SSD1306_BLACK);
+        display.drawPixel(exL + (ew / 2) + px - 2, ey + (eh / 2) + py - 2, SSD1306_WHITE);
+        display.drawPixel(exR + (ew / 2) + px - 2, ey + (eh / 2) + py - 2, SSD1306_WHITE);
+        // Piccolo "?" curioso che ondeggia in alto
+        int qBob = (int)(sin(now / 180.0f) * 2.0f);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(116, 8 + qBob);
+        display.print("?");
+      } else if (pickupStage == 1) {
+        // FASE 2: Inizia ad alterarsi ("Ok basta, mettimi giù...")
+        int jx = ((now / 120) % 2 == 0) ? 0 : random(-1, 2);
+        int exL = leftX + jx;
+        int exR = rightX + jx;
+        int ey  = 16;
+        int ew  = 35;
+        int eh  = 28;
+        display.fillRoundRect(exL, ey, ew, eh, 6, SSD1306_WHITE);
+        display.fillRoundRect(exR, ey, ew, eh, 6, SSD1306_WHITE);
+        // Sopracciglia aggrottate moderate
+        display.fillTriangle(exL - 2, ey - 2, exL + ew + 2, ey - 2, exL + ew + 2, ey + 10, SSD1306_BLACK);
+        display.fillTriangle(exR - 2, ey - 2, exR + ew + 2, ey - 2, exR - 2, ey + 10, SSD1306_BLACK);
+        display.drawLine(exL, ey, exL + ew, ey + 9, SSD1306_WHITE);
+        display.drawLine(exR + ew, ey, exR, ey + 9, SSD1306_WHITE);
+        int px = constrain((int)round(lookX * 0.45f), -5, 5);
+        display.fillCircle(exL + (ew / 2) + px, ey + 16, 4, SSD1306_BLACK);
+        display.fillCircle(exR + (ew / 2) + px, ey + 16, 4, SSD1306_BLACK);
+        // Bocca imbronciata/borbottante
+        int mw = ((now / 140) % 2 == 0) ? 18 : 24;
+        display.fillRoundRect(64 - mw / 2, 51, mw, 4, 2, SSD1306_WHITE);
+        // Primo sbuffo di vapore
+        int puff = (now / 95) % 8;
+        display.drawCircle(116 + puff / 2, 24 - puff, 2, SSD1306_WHITE);
+      } else {
+        // FASE 3: FURIBONDO! ("METTIMI GIÙÙÙ!! #!@*")
+        int jx = random(-2, 3);
+        int jy = random(-2, 3);
+        int exL = leftX + jx;
+        int exR = rightX + jx;
+        int ey  = 14 + jy;
+        int ew  = 34;
+        int eh  = 24;
+
+        // Occhi furibondi tremolanti con taglio a V profondo
+        display.fillRoundRect(exL, ey, ew, eh, 5, SSD1306_WHITE);
+        display.fillRoundRect(exR, ey, ew, eh, 5, SSD1306_WHITE);
+        display.fillTriangle(exL - 2, ey - 2, exL + ew + 2, ey - 2, exL + ew + 2, ey + 15, SSD1306_BLACK);
+        display.fillTriangle(exR - 2, ey - 2, exR + ew + 2, ey - 2, exR - 2, ey + 15, SSD1306_BLACK);
+        // Sopracciglia spesse furiose
+        display.drawLine(exL, ey, exL + ew, ey + 13, SSD1306_WHITE);
+        display.drawLine(exL, ey + 1, exL + ew, ey + 14, SSD1306_WHITE);
+        display.drawLine(exR + ew, ey, exR, ey + 13, SSD1306_WHITE);
+        display.drawLine(exR + ew, ey + 1, exR, ey + 14, SSD1306_WHITE);
+        // Pupille nervose che scattano da un lato all'altro
+        int px = constrain((int)round(lookX * 0.45f), -5, 5);
+        display.fillCircle(exL + (ew / 2) + px, ey + 16, 4, SSD1306_BLACK);
+        display.fillCircle(exR + (ew / 2) + px, ey + 16, 4, SSD1306_BLACK);
+
+        // Bocca urlante animata in basso che si apre/chiude a ritmo di litigio!
+        int mouthOpen = 4 + (int)((now / 75) % 4) * 3; // 4, 7, 10, 13 px
+        int my = 51 - mouthOpen / 2;
+        display.fillRoundRect(46 + jx / 2, my, 36, mouthOpen, 3, SSD1306_WHITE);
+        if (mouthOpen >= 7) {
+          display.fillRoundRect(49 + jx / 2, my + 2, 30, mouthOpen - 4, 2, SSD1306_BLACK);
+          for (int tx = 52; tx <= 74; tx += 6) {
+            display.drawFastVLine(tx + jx / 2, my + 2, 2, SSD1306_WHITE);
+          }
+        }
+
+        // Simboli fumetto di rabbia (! # *) e sbuffi di vapore ai lati!
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        int symPhase = (now / 140) % 3;
+        const char* sL = (symPhase == 0) ? "!" : ((symPhase == 1) ? "#" : "*");
+        const char* sR = (symPhase == 0) ? "#" : ((symPhase == 1) ? "!" : "@");
+        int puff = (now / 70) % 10;
+        display.setCursor(6, 12 - (puff / 2));
+        display.print(sL);
+        display.setCursor(116, 12 - ((puff + 5) % 10) / 2);
+        display.print(sR);
+        display.drawCircle(10 - puff / 2, 36 - puff, 2, SSD1306_WHITE);
+        display.drawCircle(118 + puff / 2, 36 - puff, 2, SSD1306_WHITE);
+      }
+      break;
+    }
+
+    // --- BUSSA SULLO SCHERMO ("TOC-TOC-TOC! EHI, CI SEI?!") ---
+    case MOOD_KNOCK: {
+      // Controlla se siamo nell'istante di uno dei 3 colpi (620 / 1220 / 1820 ms)
+      int hitAge = -1;
+      if (elapsed >= 620 && elapsed < 860)       hitAge = (int)(elapsed - 620);
+      else if (elapsed >= 1220 && elapsed < 1460) hitAge = (int)(elapsed - 1220);
+      else if (elapsed >= 1820 && elapsed < 2060) hitAge = (int)(elapsed - 1820);
+
+      int sx = (hitAge >= 0 && hitAge < 110) ? random(-2, 3) : 0;
+      int sy = (hitAge >= 0 && hitAge < 110) ? random(-2, 3) : 0;
+
+      // Occhi grandi curiosi vicini al vetro che guardano fuori verso di te!
+      int kw = (elapsed >= 2300) ? 40 : 38;
+      int kh = (elapsed >= 2300) ? 44 : 40;
+      int ky = ((elapsed >= 2300) ? 10 : 8) + sy;
+      int lx = 20 + sx;
+      int rx = 128 - 20 - kw + sx;
+      display.fillRoundRect(lx, ky, kw, kh, 10, SSD1306_WHITE);
+      display.fillRoundRect(rx, ky, kw, kh, 10, SSD1306_WHITE);
+      int px = constrain((int)round(lookX * 0.55f), -6, 6);
+      int py = (elapsed < 2300) ? 5 : 0; // Mentre bussa guarda la manina, poi guarda dritto fuori!
+      display.fillCircle(lx + kw / 2 + px, ky + kh / 2 + py, 6, SSD1306_BLACK);
+      display.fillCircle(rx + kw / 2 + px, ky + kh / 2 + py, 6, SSD1306_BLACK);
+      display.fillCircle(lx + kw / 2 + px - 2, ky + kh / 2 + py - 2, 2, SSD1306_WHITE);
+      display.fillCircle(rx + kw / 2 + px - 2, ky + kh / 2 + py - 2, 2, SSD1306_WHITE);
+
+      if (elapsed < 2300) {
+        // Pugnetto pixel che sale e bussa sul vetro al centro-basso (x=64, y=46)
+        int cycle = (int)((elapsed % 600));
+        int thrust = (cycle < 140) ? (cycle / 18) : max(0, 8 - (cycle - 140) / 35);
+        int fx = 57 + sx;
+        int fy = 45 - thrust / 2 + sy;
+        int fw = 14 + thrust / 2;
+        int fh = 13 + thrust / 3;
+        // Bordo nero di stacco + pugnetto con 3 nocche
+        display.fillRoundRect(fx - 2, fy - 2, fw + 4, fh + 4, 5, SSD1306_BLACK);
+        display.fillRoundRect(fx, fy, fw, fh, 4, SSD1306_WHITE);
+        display.drawFastVLine(fx + 4, fy + 2, 5, SSD1306_BLACK);
+        display.drawFastVLine(fx + 8, fy + 2, 5, SSD1306_BLACK);
+        display.drawFastVLine(fx + 12, fy + 2, 5, SSD1306_BLACK);
+        // Polso verso il fondo
+        display.fillRect(fx + 3, fy + fh - 1, fw - 6, 12, SSD1306_WHITE);
+
+        // Onde d'impatto concentriche + raggini sul vetro ad ogni "TOC!"
+        if (hitAge >= 0) {
+          int r1 = 8 + (hitAge / 10);
+          display.drawCircle(64, 48, r1, SSD1306_WHITE);
+          if (r1 > 13) display.drawCircle(64, 48, r1 - 6, SSD1306_WHITE);
+          if (hitAge < 150) {
+            display.drawLine(46, 42, 41, 38, SSD1306_WHITE);
+            display.drawLine(82, 42, 87, 38, SSD1306_WHITE);
+            display.drawLine(64, 34, 64, 29, SSD1306_WHITE);
+          }
+        }
+      } else {
+        // Dopo i 3 colpi sbircia fuori aspettando risposta con "?" animato!
+        int qBob = (int)(sin(now / 170.0f) * 2.0f);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(116, 8 + qBob);
+        display.print("?");
+        display.setCursor(7, 8 - qBob);
+        display.print("?");
+      }
+      break;
+    }
+
+    // --- CINEMA: RITORNO AL FUTURO (FLUSSO CANALIZZATORE -> 88 MPH -> SALTO TEMPORALE -> SCIE DI FUOCO!) ---
+    case MOOD_BTTF: {
+      // Flash temporale secco esattamente al raggiungimento degli 88 MPH (1820..1900 ms)
+      display.invertDisplay(elapsed >= 1820 && elapsed < 1900);
+
+      if (elapsed < 2250) {
+        // FASE 1 & 2: Occhi stupiti ai lati + Flusso Canalizzatore a Y al centro + Tachimetro fino a 88 MPH!
+        int jx = (elapsed >= 1600) ? random(-1, 2) : 0;
+        // Occhi ai lati che fissano il Flusso Canalizzatore centrale
+        display.fillRoundRect(6 + jx, 12, 26, 30, 7, SSD1306_WHITE);
+        display.fillRoundRect(96 + jx, 12, 26, 30, 7, SSD1306_WHITE);
+        display.fillCircle(23 + jx, 27, 4, SSD1306_BLACK);
+        display.fillCircle(105 + jx, 27, 4, SSD1306_BLACK);
+
+        // Cornice del Flusso Canalizzatore al centro (x=40..88, y=5..47)
+        display.drawRoundRect(40, 5, 48, 42, 4, SSD1306_WHITE);
+        display.drawRect(43, 8, 42, 36, SSD1306_WHITE);
+        // I 3 rami a Y che convergono al centro (64, 27)
+        display.drawLine(48, 13, 64, 27, SSD1306_WHITE);
+        display.drawLine(49, 13, 65, 27, SSD1306_WHITE);
+        display.drawLine(80, 13, 64, 27, SSD1306_WHITE);
+        display.drawLine(79, 13, 63, 27, SSD1306_WHITE);
+        display.drawFastVLine(64, 27, 14, SSD1306_WHITE);
+        display.drawFastVLine(65, 27, 14, SSD1306_WHITE);
+        // Impulsi luminosi che corrono sempre più veloci verso il centro della Y!
+        int speedDiv = (elapsed < 1000) ? 75 : 35;
+        int step = (now / speedDiv) % 4;
+        float frac = step / 3.0f;
+        int pLx = 48 + (int)(frac * 16.0f), pLy = 13 + (int)(frac * 14.0f);
+        int pRx = 80 - (int)(frac * 16.0f), pRy = 13 + (int)(frac * 14.0f);
+        int pBy = 41 - (int)(frac * 14.0f);
+        display.fillCircle(pLx, pLy, 2, SSD1306_WHITE);
+        display.fillCircle(pRx, pRy, 2, SSD1306_WHITE);
+        display.fillCircle(64, pBy, 2, SSD1306_WHITE);
+        display.fillCircle(64, 27, (elapsed >= 1700) ? 4 : 2, SSD1306_WHITE);
+
+        // Scariche elettriche dal Flusso al salto temporale (1800..2250 ms)
+        if (elapsed >= 1800) {
+          display.drawLine(40, 14, 22, 6, SSD1306_WHITE);
+          display.drawLine(22, 6, 8, 12, SSD1306_WHITE);
+          display.drawLine(88, 14, 106, 6, SSD1306_WHITE);
+          display.drawLine(106, 6, 120, 12, SSD1306_WHITE);
+          display.drawLine(40, 38, 16, 48, SSD1306_WHITE);
+          display.drawLine(88, 38, 112, 48, SSD1306_WHITE);
+        }
+
+        // Tachimetro digitale in basso: sale da 55 a 88 MPH!
+        int mph = min(88, 55 + (int)((elapsed * 34UL) / 1800UL));
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(41, 52);
+        display.print(mph);
+        display.print(" MPH!");
+      } else {
+        // FASE 3: Due iconiche scie di fuoco in prospettiva + 88 MPH / 1985 + occhi stupiti con stelle!
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(26, 3);
+        display.print("88 MPH - 1985");
+
+        // Occhi stupiti in alto ai lati
+        display.fillRoundRect(10, 15, 24, 22, 6, SSD1306_WHITE);
+        display.fillRoundRect(94, 15, 24, 22, 6, SSD1306_WHITE);
+        display.fillCircle(22 + (int)lookX / 2, 26, 4, SSD1306_BLACK);
+        display.fillCircle(106 + (int)lookX / 2, 26, 4, SSD1306_BLACK);
+
+        // Le 2 scie di fuoco in prospettiva che corrono dal basso verso l'orizzonte centrale!
+        display.drawLine(36, 63, 57, 26, SSD1306_WHITE);
+        display.drawLine(39, 63, 59, 26, SSD1306_WHITE);
+        display.drawLine(92, 63, 71, 26, SSD1306_WHITE);
+        display.drawLine(89, 63, 69, 26, SSD1306_WHITE);
+
+        // Fiamme pixel animate lungo le due scie
+        for (int i = 0; i < 6; i++) {
+          float tSeg = i / 5.0f;
+          int fxL = 38 + (int)(tSeg * 20.0f);
+          int fxR = 90 - (int)(tSeg * 20.0f);
+          int fy  = 61 - (int)(tSeg * 32.0f);
+          int flH = 4 + ((now / 70 + i * 3) % 6);
+          display.fillTriangle(fxL - 3, fy, fxL + 3, fy, fxL + ((i % 2 == 0) ? -1 : 1), fy - flH, SSD1306_WHITE);
+          display.fillTriangle(fxR - 3, fy, fxR + 3, fy, fxR + ((i % 2 == 0) ? 1 : -1), fy - flH, SSD1306_WHITE);
+        }
+        // Stelline scintillanti del salto temporale
+        if ((now / 160) % 2 == 0) {
+          drawStar(64, 20, 5, 2, now / 200.0f);
+        }
+      }
+      break;
+    }
+
+    // --- CADUTO DI LATO (DESTRA O SINISTRA ~90° — "AIUTO! RIMETTIMI DRITTO!") ---
+    case MOOD_FALLEN_SIDE: {
+      // Piccolo tremolio periodico come se provasse a rialzarsi da solo senza riuscirci!
+      bool wiggleNow = ((now % 2200) < 360);
+      int jx = wiggleNow ? random(-2, 3) : 0;
+      int jy = wiggleNow ? random(-1, 2) : 0;
+      bool rightDown = (fallenSideDir > 0); // true = lato destro appoggiato sul tavolo; false = lato sinistro
+
+      // L'occhio sul lato "a terra" è leggermente schiacciato verso il bordo; quello "in alto" guarda in su implorando aiuto!
+      int lw = rightDown ? 34 : 26;
+      int lh = rightDown ? 36 : 42;
+      int rw = rightDown ? 26 : 34;
+      int rh = rightDown ? 42 : 36;
+      int lx = (rightDown ? 22 : 12) + jx;
+      int rx = (rightDown ? 90 : 72) + jx;
+      int ly = 34 - (lh / 2) + jy;
+      int ry = 34 - (rh / 2) + jy;
+
+      display.fillRoundRect(lx, ly, lw, lh, 8, SSD1306_WHITE);
+      display.fillRoundRect(rx, ry, rw, rh, 8, SSD1306_WHITE);
+
+      // Sopracciglia tristi / supplichevoli
+      display.drawLine(lx, ly - 2, lx + lw, ly - 7, SSD1306_WHITE);
+      display.drawLine(rx, ry - 7, rx + rw, ry - 2, SSD1306_WHITE);
+
+      // Occhio inferiore strizzato ">" / "<", occhio superiore grande con pupilla che guarda verso l'alto reale!
+      if (rightDown) {
+        // Occhio sinistro (in alto): pupilla supplichevole verso sinistra (alto reale)
+        display.fillCircle(lx + 11, ly + (lh / 2) + (int)(lookY * 0.5f), 5, SSD1306_BLACK);
+        display.drawPixel(lx + 9, ly + (lh / 2) - 2, SSD1306_WHITE);
+        // Occhio destro (schiacciato sul tavolo): strizzato "<"
+        int mrx = rx + rw / 2, mry = ry + rh / 2;
+        display.drawLine(mrx + 5, mry - 5, mrx - 4, mry, SSD1306_BLACK);
+        display.drawLine(mrx + 5, mry + 5, mrx - 4, mry, SSD1306_BLACK);
+        display.drawLine(mrx + 5, mry - 4, mrx - 4, mry + 1, SSD1306_BLACK);
+        display.drawLine(mrx + 5, mry + 6, mrx - 4, mry + 1, SSD1306_BLACK);
+      } else {
+        // Occhio destro (in alto): pupilla supplichevole verso destra (alto reale)
+        display.fillCircle(rx + rw - 11, ry + (rh / 2) + (int)(lookY * 0.5f), 5, SSD1306_BLACK);
+        display.drawPixel(rx + rw - 13, ry + (rh / 2) - 2, SSD1306_WHITE);
+        // Occhio sinistro (schiacciato sul tavolo): strizzato ">"
+        int mlx = lx + lw / 2, mly = ly + lh / 2;
+        display.drawLine(mlx - 5, mly - 5, mlx + 4, mly, SSD1306_BLACK);
+        display.drawLine(mlx - 5, mly + 5, mlx + 4, mly, SSD1306_BLACK);
+        display.drawLine(mlx - 5, mly - 4, mlx + 4, mly + 1, SSD1306_BLACK);
+        display.drawLine(mlx - 5, mly + 6, mlx + 4, mly + 1, SSD1306_BLACK);
+      }
+
+      // Gocciolina di sudore animata che cade ORIZZONTALMENTE verso il lato appoggiato al tavolo (vera gravità!)
+      int dropPos = (now / 55) % 22;
+      if (rightDown) {
+        int dx = 62 + dropPos;
+        display.fillCircle(dx, 16, 2, SSD1306_WHITE);
+        display.drawPixel(dx - 3, 16, SSD1306_WHITE);
+        // Freccia animata sul lato alto che invita a rialzarlo verso sinistra!
+        if ((now / 320) % 2 == 0) {
+          display.drawLine(6, 32, 14, 26, SSD1306_WHITE);
+          display.drawLine(6, 32, 14, 38, SSD1306_WHITE);
+          display.drawFastHLine(7, 32, 10, SSD1306_WHITE);
+        }
+      } else {
+        int dx = 66 - dropPos;
+        display.fillCircle(dx, 16, 2, SSD1306_WHITE);
+        display.drawPixel(dx + 3, 16, SSD1306_WHITE);
+        // Freccia animata sul lato alto che invita a rialzarlo verso destra!
+        if ((now / 320) % 2 == 0) {
+          display.drawLine(121, 32, 113, 26, SSD1306_WHITE);
+          display.drawLine(121, 32, 113, 38, SSD1306_WHITE);
+          display.drawFastHLine(111, 32, 10, SSD1306_WHITE);
+        }
+      }
+      break;
+    }
+
+    // --- STRUMENTO MUSICALE: THEREMIN 6-DOF (INCLINA PER SUONARE!) ---
+    case MOOD_THEREMIN: {
+      // Barra superiore stile synth Classic Mac
+      display.fillRect(4, 3, 120, 10, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+      display.setCursor(8, 4);
+      display.print("THEREMIN 6D");
+      display.setCursor(86, 4);
+      display.print(thereminMuted ? "MUTO" : THEREMIN_NOTE_NAMES[constrain((int)thereminNoteIdx, 0, 9)]);
+
+      // Occhietti simpatici che seguono l'inclinazione del tono
+      int lx = 14 + (int)(lookX * 0.4f);
+      int rx = 92 + (int)(lookX * 0.4f);
+      int ey = 17 + (int)(lookY * 0.3f);
+      display.fillRoundRect(lx, ey, 22, 18, 5, SSD1306_WHITE);
+      display.fillRoundRect(rx, ey, 22, 18, 5, SSD1306_WHITE);
+      display.fillCircle(lx + 11 + (int)(lookX * 0.3f), ey + 9, 4, SSD1306_BLACK);
+      display.fillCircle(rx + 11 + (int)(lookX * 0.3f), ey + 9, 4, SSD1306_BLACK);
+
+      // Nota musicale grande al centro + oscilloscopio live!
+      drawMusicNote(60, 19 + (int)(sin(now / 140.0f) * 2.0f));
+      int amp = thereminMuted ? 0 : (3 + (audioVizLevel * 8) / 100);
+      float freqVis = 0.14f + (float)thereminNoteIdx * 0.045f;
+      int prevY = 44;
+      for (int x = 8; x <= 120; x += 2) {
+        int wy = 44 + (int)(sin((float)x * freqVis + (now / 45.0f)) * (float)amp);
+        if (x > 8) display.drawLine(x - 2, prevY, x, wy, SSD1306_WHITE);
+        prevY = wy;
+      }
+      // Indicatore posizione nota (10 tacche pentatoniche) + hint comandi
+      int dotX = 12 + (int)thereminNoteIdx * 11;
+      display.drawFastHLine(10, 54, 108, SSD1306_WHITE);
+      display.fillRect(dotX - 2, 52, 5, 5, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(16, 56);
+      display.print("1x:MUTE  2x:ESCI");
+      break;
+    }
+
+    // --- SVEGLIA CLASSIC MAC OS (1x: SNOOZE 5m | HOLD / 2x: STOP!) ---
+    case MOOD_ALARM: {
+      bool flashInv = ((now / 450) % 2 == 0);
+      drawMacWindowFrame(flashInv ? "SVEGLIA!!" : "BUONGIORNO!");
+
+      // Sveglia analogica pixel a doppia campanella a sinistra che vibra & rimbalza!
+      int jx = ((now / 55) % 2 == 0) ? -1 : 1;
+      int jy = ((now / 110) % 2 == 0) ? -1 : 0;
+      int cx = 23 + jx;
+      int cy = 33 + jy;
+      // Campanelle in alto + martelletto
+      display.fillCircle(cx - 8, cy - 10, 4, SSD1306_WHITE);
+      display.fillCircle(cx + 8, cy - 10, 4, SSD1306_WHITE);
+      display.drawFastVLine(cx, cy - 14, 4, SSD1306_WHITE);
+      // Corpo tondo sveglia + lancette
+      display.fillCircle(cx, cy, 10, SSD1306_WHITE);
+      display.fillCircle(cx, cy, 8, SSD1306_BLACK);
+      display.drawLine(cx, cy, cx, cy - 6, SSD1306_WHITE);
+      display.drawLine(cx, cy, cx + 5, cy + 2, SSD1306_WHITE);
+      // Piedini + ondine sonore che vibrano
+      display.drawLine(cx - 6, cy + 9, cx - 9, cy + 12, SSD1306_WHITE);
+      display.drawLine(cx + 6, cy + 9, cx + 9, cy + 12, SSD1306_WHITE);
+      if ((now / 140) % 2 == 0) {
+        display.drawLine(cx - 14, cy - 11, cx - 16, cy - 14, SSD1306_WHITE);
+        display.drawLine(cx + 14, cy - 11, cx + 16, cy - 14, SSD1306_WHITE);
+      }
+
+      // Ora corrente grande a destra (o orario sveglia se NTP non sync)
+      struct tm ti;
+      char tStr[8];
+      if (getFastLocalTime(ti)) {
+        snprintf(tStr, sizeof(tStr), "%02d:%02d", ti.tm_hour, ti.tm_min);
+      } else {
+        snprintf(tStr, sizeof(tStr), "%02d:%02d", alarmTimeMin / 60, alarmTimeMin % 60);
+      }
+      display.setTextSize(2);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(45, 25);
+      display.print(tStr);
+
+      // Barra inferiore con istruzioni chiarissime
+      display.fillRect(4, 51, 120, 10, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+      display.setCursor(7, 52);
+      display.print("1x:SNOOZE  HOLD:OK");
+      break;
+    }
+
+    // --- GIOCO 2X MACNET: BATTAGLIA LASER CROSS-SCREEN ---
+    case MOOD_LASER_DUEL: {
+      bool peerRight = (getEffectiveSide() == 1); // Se sono a Sinistra l'amico è a Destra!
+      int eyeShift = peerRight ? -10 : 10;         // Mi metto leggermente indietro per dare spazio al raggio!
+      int lx = 38 + eyeShift, rx = 86 + eyeShift;
+      int cy = 32;
+
+      // Flash drammatico sul colpo a segno KO!
+      display.invertDisplay(laserRole == 3 && elapsed >= 400 && elapsed < 510);
+
+      if (laserRole == 3 && elapsed >= 400) {
+        // COLPITO KO! Occhi a X tremanti + scintille di esplosione!
+        int jx = ((now / 45) % 2 == 0) ? -2 : 2;
+        int jy = ((now / 70) % 2 == 0) ? -1 : 1;
+        for (int e = 0; e < 2; e++) {
+          int ex = (e == 0 ? 40 : 88) + jx, ey = 28 + jy;
+          display.drawLine(ex - 11, ey - 11, ex + 11, ey + 11, SSD1306_WHITE);
+          display.drawLine(ex - 10, ey - 11, ex + 12, ey + 11, SSD1306_WHITE);
+          display.drawLine(ex + 11, ey - 11, ex - 11, ey + 11, SSD1306_WHITE);
+          display.drawLine(ex + 10, ey - 11, ex - 12, ey + 11, SSD1306_WHITE);
+        }
+        for (int s = 0; s < 8; s++) {
+          float ang = s * 0.785f + (now / 180.0f);
+          int rad = 16 + (int)((elapsed - 400) / 35);
+          if (rad < 38) display.fillCircle(64 + (int)(cos(ang) * rad), 28 + (int)(sin(ang) * (rad * 0.6f)), 2, SSD1306_WHITE);
+        }
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(38, 53);
+        display.print("COLPITO!!");
+      } else {
+        // Occhi agguerriti rivolti verso l'amico (sopracciglia a V)
+        int lookX = peerRight ? 6 : -6;
+        display.fillRoundRect(lx - 14 + lookX, cy - 13, 28, 26, 7, SSD1306_WHITE);
+        display.fillRoundRect(rx - 14 + lookX, cy - 13, 28, 26, 7, SSD1306_WHITE);
+        // Sopracciglia determinate
+        display.fillTriangle(lx - 15 + lookX, cy - 14, lx + 15 + lookX, cy - 14, lx + 15 + lookX, cy - 6, SSD1306_BLACK);
+        display.fillTriangle(rx - 15 + lookX, cy - 14, rx + 15 + lookX, cy - 14, rx - 15 + lookX, cy - 6, SSD1306_BLACK);
+
+        if (laserRole == 1) {
+          // Carica sfera energetica (0..500 ms) poi SPARA raggio verso il bordo dell'amico!
+          int muzzleX = peerRight ? (rx + 18) : (lx - 18);
+          if (elapsed < 500) {
+            int rOrb = 3 + (int)(elapsed / 65);
+            display.drawCircle(muzzleX, cy, rOrb, SSD1306_WHITE);
+            if ((now / 60) % 2 == 0) display.fillCircle(muzzleX, cy, max(2, rOrb - 3), SSD1306_WHITE);
+          } else {
+            float p = constrain((elapsed - 500) / 360.0f, 0.0f, 1.0f);
+            int bx = peerRight ? (muzzleX + (int)(p * (128 - muzzleX))) : (muzzleX - (int)(p * muzzleX));
+            int len = 26;
+            int x0 = peerRight ? max(muzzleX, bx - len) : max(0, bx);
+            int x1 = peerRight ? min(127, bx) : min(muzzleX, bx + len);
+            if (x1 > x0) {
+              display.fillRect(x0, cy - 4, x1 - x0, 3, SSD1306_WHITE);
+              display.fillRect(x0, cy + 2, x1 - x0, 3, SSD1306_WHITE);
+            }
+          }
+          display.setTextSize(1);
+          display.setCursor(34, 54);
+          display.print("FUOCO LASER!");
+        } else if (laserRole == 2) {
+          // Raggio in arrivo (0..420ms) -> SCUDO ENERGETICO (420..820ms) -> CONTRATTACCO (820..1200ms)!
+          int shieldX = peerRight ? (rx + 19) : (lx - 19);
+          if (elapsed < 420) {
+            float p = elapsed / 420.0f;
+            int bx = peerRight ? (127 - (int)(p * (127 - shieldX))) : (int)(p * shieldX);
+            int x0 = max(0, bx - 14), x1 = min(127, bx + 14);
+            display.fillRect(x0, cy - 3, x1 - x0, 6, SSD1306_WHITE);
+          } else if (elapsed < 820) {
+            // Scudo a semicerchio + scintille!
+            for (int dy = -20; dy <= 20; dy += 2) {
+              int curve = (dy * dy) / 55;
+              int sx = peerRight ? (shieldX + 5 - curve) : (shieldX - 5 + curve);
+              display.fillRect(sx, cy + dy, 3, 2, SSD1306_WHITE);
+            }
+            if ((now / 70) % 2 == 0) {
+              display.drawLine(shieldX, cy, shieldX + (peerRight ? 10 : -10), cy - 11, SSD1306_WHITE);
+              display.drawLine(shieldX, cy, shieldX + (peerRight ? 10 : -10), cy + 11, SSD1306_WHITE);
+            }
+            display.setTextSize(1);
+            display.setCursor(44, 54);
+            display.print("SCUDO!!");
+          } else {
+            // Contrattacco verso l'amico!
+            float p = constrain((elapsed - 820) / 340.0f, 0.0f, 1.0f);
+            int bx = peerRight ? (shieldX + (int)(p * (128 - shieldX))) : (shieldX - (int)(p * shieldX));
+            int x0 = peerRight ? max(shieldX, bx - 28) : max(0, bx);
+            int x1 = peerRight ? min(127, bx) : min(shieldX, bx + 28);
+            if (x1 > x0) {
+              display.fillRect(x0, cy - 4, x1 - x0, 3, SSD1306_WHITE);
+              display.fillRect(x0, cy + 2, x1 - x0, 3, SSD1306_WHITE);
+            }
+            display.setTextSize(1);
+            display.setCursor(26, 54);
+            display.print("CONTRATTACCO!");
+          }
+        } else if (laserRole == 3) {
+          // Raggio fatale in arrivo (0..400 ms)
+          float p = elapsed / 400.0f;
+          int bx = peerRight ? (127 - (int)(p * 64)) : (int)(p * 64);
+          display.fillRect(max(0, bx - 16), cy - 3, 32, 6, SSD1306_WHITE);
+        } else {
+          // laserRole == 4: In attesa di vedere se ha colpito o se torna indietro!
+          display.setTextSize(1);
+          display.setCursor(peerRight ? 18 : 50, 54);
+          display.print("DUELLO...");
+        }
+      }
+      break;
+    }
+
+    // --- GIOCO 2X MACNET: PATATA BOLLENTE / BOMBA CLASSIC MAC (1x TAP: LANCIA!) ---
+    case MOOD_HOT_POTATO: {
+      bool peerRight = (getEffectiveSide() == 1);
+      display.invertDisplay(bombExploded && elapsed < 220);
+
+      if (bombExploded) {
+        // ESPLOSIONE CLASSIC MAC!
+        int r = min(48, 8 + (int)(elapsed / 12));
+        display.drawCircle(64, 28, r, SSD1306_WHITE);
+        if (r > 10) display.drawCircle(64, 28, r - 6, SSD1306_WHITE);
+        for (int s = 0; s < 10; s++) {
+          float ang = s * 0.628f + (now / 220.0f);
+          display.drawLine(64, 28, 64 + (int)(cos(ang) * r), 28 + (int)(sin(ang) * (r * 0.7f)), SSD1306_WHITE);
+        }
+        display.fillRect(28, 20, 72, 18, SSD1306_BLACK);
+        display.drawRect(28, 20, 72, 18, SSD1306_WHITE);
+        display.setTextSize(2);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(35, 22);
+        display.print("BOOM!");
+      } else if (bombIsHere) {
+        // HO IO LA BOMBA! Occhi terrorizzati + Bomba Classic Mac sfrigolante!
+        int panic = (bombFuseMs < 2200) ? 2 : 1;
+        int jx = (((now / 45) % 2) == 0 ? -panic : panic);
+        int jy = (((now / 65) % 2) == 0 ? -1 : 1);
+        // Occhi sbarrati a sinistra, bomba fumante a destra (o centrata in basso)
+        display.fillRoundRect(14 + jx, 12 + jy, 24, 28, 6, SSD1306_WHITE);
+        display.fillRoundRect(44 + jx, 12 + jy, 24, 28, 6, SSD1306_WHITE);
+        // Pupille microscopiche nel panico che fissano la bomba!
+        display.fillCircle(31 + jx, 27 + jy, 3, SSD1306_BLACK);
+        display.fillCircle(61 + jx, 27 + jy, 3, SSD1306_BLACK);
+        // Goccia di sudore
+        display.fillTriangle(7, 13, 4, 21, 10, 21, SSD1306_WHITE);
+        display.fillCircle(7, 21, 3, SSD1306_WHITE);
+        // Bomba Classic Mac che pulsa!
+        int bx = 98 + jx, by = 32 + jy;
+        int br = 12 + (((now / (bombFuseMs < 2000 ? 80 : 180)) % 2 == 0) ? 1 : 0);
+        display.fillCircle(bx, by, br, SSD1306_WHITE);
+        display.fillRect(bx - 4, by - br - 3, 8, 4, SSD1306_WHITE);
+        display.fillCircle(bx - 4, by - 4, 2, SSD1306_BLACK); // Riflesso lucido
+        // Miccia ricurva + scintilla impazzita
+        display.drawLine(bx, by - br - 3, bx + 6, by - br - 9, SSD1306_WHITE);
+        int sx = bx + 8, sy = by - br - 10;
+        if ((now / 55) % 2 == 0) {
+          display.drawLine(sx - 4, sy, sx + 4, sy, SSD1306_WHITE);
+          display.drawLine(sx, sy - 4, sx, sy + 4, SSD1306_WHITE);
+        } else {
+          display.drawLine(sx - 3, sy - 3, sx + 3, sy + 3, SSD1306_WHITE);
+          display.drawLine(sx - 3, sy + 3, sx + 3, sy - 3, SSD1306_WHITE);
+        }
+        // Hint in basso
+        display.fillRect(4, 52, 120, 10, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(16, 53);
+        display.print("SCOTTA! TAP=LANCIA");
+      } else {
+        // BOMBA LANCIATA ALL'AMICO! Occhi sollevati che sbirciano verso l'amico!
+        int lookX = peerRight ? 12 : -12;
+        display.fillRoundRect(24 + lookX, 14, 30, 30, 8, SSD1306_WHITE);
+        display.fillRoundRect(74 + lookX, 14, 30, 30, 8, SSD1306_WHITE);
+        // Sorriso sollevato / sbirciata
+        display.fillRect(24 + lookX, 14, 30, 8, SSD1306_BLACK);
+        display.fillRect(74 + lookX, 14, 30, 8, SSD1306_BLACK);
+        if (bombTossingAnim) {
+          float p = constrain((now - bombTossAnimStart) / 260.0f, 0.0f, 1.0f);
+          int bx = peerRight ? (64 + (int)(p * 70)) : (64 - (int)(p * 70));
+          int by = 30 - (int)(sin(p * 3.14159f) * 18.0f);
+          display.fillCircle(bx, by, 7, SSD1306_WHITE);
+        }
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(32, 53);
+        display.print("SALVO! FIOUU...");
+      }
+      break;
+    }
+
+    default:
+      display.invertDisplay(false);
+      break;
+  }
+
+  // Badge bustina "hai messaggi non letti" sincronizzato in tempo reale con iPhone (visibile in IDLE/LOOK)
+  if ((currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) && ancsUnreadCount > 0 && ((now / 700) % 2 == 0)) {
+    display.fillRect(111, 4, 11, 9, SSD1306_BLACK);
+    display.drawRect(112, 5, 9, 7, SSD1306_WHITE);
+    display.drawLine(112, 5, 116, 9, SSD1306_WHITE);
+    display.drawLine(120, 5, 116, 9, SSD1306_WHITE);
+  }
+
+  flushOledDisplay();
+}
