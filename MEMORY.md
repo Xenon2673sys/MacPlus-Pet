@@ -17,7 +17,7 @@
 - **Porta seriale**: `COM10` (Pet Standard `0,96"`, MAC `ac:a7:04:ad:b4:78`, `ID 0xB478`) / `COM17` (Pet #2 / 1,3" Big, MAC `ac:a7:04:af:59:88`, `ID 0x5988`)
 - **Percorso `arduino-cli`**: `C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe`
 - **Core installato**: `esp32:esp32` (`4.0.0-alpha1`)
-- **Ultimo upload verificato**: 58% Flash (`1.843.223` / `3.145.728` byte), 16% RAM (`55.092` / `327.680` byte) — `COM10` MAC `ac:a7:04:ad:b4:78` (`0xB478`) & `COM17` MAC `ac:a7:04:af:59:88` (`0x5988`)
+- **Ultimo upload verificato**: 58% Flash (`1.843.589` / `3.145.728` byte), 16% RAM (`55.108` / `327.680` byte) — `COM10` MAC `ac:a7:04:ad:b4:78` (`0xB478`) & `COM17` MAC `ac:a7:04:af:59:88` (`0x5988`)
 
 ## Cablaggio & Periferiche (`Pet.ino` — Firmware Universale Standard 0,96" & Big 1,3")
 - **Display OLED Duale (`128×64`, `0x3C`)**: I2C hardware → `GPIO 8` (SDA), `GPIO 9` (SCL). Supporta **sia SSD1306 0,96"** (`oled_type=0`, default) **sia SH1106 1,3"** (`oled_type=1`, flush nativo a 8 pagine con offset +2 px in `flushOledDisplay()`, zero librerie extra, selezionabile al volo dalla Web Dashboard).
@@ -40,9 +40,9 @@
 - **Rete Sociale `MacNet` (ESP-NOW + Prossimità RSSI)**:
   - **Firmware identico per tutti i MacPlus**: ogni dispositivo genera automaticamente `myNodeId` (ultimi 2 byte del MAC) e un pitch vocale univoco (`myVoicePitch = 0.85x..1.18x`) applicato ai synth vocali I2S.
   - **Coabitazione WiFi + Offline + Auto-Scan Canali 1–13**: `setupMacNet()` imposta `WiFi.mode(WIFI_STA)`, disattiva il modem sleep (`WiFi.setSleep(false)`) per zero perdite broadcast e registra il peer broadcast `FF:FF:FF:FF:FF:FF` su `channel = 0, ifidx = WIFI_IF_STA`. Se offline e senza amico, `updateMacNet()` scansiona automaticamente i canali `1..13` ogni `1,1 s` finché non aggancia il canale dell'amico (anche se connesso a un router!). Coda circolare RX da 8 pacchetti svuotata in sicurezza in `loop()`. `TOUCH_PIN` e `TOUCH2_PIN` usano entrambi `INPUT_PULLDOWN` (zero falsi reset su schede nude) e `WiFiManager` apre sempre l'AP `MacPlus-Pet` per 60 s se non c'è WiFi salvato.
-  - **13 set di interazione & giochi 2x implementati** (`MacNetPacket` `0x4D50` v1, 20 tipi `MN_*`, anti-loop con cooldown dedicati, + **Giochi Spontanei 2x** automatici ogni ~85 s quando vicini in quiete):
+  - **13 set di interazione & giochi 2x implementati** (`MacNetPacket` `0x4D50` v1, 20 tipi `MN_*`, anti-loop con cooldown dedicati, + **Mazzo Mescolato Fisher-Yates** sugli 8 giochi/saluti spontanei 2x ogni ~85 s senza ripetizioni):
     1. **Saluto & Micro-dialogo alternato** (`MN_HELLO` / `MN_CHIRP_REPLY`): saluto automatico al primo incontro e micro-dialogo guardando verso l'amico.
-    2. **Ping-Pong cross-screen** (`MN_BALL_PASS`): nasconde la racchetta centrale tra i due OLED e passa la pallina da uno schermo all'altro con fallback automatico dopo 3,5 s.
+    2. **Ping-Pong cross-screen** (`MN_BALL_PASS`): nasconde la racchetta centrale tra i due OLED, passa la pallina da uno schermo all'altro e termina automaticamente dopo **20 secondi** (`PONG_2X_MAX_MS`, + 5 s cooldown anti-ripartenza e sorriso finale `MOOD_HAPPY`).
     3. **Battaglia Laser Cross-Screen** (`MOOD_LASER_DUEL`, `MN_LASER_FIRE` / `MN_LASER_HIT`, `/act?cmd=soc_laser`): raggio laser sparato da uno schermo all'altro, 62% parata con **scudo energetico + contrattacco** fino a 4 scambi, poi **colpo a segno KO!** con flash negativo, occhi a `X` (`MOOD_DIZZY`) e festeggiamento del vincitore (`MOOD_COOL`/`MOOD_OVERJOYED`).
     4. **Patata Bollente / Bomba Classic Mac Cross-Screen** (`MOOD_HOT_POTATO`, `MN_BOMB_PASS` / `MN_BOMB_BOOM`, `/act?cmd=soc_bomb`): bomba con miccia sfrigolante e bip sempre più veloce lanciata da uno schermo all'altro (**1 tap sulla testa** per lanciarla subito all'amico prima che scoppi!); chi resta con la bomba a `0 ms` esplode (`BOOM!` + `MOOD_BOMB`) mentre il sopravvissuto ride (`MOOD_OVERJOYED`).
     5. **Sfida Dadi 2x** (`MN_DICE_START` / `MN_DICE_REPLY`, `/act?cmd=soc_dice`): lancio sincronizzato con segnapunti `TU:X VS AMICO:Y` e reazione automatica vittoria/sconfitta/pareggio.
