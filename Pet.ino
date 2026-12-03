@@ -66,14 +66,44 @@ int8_t dualSwipeDir = 0;       // +1 = SX->DX, -1 = DX->SX
 bool apdsConnected = false;
 bool apdsEnabled = true;       // Salvato su Preferences ("apds_en")
 bool apdsDarkSleep = false;    // Salvato su Preferences ("apds_dark") - buio stanza -> sonno dolce
+int apdsRot = 1;               // Rotazione montaggio APDS: 0=0°, 1=90° orario (default Big), 2=180°, 3=270° ("apds_rot")
 uint8_t apdsProx = 0;
+uint8_t apdsBaseProx = 25;     // Baseline riflesso PLA auto-calibrata a riposo
+uint8_t apdsThereminBase = 30; // Baseline catturata all'ingresso in Air-Theremin (con boost 300%)
+unsigned long apdsThereminHandMs = 0;
 uint16_t apdsClear = 0, apdsR = 0, apdsG = 0, apdsB = 0;
-char apdsLastGesture[12] = "-";
+uint16_t apdsPrevClear = 0;
+char apdsLastGesture[14] = "-";
+uint16_t apdsGestureCount = 0;
 unsigned long apdsLastPollMs = 0;
 unsigned long apdsLastActionMs = 0;
 unsigned long apdsDarkSinceMs = 0;
 bool apdsSleepingByDark = false;
 uint8_t apdsPrevProx = 0;
+bool apdsPeekCovered = false;
+unsigned long apdsPeekStartMs = 0;
+bool apdsThereminMode = false; // Quando in MOOD_THEREMIN disattiva GEN per leggere PROX continuo a 55 Hz!
+
+// Apprendimento Colori RGB (cromaticità normalizzata r+g+b=1000, indipendente da distanza/luce!)
+// 0=Rosso, 1=Verde, 2=Blu, 3=Giallo, 4=Viola, 5=Mano/Neutro
+struct ColorProto {
+  int16_t r;
+  int16_t g;
+  int16_t b;
+  bool custom;
+};
+static const int16_t DEFAULT_COL_PROTO[6][3] = {
+  {590, 210, 200}, // 0: Rosso
+  {250, 500, 250}, // 1: Verde
+  {220, 280, 500}, // 2: Blu
+  {460, 410, 130}, // 3: Giallo
+  {430, 210, 360}, // 4: Viola
+  {435, 315, 250}  // 5: Mano / Neutro
+};
+ColorProto apdsColors[6];
+void loadApdsColors();
+void learnApdsColor(int slot);
+void resetApdsColors();
 bool initApds9960();
 void updateApds9960(unsigned long now);
 
@@ -2296,6 +2326,9 @@ void setupI2S() {
     audioReady = true;
     // Priorità 4 (sopra loop OLED 60FPS / HTTP / BLE) così Jukebox e Voce sono 100% fluidi senza mai scattare!
     xTaskCreate(audioTask, "audioTask", 4096, NULL, 4, &audioTaskHandle);
+    Serial.printf("OK: Audio I2S attivo (BCLK=%d, LRC=%d, DIN=%d, vol=%d%%)\n", I2S_BCLK, I2S_LRC, I2S_DIN, savedVolume);
+  } else {
+    Serial.println(F("ERRORE: Audio I2S i2s.begin() fallito!"));
   }
 }
 
@@ -2492,18 +2525,55 @@ bool isPreBedtime() {
   return (diff > 0 && diff <= 30);
 }
 
+static void oledSendCmd1(uint8_t c) {
+  Wire.beginTransmission(0x3C);
+  Wire.write(0x00);
+  Wire.write(c);
+  Wire.endTransmission();
+}
+
+static void oledSendCmd2(uint8_t c1, uint8_t c2) {
+  Wire.beginTransmission(0x3C);
+  Wire.write(0x00);
+  Wire.write(c1);
+  Wire.write(c2);
+  Wire.endTransmission();
+}
+
+static uint8_t lastOledBuf[1024];
+static bool oledForceFullFlush = true;
+
 void applyOledDriverConfig() {
   if (oledType == 1) {
-    // Inizializzazione pulita per SH1106 1.3" (128x64 su RAM 132 colonne)
-    Wire.beginTransmission(0x3C);
-    Wire.write(0x00);
-    Wire.write(0xAE); // Display OFF
-    Wire.write(0xA1); // Segment remap
-    Wire.write(0xC8); // COM output scan direction
-    Wire.write(0xAD); Wire.write(0x8B); // DC-DC pump ON
-    Wire.write(0xAF); // Display ON
-    Wire.endTransmission();
+    // Inizializzazione completa e pulita per SH1106 1.3" (128x64 su RAM 132 colonne)
+    // Ripristina Start Line (0x40), Offset (0xD3 0x00), Multiplex (0xA8 0x3F) e COM Pins (0xDA 0x12)
+    // che display.begin() di Adafruit_SSD1306 poteva aver alterato con 0x21 0x00 0x7F!
+    oledSendCmd1(0xAE);        // Display OFF
+    oledSendCmd2(0xD5, 0x80);  // Clock divide / oscillator
+    oledSendCmd2(0xA8, 0x3F);  // Multiplex ratio = 64 righe
+    oledSendCmd2(0xD3, 0x00);  // Display offset = 0
+    oledSendCmd1(0x40);        // Display start line = 0
+    oledSendCmd2(0xAD, 0x8B);  // DC-DC charge pump ON
+    oledSendCmd1(0x32);        // Pump voltage 8.0V
+    oledSendCmd1(0xA1);        // Segment remap
+    oledSendCmd1(0xC8);        // COM output scan direction
+    oledSendCmd2(0xDA, 0x12);  // COM pins hardware config (128x64)
+    oledSendCmd2(0x81, 0xCF);  // Contrast
+    oledSendCmd2(0xD9, 0x22);  // Pre-charge period
+    oledSendCmd2(0xDB, 0x35);  // VCOMH deselect level
+    oledSendCmd1(0xA4);        // Entire display ON (segue RAM)
+    oledSendCmd1(0xA6);        // Normal display (non invertito)
+    oledSendCmd1(0xAF);        // Display ON
+  } else {
+    // Ripristina modalità orizzontale standard per SSD1306 0.96"
+    oledSendCmd2(0x20, 0x00);
+    oledSendCmd1(0x40);
+    oledSendCmd2(0xD3, 0x00);
+    oledSendCmd2(0xA8, 0x3F);
+    oledSendCmd2(0xDA, 0x12);
+    oledSendCmd1(0xAF);
   }
+  oledForceFullFlush = true;
   flushOledDisplay();
 }
 
@@ -2512,10 +2582,21 @@ void flushOledDisplay() {
     display.display();
     return;
   }
-  // Driver nativo SH1106 1.3": invia le 8 pagine dal framebuffer Adafruit_SSD1306 con offset colonna +2 px!
+  // Driver nativo SH1106 1.3" AD ALTA VELOCITÀ (60 FPS!):
+  // Dirty-page diffing (salta le pagine invariate) + blocchi da 32 byte (33B totali, sicuri nel buffer 128B ESP32!)
   const uint8_t *buf = display.getBuffer();
   if (!buf) return;
+  bool anySent = false;
   for (uint8_t page = 0; page < 8; page++) {
+    const uint8_t *rowPtr = buf + ((uint16_t)page * 128U);
+    uint8_t *prevPtr = lastOledBuf + ((uint16_t)page * 128U);
+    if (!oledForceFullFlush && memcmp(rowPtr, prevPtr, 128) == 0) {
+      continue; // Pagina identica al frame precedente -> salta tutto l'I2C!
+    }
+    if (!anySent) {
+      oledSendCmd1(0x40); // Start Line = 0 una sola volta se c'è almeno 1 pagina da aggiornare
+      anySent = true;
+    }
     Wire.beginTransmission(0x3C);
     Wire.write(0x00);
     Wire.write((uint8_t)(0xB0 | page)); // Pagina 0..7
@@ -2523,14 +2604,15 @@ void flushOledDisplay() {
     Wire.write(0x10);                   // Colonna alta = 0
     Wire.endTransmission();
 
-    const uint8_t *rowPtr = buf + ((uint16_t)page * 128U);
-    for (uint8_t off = 0; off < 128; off += 64) {
+    for (uint8_t off = 0; off < 128; off += 32) {
       Wire.beginTransmission(0x3C);
-      Wire.write(0x40);                 // Dati RAM
-      Wire.write(rowPtr + off, 64);
+      Wire.write(0x40);                 // Dati RAM (1 + 32 = 33 byte: metà transazioni I2C!)
+      Wire.write(rowPtr + off, 32);
       Wire.endTransmission();
     }
+    memcpy(prevPtr, rowPtr, 128);
   }
+  oledForceFullFlush = false;
 }
 
 void setOledPower(bool on) {
@@ -2539,9 +2621,11 @@ void setOledPower(bool on) {
     oledIsOff = false;
     manualSleepOff = false;
     oledAutoAway = false;
+    oledForceFullFlush = true;
   } else if (!on && !oledIsOff) {
     display.invertDisplay(false);
     display.clearDisplay();
+    oledForceFullFlush = true;
     flushOledDisplay();
     display.ssd1306_command(SSD1306_DISPLAYOFF);
     oledIsOff = true;
@@ -2552,17 +2636,33 @@ void setOledPower(bool on) {
 // DRIVER NATIVO APDS-9960 (0x39 su I2C HW GPIO 8/9 — AUTO-RILEVATO!)
 // Gesture UDLR a mezz'aria + Prossimità + Colori RGB + Buio stanza
 // =========================================================================
+static char hwI2cScanStr[48] = "";
+
+static void scanHwI2cBus() {
+  hwI2cScanStr[0] = '\0';
+  int pos = 0;
+  for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      pos += snprintf(hwI2cScanStr + pos, sizeof(hwI2cScanStr) - pos, "%s0x%02X", (pos > 0 ? " " : ""), addr);
+      if (pos >= (int)sizeof(hwI2cScanStr) - 6) break;
+    }
+  }
+  Serial.printf("I2C HW (GPIO %d/%d) dispositivi trovati: %s\n", OLED_SDA, OLED_SCL,
+                hwI2cScanStr[0] ? hwI2cScanStr : "NESSUNO");
+}
+
 static bool apdsWriteReg(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(APDS_ADDR);
   Wire.write(reg);
   Wire.write(val);
-  return (Wire.endTransmission() == 0);
+  return (Wire.endTransmission(true) == 0);
 }
 
 static bool apdsReadReg(uint8_t reg, uint8_t &val) {
   Wire.beginTransmission(APDS_ADDR);
   Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.endTransmission(true) != 0) return false;
   if (Wire.requestFrom((uint8_t)APDS_ADDR, (uint8_t)1) != 1) return false;
   val = Wire.read();
   return true;
@@ -2571,205 +2671,745 @@ static bool apdsReadReg(uint8_t reg, uint8_t &val) {
 static uint8_t apdsReadBlock(uint8_t reg, uint8_t *buf, uint8_t len) {
   Wire.beginTransmission(APDS_ADDR);
   Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return 0;
+  if (Wire.endTransmission(true) != 0) return 0;
   uint8_t got = Wire.requestFrom((uint8_t)APDS_ADDR, len);
   for (uint8_t i = 0; i < got; i++) buf[i] = Wire.read();
   return got;
 }
 
 bool initApds9960() {
+  // Prova prima a 100 kHz per massima compatibilità anche con cloni e fili lunghi!
+  Wire.setClock(100000);
+  delay(10);
   uint8_t id = 0;
-  if (!apdsReadReg(0x92, id)) return false;
-  if (id != 0xAB && id != 0xA8 && id != 0x9C) return false;
+  bool ack = apdsReadReg(0x92, id);
+  if (!ack) {
+    Wire.setClock(400000);
+    Serial.println(F("INFO: APDS-9960 non risponde su I2C 0x39 (non montato o controllo cavi SDA=8/SCL=9/3.3V/GND)."));
+    return false;
+  }
+  Serial.printf("INFO: Risposta su I2C 0x39 -> ID(0x92)=0x%02X\n", id);
+  if (id == 0xFF) {
+    Wire.setClock(400000);
+    return false;
+  }
 
   apdsWriteReg(0x80, 0x00); // ENABLE = OFF durante configurazione
   delay(5);
   apdsWriteReg(0x81, 0xDB); // ATIME ~103ms (RGBC reattivo)
-  apdsWriteReg(0x8E, 0x87); // PPULSE: 16us, 8 impulsi
-  apdsWriteReg(0x8F, 0x05); // CONTROL: LDRIVE=100mA, PGAIN=2x, AGAIN=4x
-  // Configurazione Gesture Engine
-  apdsWriteReg(0xA0, 40);   // GPENTH: soglia entrata gesture
-  apdsWriteReg(0xA1, 30);   // GEXTH: soglia uscita gesture
-  apdsWriteReg(0xA2, 0x40); // GCONF1: FIFO threshold = 4 dataset
-  apdsWriteReg(0xA3, 0x41); // GCONF2: GGAIN=4x, GLDRIVE=100mA, GWTIME=2.8ms
+  apdsWriteReg(0x8D, 0x60); // CONFIG1: default wait
+  apdsWriteReg(0x8E, 0x87); // PPULSE: 16us, 8 impulsi (pulito senza abbagliare la fessura PLA bianca!)
+  apdsWriteReg(0x8F, 0x09); // CONTROL: LDRIVE=100mA, PGAIN=4x, AGAIN=4x
+  apdsWriteReg(0x90, 0x01); // CONFIG2: LED_BOOST = 100% (con 300% il PLA bianco rifletteva > GPENTH bloccando il FIFO!)
+  apdsWriteReg(0x9F, 0x00); // CONFIG3: tutti i fotodiodi attivi
+  // Configurazione Gesture Engine bilanciata per scocca PLA (baseline ~20-35) + clone 0x9E
+  apdsWriteReg(0xA0, 62);   // GPENTH: soglia entrata gesture ben sopra riflesso PLA anche in piena luce
+  apdsWriteReg(0xA1, 42);   // GEXTH: soglia uscita gesture (zero falsi inneschi a riposo)
+  apdsWriteReg(0xA2, 0x00); // GCONF1: FIFO threshold = 1 dataset (zero gesti persi!)
+  apdsWriteReg(0xA3, 0x41); // GCONF2: GGAIN=4x, GLDRIVE=100mA, GWTIME=2.8ms (stabile su clone 0x9E!)
   apdsWriteReg(0xA6, 0x89); // GPULSE: 16us, 10 impulsi
   apdsWriteReg(0xAA, 0x00); // GCONF3: tutte le 4 direzioni attive
-  apdsWriteReg(0xAB, 0x05); // GCONF4: GFIFO_CLR + GMODE=1
+  apdsWriteReg(0xAB, 0x04); // GCONF4: GFIFO_CLR=1, GMODE=0 (auto-switch Prox/RGB <-> Gesture!)
   apdsWriteReg(0x80, 0x47); // ENABLE: GEN | PEN | AEN | PON
   apdsConnected = true;
-  Serial.printf("OK: APDS-9960 rilevato su 0x39 (ID=0x%02X) — Gesture/Prox/RGB attivi!\n", id);
+  apdsThereminMode = false;
+  Wire.setClock(400000);    // 400 kHz Fast-Mode I2C (ufficiale APDS-9960 & SH1106 -> 60 FPS fluidissimi!)
+  Serial.printf("OK: APDS-9960 Pro rilevato su 0x39 (ID=0x%02X) — Gesture 83Hz / Air-Theremin / 5-RGB / Cucu attivi!\n", id);
   return true;
+}
+
+// Cambio stato ISTANTANEO ad alta priorità per Gesture/Flash/Colori (interrompe subito qualsiasi gag senza lag!)
+static void forceMoodInstant(enum Mood m) {
+  unsigned long now = millis();
+  storyLen = 0;
+  storyIdx = 0;
+  storyStepVoicePending = false;
+  isTransitioning = false;
+  isBlinking = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  currentMood = m;
+  nextMood = m;
+  lastInteractionTime = now;
+  lastGagTime = now;
+  lastChatterVoiceTime = now;
+  calmMovesSinceGag = 0;
+  applyMoodTargets(m);
+}
+
+void loadApdsColors() {
+  preferences.begin("mac-pet", true);
+  for (int i = 0; i < 6; i++) {
+    char key[6];
+    snprintf(key, sizeof(key), "cc%d", i);
+    uint32_t packed = preferences.getUInt(key, 0);
+    if (packed != 0) {
+      int16_t r = (int16_t)((packed >> 20) & 0x3FF);
+      int16_t g = (int16_t)((packed >> 10) & 0x3FF);
+      int16_t b = (int16_t)(packed & 0x3FF);
+      if (r + g + b >= 950 && r + g + b <= 1050) {
+        apdsColors[i] = {r, g, b, true};
+        continue;
+      }
+    }
+    apdsColors[i] = {DEFAULT_COL_PROTO[i][0], DEFAULT_COL_PROTO[i][1], DEFAULT_COL_PROTO[i][2], false};
+  }
+  preferences.end();
+}
+
+void resetApdsColors() {
+  preferences.begin("mac-pet", false);
+  for (int i = 0; i < 6; i++) {
+    char key[6];
+    snprintf(key, sizeof(key), "cc%d", i);
+    preferences.remove(key);
+    apdsColors[i] = {DEFAULT_COL_PROTO[i][0], DEFAULT_COL_PROTO[i][1], DEFAULT_COL_PROTO[i][2], false};
+  }
+  preferences.end();
+  strncpy(apdsLastGesture, "COL RESET", sizeof(apdsLastGesture) - 1);
+  forceMoodInstant(MOOD_WINK);
+  triggerSound(SND_PING, 120);
+}
+
+void learnApdsColor(int slot) {
+  if (!apdsConnected || slot < 0 || slot >= 6) return;
+  static const char* const SLOT_NAMES[6] = {"IMP.ROSSO", "IMP.VERDE", "IMP.BLU", "IMP.GIALLO", "IMP.VIOLA", "IMP.MANO"};
+  // Spegne LED IR (0x03 = solo AEN | PON) e fa 3 letture RGB pure consecutive!
+  apdsWriteReg(0x80, 0x03);
+  apdsWriteReg(0xAB, 0x04);
+  uint32_t sumR = 0, sumG = 0, sumB = 0;
+  int valid = 0;
+  for (int s = 0; s < 3; s++) {
+    delay(120);
+    uint8_t rgb[8];
+    if (apdsReadBlock(0x94, rgb, 8) == 8) {
+      uint16_t rr = (uint16_t)rgb[2] | ((uint16_t)rgb[3] << 8);
+      uint16_t gg = (uint16_t)rgb[4] | ((uint16_t)rgb[5] << 8);
+      uint16_t bb = (uint16_t)rgb[6] | ((uint16_t)rgb[7] << 8);
+      if ((uint32_t)rr + gg + bb >= 25) {
+        sumR += rr; sumG += gg; sumB += bb;
+        valid++;
+      }
+    }
+  }
+  apdsWriteReg(0xAB, 0x04);
+  apdsWriteReg(0x80, 0x47); // Riattiva subito Gesture + Prox + RGB!
+
+  if (valid == 0 || (sumR + sumG + sumB) == 0) {
+    strncpy(apdsLastGesture, "TROPP.BUIO", sizeof(apdsLastGesture) - 1);
+    forceMoodInstant(MOOD_SURPRISED);
+    triggerSound(SND_HMM, 350);
+    return;
+  }
+  uint32_t tot = sumR + sumG + sumB;
+  int16_t nr = (int16_t)((sumR * 1000UL) / tot);
+  int16_t ng = (int16_t)((sumG * 1000UL) / tot);
+  int16_t nb = (int16_t)max<int>(0, 1000 - nr - ng);
+  apdsColors[slot] = {nr, ng, nb, true};
+
+  uint32_t packed = (((uint32_t)nr & 0x3FF) << 20) | (((uint32_t)ng & 0x3FF) << 10) | ((uint32_t)nb & 0x3FF);
+  char key[6];
+  snprintf(key, sizeof(key), "cc%d", slot);
+  preferences.begin("mac-pet", false);
+  preferences.putUInt(key, packed);
+  preferences.end();
+
+  strncpy(apdsLastGesture, SLOT_NAMES[slot], sizeof(apdsLastGesture) - 1);
+  apdsLastGesture[sizeof(apdsLastGesture) - 1] = '\0';
+  Serial.printf("OK: Colore [%d] %s memorizzato -> chroma=(%d, %d, %d)\n", slot, SLOT_NAMES[slot], (int)nr, (int)ng, (int)nb);
+  forceMoodInstant(MOOD_HAPPY);
+  triggerSound(SND_HAPPY_TRILL, 520);
+}
+
+static int classifyApdsChroma(int16_t r, int16_t g, int16_t b, int16_t ambCr, int16_t ambCg, int16_t ambCb) {
+  auto distSq = [](int16_t r1, int16_t g1, int16_t b1, int16_t r2, int16_t g2, int16_t b2) -> long {
+    long dr = r1 - r2, dg = g1 - g2, db = b1 - b2;
+    return dr * dr + dg * dg + db * db;
+  };
+  long dAmb = distSq(r, g, b, ambCr, ambCg, ambCb);
+  long dHand = distSq(r, g, b, apdsColors[5].r, apdsColors[5].g, apdsColors[5].b);
+  long dNeutral = min(dAmb, dHand);
+
+  int bestIdx = -1;
+  long bestD = 9999999L;
+  for (int i = 0; i < 5; i++) {
+    long d = distSq(r, g, b, apdsColors[i].r, apdsColors[i].g, apdsColors[i].b);
+    if (d < bestD) {
+      bestD = d;
+      bestIdx = i;
+    }
+  }
+  long maxAllowed = apdsColors[bestIdx].custom ? (145L * 145L) : (125L * 125L);
+  Serial.printf("APDS CHROMA (%d,%d,%d) best=%d d=%.0f dNeut=%.0f\n",
+                (int)r, (int)g, (int)b, bestIdx, sqrtf((float)bestD), sqrtf((float)dNeutral));
+  // Deve essere vicino al prototipo colore E chiaramente più vicino del Neutro/Mano!
+  if (bestIdx >= 0 && bestD <= maxAllowed && bestD * 100L < dNeutral * 68L) {
+    return bestIdx;
+  }
+  return -1;
 }
 
 static void handleApdsGesture(const char *dirName, int8_t dirCode, unsigned long now) {
   // dirCode: 1=DESTRA, 2=SINISTRA, 3=SU, 4=GIU
+  apdsGestureCount++;
+  Serial.printf("APDS GESTURE #%u: %s (code=%d)\n", (unsigned)apdsGestureCount, dirName, (int)dirCode);
   strncpy(apdsLastGesture, dirName, sizeof(apdsLastGesture) - 1);
   apdsLastGesture[sizeof(apdsLastGesture) - 1] = '\0';
   apdsLastActionMs = now;
   lastInteractionTime = now;
+  lastGagTime = now;
 
   // Risveglia subito l'OLED se spento
   if (oledIsOff) {
     setOledPower(true);
     apdsSleepingByDark = false;
-    forceMood(MOOD_SURPRISED);
+    forceMoodInstant(MOOD_SURPRISED);
     return;
   }
 
-  // 1. Su Sveglia attiva: mano a mezz'aria -> GIU = Stop Sveglia, altri gesti = Snooze 5m!
+  // 1. Su Sveglia attiva: GIU = Stop Sveglia, altri gesti = Snooze 5m!
   if (alarmRinging || currentMood == MOOD_ALARM) {
     if (dirCode == 4) stopAlarm();
     else snoozeAlarm();
     return;
   }
 
-  // 2. Su Jukebox o Musica Telefono (AMS/Chronos): DX/SX cambia traccia, GIU mette in pausa/stop!
+  // 2. Su Patata Bollente 2x (se ho io la bomba): QUALSIASI gesto della mano la lancia subito all'amico!
+  if (currentMood == MOOD_HOT_POTATO && bombIsHere && !bombExploded) {
+    tossHotPotatoToPeer(now);
+    return;
+  }
+
+  // 3. Su Notifica / Chiamata Telefono (iPhone ANCS / Android): SU = Rispondi, GIU/DX = Chiudi/Rifiuta!
+  if (currentMood == MOOD_NOTIFY) {
+    if (dirCode == 3 && notifyAncsCat == 1) {
+      if (notifyAncsUid != 0) sendAncsNotificationAction(notifyAncsUid, 0);
+      else if (bleAndroidMode) sendAndroidBleTx("ACT|CALL_ACCEPT");
+      notifyAncsUid = 0;
+      triggerSound(SND_VOICE_GREET, 420);
+      forceMoodInstant(MOOD_HAPPY);
+    } else {
+      if (notifyAncsUid != 0 && (notifyAncsCat == 1 || notifyIcon == NICON_ALARM)) {
+        sendAncsNotificationAction(notifyAncsUid, 1);
+      } else if (bleAndroidMode && (notifyAncsCat == 1 || notifyIcon == NICON_ALARM)) {
+        sendAndroidBleTx("ACT|CALL_REJECT");
+      }
+      notifyAncsUid = 0;
+      forceMoodInstant(MOOD_WINK);
+    }
+    return;
+  }
+
+  // 4. Su Jukebox o Musica Telefono (AMS/Chronos): DX=Succ, SX=Prec, GIU=Stop/Pausa, SU=+15% Volume!
   if (currentMood == MOOD_MUSIC && jukeboxPlaying) {
     if (dirCode == 1)      startJukeboxSong((jukeboxCurrentId + 1) % JUKEBOX_COUNT);
     else if (dirCode == 2) startJukeboxSong((jukeboxCurrentId + JUKEBOX_COUNT - 1) % JUKEBOX_COUNT);
-    else if (dirCode == 4) { stopAudioStudio(); forceMood(MOOD_WINK); }
+    else if (dirCode == 4) { stopAudioStudio(); forceMoodInstant(MOOD_WINK); }
+    else if (dirCode == 3) { savedVolume = min(100, savedVolume + 15); triggerSound(SND_PING, 80); }
     return;
   }
   if (amsPlaying && (bleAmsReady || bleAndroidMode) && currentMood == MOOD_MUSIC) {
     if (dirCode == 1)      sendAmsRemoteCommand(0x03); // Next
     else if (dirCode == 2) sendAmsRemoteCommand(0x04); // Prev
-    else if (dirCode == 4) { sendAmsRemoteCommand(0x02); forceMood(MOOD_WINK); }
+    else if (dirCode == 4) { sendAmsRemoteCommand(0x02); forceMoodInstant(MOOD_WINK); }
+    else if (dirCode == 3) { savedVolume = min(100, savedVolume + 15); }
     return;
   }
 
-  // 3. Su Mosca: un gesto della mano la scaccia subito!
+  // 5. Su Mosca: un gesto della mano la scaccia subito (e se c'è l'amico vicino gliela passa sullo schermo!)
   if (currentMood == MOOD_FLY) {
     petHappiness = min(100, petHappiness + 5);
-    forceMood(MOOD_HAPPY);
+    if (isSocialPeerReady()) {
+      flyPassedAway = true;
+      macNetSend(MN_FLY_PASS, peerNodeId, (int16_t)(flyY * 10.0f), 0);
+    }
+    forceMoodInstant(MOOD_HAPPY);
     triggerSound(SND_GIGGLE, 550);
     return;
   }
 
-  // 4. Reazioni espressive ai 4 gesti a mezz'aria!
+  // 6. Telecomando a mezz'aria ISTANTANEO con priorità assoluta sulle gag!
   petHappiness = min(100, petHappiness + 4);
   if (dirCode == 1) {
-    // DESTRA: sguardo a destra + occhiolino complice
+    // DESTRA: sguardo complice a destra + occhiolino allegro (o happy se già wink)
+    forceMoodInstant((currentMood == MOOD_WINK) ? MOOD_HAPPY : MOOD_WINK);
     targetX = 12.0f;
-    forceMood(MOOD_WINK);
     triggerSound(SND_CHATTER_HAPPY, 480);
   } else if (dirCode == 2) {
-    // SINISTRA: gesto Jedi! (Star Wars / Eleven)
+    // SINISTRA: Potere Jedi / Magia! (Star Wars / Eleven / Magia)
+    uint8_t r = (uint8_t)(esp_random() % 3);
+    forceMoodInstant((r == 0) ? MOOD_STARWARS : ((r == 1) ? MOOD_ELEVEN : MOOD_MAGIC));
     targetX = -12.0f;
-    forceMood((esp_random() % 2 == 0) ? MOOD_STARWARS : MOOD_ELEVEN);
   } else if (dirCode == 3) {
-    // SU: euforia / sorpresa allegra!
-    targetY = -7.0f;
-    forceMood(MOOD_OVERJOYED);
-    triggerSound(SND_VOICE_EXCITED, 620);
+    // SU: apre Orologio -> Meteo -> Euforia in sequenza!
+    if (currentMood == MOOD_CLOCK) {
+      weatherVariant = (weatherVariant + 1) % 2;
+      forceMoodInstant(MOOD_WEATHER);
+    } else if (currentMood == MOOD_WEATHER) {
+      forceMoodInstant(MOOD_OVERJOYED);
+      targetY = -7.0f;
+      triggerSound(SND_VOICE_EXCITED, 620);
+    } else {
+      forceMoodInstant(MOOD_CLOCK);
+      triggerSound(SND_PING, 90);
+    }
   } else if (dirCode == 4) {
-    // GIU: timido / coccoloso!
-    targetY = 6.0f;
-    forceMood(MOOD_SHY);
-    triggerSound(SND_SHY, 520);
+    // GIU: da Orologio/Meteo torna subito agli occhi; altrimenti Fusa / Timido!
+    if (currentMood == MOOD_CLOCK || currentMood == MOOD_WEATHER) {
+      forceMoodInstant(MOOD_IDLE);
+      triggerSound(SND_PONG, 80);
+    } else {
+      forceMoodInstant((esp_random() % 2 == 0) ? MOOD_PURR : MOOD_SHY);
+      targetY = 6.0f;
+      triggerSound(SND_SHY, 520);
+    }
   }
 }
 
 void updateApds9960(unsigned long now) {
   if (!apdsConnected || !apdsEnabled) return;
-  if (now - apdsLastPollMs < 40UL) return; // 25 Hz leggero, zero lag sui 60 FPS!
-  apdsLastPollMs = now;
 
-  static bool gActive = false;
-  static uint8_t gSamples = 0;
-  static uint8_t gFirstU = 0, gFirstD = 0, gFirstL = 0, gFirstR = 0;
-  static uint8_t gLastU = 0, gLastD = 0, gLastL = 0, gLastR = 0;
-  static unsigned long gLastFifoMs = 0;
-  static unsigned long lastAlsReadMs = 0;
-  static unsigned long lastColorReactMs = 0;
-
-  // 1. Legge eventuale FIFO Gesture (non bloccante)
-  uint8_t gstat = 0, gflvl = 0;
-  if (apdsReadReg(0xAF, gstat) && (gstat & 0x01) && apdsReadReg(0xAE, gflvl) && gflvl > 0) {
-    uint8_t toRead = min<uint8_t>(gflvl, 8);
-    uint8_t raw[32];
-    uint8_t got = apdsReadBlock(0xFC, raw, toRead * 4);
-    for (uint8_t i = 0; i + 3 < got; i += 4) {
-      uint8_t u = raw[i], d = raw[i + 1], l = raw[i + 2], r = raw[i + 3];
-      if ((u > 12 || d > 12) && (l > 12 || r > 12)) {
-        if (!gActive) {
-          gActive = true;
-          gSamples = 0;
-          gFirstU = u; gFirstD = d; gFirstL = l; gFirstR = r;
-        }
-        gLastU = u; gLastD = d; gLastL = l; gLastR = r;
-        if (gSamples < 250) gSamples++;
-        gLastFifoMs = now;
-      }
+  // --- MODALITÀ AIR THEREMIN 55 Hz: spegne GEN, attiva IR Boost 300% + curva radice quadrata (portata 2..20 cm!) ---
+  bool wantTheremin = (currentMood == MOOD_THEREMIN || thereminActive);
+  if (wantTheremin != apdsThereminMode) {
+    apdsThereminMode = wantTheremin;
+    if (apdsThereminMode) {
+      apdsWriteReg(0x80, 0x07); // Solo PEN | AEN | PON (niente FIFO Gesture!)
+      apdsWriteReg(0x8E, 0xC7); // PPULSE 32us x 8 (alta portata!)
+      apdsWriteReg(0x90, 0x31); // LED_BOOST = 300% SOLO in Air-Theremin (da 2 a 20 cm super reattivo!)
+      apdsWriteReg(0xAB, 0x04);
+      delay(25);
+      uint8_t baseNow = 0;
+      if (apdsReadReg(0x9C, baseNow)) apdsThereminBase = min<uint8_t>(baseNow, 120);
+      else apdsThereminBase = apdsBaseProx;
+      apdsThereminHandMs = 0;
+    } else {
+      apdsWriteReg(0x8E, 0x87); // Ripristina PPULSE 16us x 8 (anti-riflesso PLA)
+      apdsWriteReg(0x90, 0x01); // Ripristina LED_BOOST = 100%
+      apdsWriteReg(0xAB, 0x04);
+      apdsWriteReg(0x80, 0x47); // Ripristina GEN | PEN | AEN | PON
     }
-  } else if (gActive && (now - gLastFifoMs >= 110UL)) {
-    // Fine movimento mano: decodifica direzione se ci sono almeno 2 campioni validi
-    if (gSamples >= 2 && (now - apdsLastActionMs >= 650UL)) {
-      int ud0 = ((int)gFirstU - (int)gFirstD) * 100 / ((int)gFirstU + (int)gFirstD + 1);
-      int ud1 = ((int)gLastU  - (int)gLastD)  * 100 / ((int)gLastU  + (int)gLastD  + 1);
-      int lr0 = ((int)gFirstL - (int)gFirstR) * 100 / ((int)gFirstL + (int)gFirstR + 1);
-      int lr1 = ((int)gLastL  - (int)gLastR)  * 100 / ((int)gLastL  + (int)gLastR  + 1);
-      int udDelta = ud1 - ud0;
-      int lrDelta = lr1 - lr0;
-      if (abs(udDelta) >= 22 || abs(lrDelta) >= 22) {
-        if (abs(lrDelta) >= abs(udDelta)) {
-          handleApdsGesture((lrDelta > 0) ? "DESTRA" : "SINISTRA", (lrDelta > 0) ? 1 : 2, now);
-        } else {
-          handleApdsGesture((udDelta > 0) ? "SU" : "GIU", (udDelta > 0) ? 3 : 4, now);
-        }
-      }
-    }
-    gActive = false;
-    gSamples = 0;
-    apdsWriteReg(0xAB, 0x05); // Reset pulito FIFO gesture
   }
-
-  // 2. Ogni 120 ms legge Prossimità & Colori RGB / Luce Ambiente (se non sta tracciando un gesto)
-  if (!gActive && (now - lastAlsReadMs >= 120UL)) {
-    lastAlsReadMs = now;
+  if (apdsThereminMode) {
+    if (now - apdsLastPollMs < 18UL) return; // ~55 Hz ultra-fluido!
+    apdsLastPollMs = now;
     uint8_t p = 0;
     if (apdsReadReg(0x9C, p)) {
-      // Avvicinamento improvviso della mano/viso -> sorpresa!
-      if (!oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide &&
-          currentMood != MOOD_THEREMIN && currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY &&
-          p > 155 && (int)p - (int)apdsPrevProx > 65 && (now - apdsLastActionMs >= 2500UL)) {
-        apdsLastActionMs = now;
+      apdsProx = p;
+      // Aggiorna lentamente il minimo di riposo se la mano si allontana oltre la calibrazione iniziale
+      if (p < apdsThereminBase) apdsThereminBase = p;
+      int eff = (int)p - (int)apdsThereminBase - 6;
+      if (eff > 0) {
+        apdsThereminHandMs = now;
+        float maxSpan = (float)max(60, 255 - (int)apdsThereminBase - 6);
+        // Curva sqrtf: compensa la legge 1/d² dell'infrarosso -> tutte e 10 le note spalmate bene tra 2 e 18 cm!
+        float lin = constrain((float)eff / maxSpan, 0.0f, 1.0f);
+        float normP = sqrtf(lin);
+        int idx = constrain((int)(normP * 9.99f), 0, 9);
+        thereminNoteIdx = (int8_t)idx;
+        thereminTargetHz = THEREMIN_SCALE_HZ[idx];
+        thereminBright = 0.25f + normP * 0.72f;
+        thereminVibDepth = 0.008f + (1.0f - normP) * 0.032f;
+        targetX = (normP - 0.5f) * 26.0f;
+        targetY = (0.5f - normP) * 10.0f;
         lastInteractionTime = now;
-        strncpy(apdsLastGesture, "VICINO!", sizeof(apdsLastGesture) - 1);
-        forceMood(MOOD_SURPRISED);
+      }
+    }
+    return;
+  }
+
+  static bool gActive = false;
+  static uint8_t gCount = 0;
+  static uint8_t gBufU[32], gBufD[32], gBufL[32], gBufR[32];
+  static unsigned long gStartMs = 0;
+  static unsigned long gLastFifoMs = 0;
+  static unsigned long gHighHoldStartMs = 0;
+
+  // Stato ISPEZIONE FLOPPY (quando avvicini un oggetto/mano fermo davanti al sensore):
+  // Gli occhi guardano giù a destra verso la porta floppy, fa 3 campionamenti RGB puri a IR spento,
+  // e riconosce Colore (dai 5 imparati), Cucù (se buio), Flash (se torcia) o Mano/Neutro;
+  // appena ti allontani torna subito in attesa delle Gesture UDLR!
+  static bool apdsInspectActive = false;
+  static bool apdsInspectReacted = false;
+  static bool apdsPureSampling = false;
+  static uint8_t apdsRgbSamples = 0;
+  static uint8_t apdsRgbAttempts = 0;
+  static uint32_t apdsRgbSumR = 0, apdsRgbSumG = 0, apdsRgbSumB = 0;
+  static unsigned long apdsNextSampleMs = 0;
+  static unsigned long apdsRetryColorAt = 0;
+  static unsigned long lastAlsReadMs = 0;
+  static unsigned long lastFlashLockUntil = 0;
+  static unsigned long lastContrastMs = 0;
+  static uint8_t lastOledContrast = 0xCF;
+  static float ambClr = 200.0f, ambR = 80.0f, ambG = 70.0f, ambB = 65.0f;
+  static bool ambInit = false;
+
+  // Polling ultrarapido: 12 ms (~83 Hz) durante swipe, 20 ms a riposo
+  unsigned long pollStep = gActive ? 12UL : 20UL;
+  if (now - apdsLastPollMs < pollStep) return;
+  apdsLastPollMs = now;
+
+  // 1. GESTURE UDLR (attivo quando NON stai tenendo fermo qualcosa davanti al floppy)
+  if (!apdsInspectActive) {
+    uint8_t gstat = 0, gflvl = 0;
+    bool fifoHasData = (apdsReadReg(0xAF, gstat) && (gstat & 0x01) && apdsReadReg(0xAE, gflvl) && gflvl > 0);
+    if (fifoHasData && (!gActive || (now - gStartMs < 320UL))) {
+      uint8_t toRead = min<uint8_t>(gflvl, 10);
+      for (uint8_t k = 0; k < toRead; k++) {
+        uint8_t raw[4];
+        if (apdsReadBlock(0xFC, raw, 4) != 4) break;
+        uint8_t u = raw[0], d = raw[1], l = raw[2], r = raw[3];
+        uint16_t avg4 = ((uint16_t)u + d + l + r) / 4;
+        uint8_t mx = max(max(u, d), max(l, r));
+        if (mx >= 24) {
+          if (!gActive) {
+            gActive = true;
+            gCount = 0;
+            gStartMs = now;
+            gHighHoldStartMs = 0;
+          }
+          if (avg4 >= 70) {
+            if (gHighHoldStartMs == 0) gHighHoldStartMs = now;
+          } else {
+            gHighHoldStartMs = 0;
+          }
+          if (gCount < 32) {
+            gBufU[gCount] = u; gBufD[gCount] = d; gBufL[gCount] = l; gBufR[gCount] = r;
+            gCount++;
+          }
+          gLastFifoMs = now;
+        }
+      }
+    } else if (gActive && (gHighHoldStartMs > 0 && (now - gHighHoldStartMs >= 220UL) && (now - gStartMs >= 300UL))) {
+      // Oggetto o mano tenuta ferma davanti al floppy (>300ms): entra subito in MODALITÀ ISPEZIONE FLOPPY!
+      gActive = false;
+      gCount = 0;
+      gHighHoldStartMs = 0;
+      apdsInspectActive = true;
+      apdsInspectReacted = false;
+      apdsPureSampling = true;
+      apdsRgbSamples = 0;
+      apdsRgbAttempts = 0;
+      apdsRgbSumR = apdsRgbSumG = apdsRgbSumB = 0;
+      apdsNextSampleMs = now + 115UL;
+      apdsWriteReg(0x80, 0x03); // Spegne LED IR (0 mA!) per 3 campionamenti RGB purissimi!
+      apdsWriteReg(0xAB, 0x04);
+      // Guarda subito in basso a destra verso la porta del floppy!
+      if (!oledIsOff && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+        targetX = 7.0f; targetY = 10.0f; targetEyeW = 38; targetEyeH = 44;
+      }
+    } else if (gActive && ((now - gLastFifoMs >= 65UL) || (now - gStartMs >= 320UL))) {
+      if (gCount >= 3 && (now - apdsLastActionMs >= 360UL)) {
+        uint8_t minU = 255, minD = 255, minL = 255, minR = 255;
+        uint8_t maxU = 0,   maxD = 0,   maxL = 0,   maxR = 0;
+        for (uint8_t i = 0; i < gCount; i++) {
+          if (gBufU[i] < minU) minU = gBufU[i];
+          if (gBufD[i] < minD) minD = gBufD[i];
+          if (gBufL[i] < minL) minL = gBufL[i];
+          if (gBufR[i] < minR) minR = gBufR[i];
+          if (gBufU[i] > maxU) maxU = gBufU[i];
+          if (gBufD[i] > maxD) maxD = gBufD[i];
+          if (gBufL[i] > maxL) maxL = gBufL[i];
+          if (gBufR[i] > maxR) maxR = gBufR[i];
+        }
+        uint8_t spanUD = max((uint8_t)(maxU - minU), (uint8_t)(maxD - minD));
+        uint8_t spanLR = max((uint8_t)(maxL - minL), (uint8_t)(maxR - minR));
+        if (max(spanUD, spanLR) >= 22) {
+          uint8_t q = max<uint8_t>(1, gCount / 3);
+          long sU0 = 0, sD0 = 0, sL0 = 0, sR0 = 0;
+          long sU1 = 0, sD1 = 0, sL1 = 0, sR1 = 0;
+          for (uint8_t i = 0; i < q; i++) {
+            sU0 += (gBufU[i] - minU); sD0 += (gBufD[i] - minD);
+            sL0 += (gBufL[i] - minL); sR0 += (gBufR[i] - minR);
+            uint8_t j = gCount - 1 - i;
+            sU1 += (gBufU[j] - minU); sD1 += (gBufD[j] - minD);
+            sL1 += (gBufL[j] - minL); sR1 += (gBufR[j] - minR);
+          }
+          int ud0 = (int)((sU0 - sD0) * 100L / (sU0 + sD0 + 4L));
+          int ud1 = (int)((sU1 - sD1) * 100L / (sU1 + sD1 + 4L));
+          int lr0 = (int)((sL0 - sR0) * 100L / (sL0 + sR0 + 4L));
+          int lr1 = (int)((sL1 - sR1) * 100L / (sL1 + sR1 + 4L));
+          int udDelta = ud1 - ud0;
+          int lrDelta = lr1 - lr0;
+
+          long wU = 0, wD = 0, wL = 0, wR = 0;
+          long tU = 0, tD = 0, tL = 0, tR = 0;
+          for (uint8_t i = 0; i < gCount; i++) {
+            int cu = gBufU[i] - minU, cd = gBufD[i] - minD;
+            int cl = gBufL[i] - minL, cr = gBufR[i] - minR;
+            tU += (long)i * cu; wU += cu;
+            tD += (long)i * cd; wD += cd;
+            tL += (long)i * cl; wL += cl;
+            tR += (long)i * cr; wR += cr;
+          }
+          int comUD = (int)((tU * 100L / (wU + 2L)) - (tD * 100L / (wD + 2L)));
+          int comLR = (int)((tL * 100L / (wL + 2L)) - (tR * 100L / (wR + 2L)));
+          udDelta += comUD / 2;
+          lrDelta += comLR / 2;
+
+          int effUD = (udDelta * 13) / 10;
+          int effLR = lrDelta;
+          if (abs(effUD) >= 18 || abs(effLR) >= 18) {
+            uint8_t sensorIdx;
+            if (abs(effLR) >= abs(effUD)) {
+              sensorIdx = (effLR > 0) ? 1 : 3;
+            } else {
+              sensorIdx = (effUD > 0) ? 2 : 0; // Parità pinhole verificata a 90° Orario!
+            }
+            uint8_t worldIdx = (sensorIdx + (uint8_t)apdsRot) & 0x03;
+            static const char* const DIR_NAMES[4] = {"SU", "DESTRA", "GIU", "SINISTRA"};
+            static const int8_t DIR_CODES[4] = {3, 1, 4, 2};
+            handleApdsGesture(DIR_NAMES[worldIdx], DIR_CODES[worldIdx], now);
+          }
+        }
+      }
+      gActive = false;
+      gCount = 0;
+      gHighHoldStartMs = 0;
+      apdsWriteReg(0xAB, 0x04);
+    }
+  }
+
+  // 2. CAMPIONAMENTO MULTIPLO PURO (3 letture con LED IR spento mentre guarda la porta floppy!)
+  if (apdsInspectActive && apdsPureSampling) {
+    // Mantiene lo sguardo fisso verso la porta del floppy mentre esamina l'oggetto!
+    if (!oledIsOff && !apdsPeekCovered && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+      targetX = 7.0f; targetY = 10.0f; targetEyeW = 38; targetEyeH = 44;
+    }
+    if ((long)(now - apdsNextSampleMs) < 0) return;
+    uint8_t rgb[8];
+    if (apdsReadBlock(0x94, rgb, 8) == 8) {
+      uint16_t clr = (uint16_t)rgb[0] | ((uint16_t)rgb[1] << 8);
+      uint16_t rr  = (uint16_t)rgb[2] | ((uint16_t)rgb[3] << 8);
+      uint16_t gg  = (uint16_t)rgb[4] | ((uint16_t)rgb[5] << 8);
+      uint16_t bb  = (uint16_t)rgb[6] | ((uint16_t)rgb[7] << 8);
+      apdsClear = clr; apdsR = rr; apdsG = gg; apdsB = bb;
+
+      // Se improvvisamente è una TORCIA / FLASH -> Occhiali da sole subito!
+      if (!oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
+          ambInit && clr > (uint16_t)(ambClr + 420.0f) && clr > (uint16_t)(ambClr * 1.65f)) {
+        apdsPureSampling = false;
+        apdsInspectReacted = true;
+        apdsLastActionMs = now;
+        lastFlashLockUntil = now + 4400UL;
+        strncpy(apdsLastGesture, "FLASH!", sizeof(apdsLastGesture) - 1);
+        apdsWriteReg(0x80, 0x07); // Riattiva PEN per accorgersi quando ti allontani
+        forceMoodInstant(MOOD_COOL);
+        stateDuration = 4500;
+        triggerSound(SND_VOICE_WHISTLE, 650);
+        return;
+      }
+
+      // Se è BUIO coperto (<45) -> passa subito a controllo Cucù!
+      if (clr < 45) {
+        apdsPureSampling = false;
+        apdsWriteReg(0x80, 0x07); // Riattiva PEN per verificare distanza Cucù
+        lastAlsReadMs = 0;
+        return;
+      }
+
+      apdsRgbSumR += rr; apdsRgbSumG += gg; apdsRgbSumB += bb;
+      apdsRgbSamples++;
+      apdsNextSampleMs = now + 115UL;
+
+      if (apdsRgbSamples >= 3) {
+        apdsPureSampling = false;
+        apdsWriteReg(0x80, 0x07); // Riattiva PEN (mantiene GEN spento finché non ti allontani!)
+        lastAlsReadMs = now;
+        uint32_t tot = apdsRgbSumR + apdsRgbSumG + apdsRgbSumB;
+        if (tot >= 90 && !apdsInspectReacted && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
+            (long)(now - lastFlashLockUntil) >= 0 && currentMood != MOOD_NOTIFY && currentMood != MOOD_THEREMIN) {
+          int16_t cr = (int16_t)((apdsRgbSumR * 1000UL) / tot);
+          int16_t cg = (int16_t)((apdsRgbSumG * 1000UL) / tot);
+          int16_t cb = (int16_t)max<int>(0, 1000 - cr - cg);
+          float aTot = max(30.0f, ambR + ambG + ambB);
+          int16_t acr = (int16_t)(ambR * 1000.0f / aTot);
+          int16_t acg = (int16_t)(ambG * 1000.0f / aTot);
+          int16_t acb = (int16_t)max<int>(0, 1000 - acr - acg);
+
+          int col = classifyApdsChroma(cr, cg, cb, acr, acg, acb);
+          if (col >= 0) {
+            apdsInspectReacted = true;
+            apdsLastActionMs = now;
+            static const char* const COL_LABELS[5] = {"ROSSO!", "VERDE!", "BLU!", "GIALLO!", "VIOLA!"};
+            static const Mood COL_MOODS[5] = {MOOD_LOVE, MOOD_MATRIX, MOOD_SHIVER, MOOD_STARSTRUCK, MOOD_MAGIC};
+            strncpy(apdsLastGesture, COL_LABELS[col], sizeof(apdsLastGesture) - 1);
+            if (col == 0 || col == 3) petHappiness = min(100, petHappiness + 6);
+            forceMoodInstant(COL_MOODS[col]);
+          } else if (apdsRgbAttempts < 2) {
+            // Non ancora riconosciuto (magari stavi posizionando l'oggetto): ritenta tra 550 ms!
+            apdsRgbAttempts++;
+            apdsRetryColorAt = now + 550UL;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // 3. MONITORAGGIO PROSSIMITÀ + LUCE (110 ms): gestisce Ingresso/Uscita Ispezione Floppy, Spavento veloce, Flash, Cucù e Contrasto!
+  if (!gActive && (now - lastAlsReadMs >= 110UL)) {
+    lastAlsReadMs = now;
+    uint8_t p = 0;
+    bool gotP = apdsReadReg(0x9C, p);
+    uint8_t rgb[8];
+    bool gotRgb = (apdsReadBlock(0x94, rgb, 8) == 8);
+
+    uint16_t newClr = apdsClear;
+    if (gotRgb) {
+      newClr = (uint16_t)rgb[0] | ((uint16_t)rgb[1] << 8);
+      apdsR  = (uint16_t)rgb[2] | ((uint16_t)rgb[3] << 8);
+      apdsG  = (uint16_t)rgb[4] | ((uint16_t)rgb[5] << 8);
+      apdsB  = (uint16_t)rgb[6] | ((uint16_t)rgb[7] << 8);
+    }
+
+    int relP = 0;
+    if (gotP) {
+      if (p < 46) {
+        if (p < apdsBaseProx) apdsBaseProx = p;
+        else if ((now / 2000UL) % 2 == 0 && apdsBaseProx < p) apdsBaseProx = (uint8_t)((apdsBaseProx * 7 + p) / 8);
+      }
+      relP = max(0, (int)p - (int)apdsBaseProx);
+    }
+
+    // Aggiorna riferimento luce/bianco stanza SOLO a riposo lontano
+    if (gotRgb && !apdsInspectActive && (!gotP || relP < 20) && newClr >= 35 && newClr < 1800) {
+      if (!ambInit) {
+        ambClr = (float)newClr; ambR = (float)max<uint16_t>(10, apdsR);
+        ambG = (float)max<uint16_t>(10, apdsG); ambB = (float)max<uint16_t>(10, apdsB);
+        ambInit = true;
+      } else {
+        ambClr = ambClr * 0.94f + (float)newClr * 0.06f;
+        ambR   = ambR   * 0.94f + (float)max<uint16_t>(10, apdsR) * 0.06f;
+        ambG   = ambG   * 0.94f + (float)max<uint16_t>(10, apdsG) * 0.06f;
+        ambB   = ambB   * 0.94f + (float)max<uint16_t>(10, apdsB) * 0.06f;
+      }
+    }
+
+    // A) FLASH / TORCIA IMPROVVISA -> Occhiali da sole protetti 4,4s!
+    if (gotRgb && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
+        currentMood != MOOD_NOTIFY && currentMood != MOOD_COOL && ambInit &&
+        newClr > (uint16_t)(ambClr + 420.0f) && newClr > (uint16_t)(ambClr * 1.65f) &&
+        (now - apdsLastActionMs >= 3200UL)) {
+      apdsLastActionMs = now;
+      lastFlashLockUntil = now + 4400UL;
+      apdsInspectReacted = true;
+      strncpy(apdsLastGesture, "FLASH!", sizeof(apdsLastGesture) - 1);
+      forceMoodInstant(MOOD_COOL);
+      stateDuration = 4500;
+      triggerSound(SND_VOICE_WHISTLE, 650);
+    }
+
+    if (gotP) {
+      // B) AVVICINAMENTO IMPROVVISO VELOCE -> Si spaventa E poi legge il colore!
+      if (!apdsInspectActive && !apdsPeekCovered && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide &&
+          (long)(now - lastFlashLockUntil) >= 0 &&
+          currentMood != MOOD_THEREMIN && currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY && currentMood != MOOD_COOL &&
+          p > 155 && (int)p - (int)apdsPrevProx > 70 && (now - apdsLastActionMs >= 2000UL)) {
+        apdsLastActionMs = now;
+        strncpy(apdsLastGesture, "SPAVENTO!", sizeof(apdsLastGesture) - 1);
+        forceMoodInstant(MOOD_SURPRISED);
         triggerSound(SND_SURPRISE, 320);
+        // Entra subito in ispezione per leggere il colore subito dopo lo spavento!
+        apdsInspectActive = true;
+        apdsInspectReacted = false;
+        apdsPureSampling = false;
+        apdsRgbAttempts = 0;
+        apdsRetryColorAt = now + 750UL;
+        apdsWriteReg(0x80, 0x07);
+        apdsWriteReg(0xAB, 0x04);
+      }
+
+      // C) INGRESSO / MANTENIMENTO / USCITA ISPEZIONE FLOPPY
+      if (!apdsInspectActive && relP >= 42) {
+        // Qualcosa avvicinato lentamente davanti al floppy -> guarda giù verso il floppy e fa 3 letture RGB!
+        apdsInspectActive = true;
+        apdsInspectReacted = false;
+        apdsPureSampling = true;
+        apdsRgbSamples = 0;
+        apdsRgbAttempts = 0;
+        apdsRgbSumR = apdsRgbSumG = apdsRgbSumB = 0;
+        apdsNextSampleMs = now + 115UL;
+        apdsWriteReg(0x80, 0x03); // Spegne IR per RGB puro
+        apdsWriteReg(0xAB, 0x04);
+      } else if (apdsInspectActive) {
+        if (relP < 25 && !apdsPeekCovered) {
+          // Ti sei ALLONTANATO -> rialza lo sguardo e torna subito pronto alle Gesture UDLR!
+          apdsInspectActive = false;
+          apdsInspectReacted = false;
+          apdsPureSampling = false;
+          apdsPeekStartMs = 0;
+          apdsRetryColorAt = 0;
+          apdsWriteReg(0xAB, 0x04);
+          apdsWriteReg(0x80, 0x47); // Riattiva GEN | PEN | AEN | PON!
+          if (!oledIsOff && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+            targetX = 0.0f; targetY = 0.0f; targetEyeW = 36; targetEyeH = 42;
+          }
+        } else {
+          // Resta vicino al floppy: guarda giù verso il floppy!
+          if (!oledIsOff && !apdsPeekCovered && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+            targetX = 7.0f; targetY = 10.0f; targetEyeW = 38; targetEyeH = 44;
+          }
+          // Se buio coperto (p >= 165 E luce < 45) -> GIOCO CUCÙ!
+          if ((long)(now - lastFlashLockUntil) >= 0 && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide &&
+              currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY && currentMood != MOOD_HOT_POTATO) {
+            bool isDarkCovered = (p >= 165) && (newClr < 45);
+            if (isDarkCovered) {
+              if (apdsPeekStartMs == 0) apdsPeekStartMs = now;
+              if (!apdsPeekCovered && (now - apdsPeekStartMs >= 550UL)) {
+                apdsPeekCovered = true;
+                apdsInspectReacted = true;
+                strncpy(apdsLastGesture, "CUCU...", sizeof(apdsLastGesture) - 1);
+                forceMoodInstant(MOOD_SHY);
+                triggerSound(SND_SHY, 400);
+              }
+            } else if (apdsPeekCovered && (relP < 40 || newClr > 80)) {
+              // Mano tolta dopo Cucù -> RIDE e torna pronto alle Gesture!
+              apdsPeekCovered = false;
+              apdsPeekStartMs = 0;
+              apdsInspectActive = false;
+              apdsInspectReacted = false;
+              apdsLastActionMs = now;
+              strncpy(apdsLastGesture, "CUCU!!", sizeof(apdsLastGesture) - 1);
+              petHappiness = min(100, petHappiness + 8);
+              apdsWriteReg(0xAB, 0x04);
+              apdsWriteReg(0x80, 0x47);
+              forceMoodInstant(MOOD_OVERJOYED);
+              triggerSound(SND_GIGGLE, 750);
+            } else if (!isDarkCovered) {
+              apdsPeekStartMs = 0;
+              // Eventuale nuovo tentativo lettura colore mentre l'oggetto è davanti con luce presente!
+              if (!apdsInspectReacted && newClr >= 55 && apdsRetryColorAt > 0 && (long)(now - apdsRetryColorAt) >= 0) {
+                apdsRetryColorAt = 0;
+                apdsPureSampling = true;
+                apdsRgbSamples = 0;
+                apdsRgbSumR = apdsRgbSumG = apdsRgbSumB = 0;
+                apdsNextSampleMs = now + 115UL;
+                apdsWriteReg(0x80, 0x03);
+              }
+            }
+          }
+        }
       }
       apdsPrevProx = p;
       apdsProx = p;
     }
 
-    uint8_t rgb[8];
-    if (apdsReadBlock(0x94, rgb, 8) == 8) {
-      apdsClear = (uint16_t)rgb[0] | ((uint16_t)rgb[1] << 8);
-      apdsR     = (uint16_t)rgb[2] | ((uint16_t)rgb[3] << 8);
-      apdsG     = (uint16_t)rgb[4] | ((uint16_t)rgb[5] << 8);
-      apdsB     = (uint16_t)rgb[6] | ((uint16_t)rgb[7] << 8);
+    if (gotRgb) {
+      apdsPrevClear = newClr;
+      apdsClear = newClr;
 
-      // Reazione ai colori RGB quando avvicini un oggetto colorato davanti al sensore!
-      if (!oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
-          currentMood != MOOD_THEREMIN && currentMood != MOOD_NOTIFY &&
-          apdsProx > 110 && apdsClear > 75 && (now - lastColorReactMs >= 4500UL) && (now - apdsLastActionMs >= 1500UL)) {
-        if ((uint32_t)apdsR * 10 > (uint32_t)apdsG * 16 && (uint32_t)apdsR * 10 > (uint32_t)apdsB * 16) {
-          lastColorReactMs = now; apdsLastActionMs = now; lastInteractionTime = now;
-          strncpy(apdsLastGesture, "ROSSO!", sizeof(apdsLastGesture) - 1);
-          petHappiness = min(100, petHappiness + 5);
-          forceMood(MOOD_LOVE);
-        } else if ((uint32_t)apdsG * 10 > (uint32_t)apdsR * 14 && (uint32_t)apdsG * 10 > (uint32_t)apdsB * 14) {
-          lastColorReactMs = now; apdsLastActionMs = now; lastInteractionTime = now;
-          strncpy(apdsLastGesture, "VERDE!", sizeof(apdsLastGesture) - 1);
-          forceMood(MOOD_MATRIX);
-        } else if ((uint32_t)apdsB * 10 > (uint32_t)apdsR * 15 && (uint32_t)apdsB * 10 > (uint32_t)apdsG * 13) {
-          lastColorReactMs = now; apdsLastActionMs = now; lastInteractionTime = now;
-          strncpy(apdsLastGesture, "BLU!", sizeof(apdsLastGesture) - 1);
-          forceMood(MOOD_SHIVER);
+      // D) Contrasto OLED Auto-Adattivo in base alla luce stanza (ogni 2,5s)
+      if (!oledIsOff && (now - lastContrastMs >= 2500UL)) {
+        lastContrastMs = now;
+        uint8_t wantContrast = (apdsClear < 35) ? 0x45 : ((apdsClear < 160) ? 0xA8 : 0xFF);
+        if (wantContrast != lastOledContrast) {
+          lastOledContrast = wantContrast;
+          oledSendCmd2(0x81, wantContrast);
         }
       }
 
-      // Opzionale: Buio nella stanza -> Sonno dolce (e risveglio quando riaccendi la luce!)
+      // E) Opzionale: Buio nella stanza -> Sonno dolce (e risveglio quando riaccendi la luce!)
       if (apdsDarkSleep && !alarmRinging && !jukeboxPlaying && !thereminActive && !pomodoroActive) {
         if (apdsClear < 16) {
           if (apdsDarkSinceMs == 0) apdsDarkSinceMs = now;
@@ -5248,7 +5888,7 @@ void handleWebRoot() {
   }
   html += "<div class='kv'><span>Sensore GY-521</span><b>" + mpuStr + "</b></div>";
   if (apdsConnected) {
-    html += "<div class='kv'><span>Sensore APDS-9960</span><b>OK | Gesto: " + String(apdsLastGesture) + " (Prox " + String(apdsProx) + ")</b></div>";
+    html += "<div class='kv'><span>Sensore APDS-9960</span><b>OK | " + String(apdsLastGesture) + " (#" + String(apdsGestureCount) + " &bull; Prox " + String(apdsProx) + " / Base " + String(apdsBaseProx) + ")</b></div>";
   }
   String bleStatusStr = !bleEnabled ? "Disattivo"
       : (bleAncsReady ? (String("iPhone (ANCS") + (bleAmsReady ? "+Musica" : "") + " &bull; Non lette: " + String((unsigned int)ancsUnreadCount) + ")")
@@ -5453,9 +6093,30 @@ void handleWebRoot() {
   html += "<label class='chk'><input type='checkbox' name='apds_en' value='1'";
   if (apdsEnabled) html += " checked";
   html += String("> Sensore Gesture APDS-9960 (0x39: ") + (apdsConnected ? "RILEVATO!" : "non montato") + ")</label>";
+  html += F("<label>Rotazione Sensore APDS-9960 (guardando fronte IR)</label>"
+            "<select name='apds_rot' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
+            "<option value='0'");
+  if (apdsRot == 0) html += " selected";
+  html += F(">0&deg; (Dritto)</option><option value='1'");
+  if (apdsRot == 1) html += " selected";
+  html += F(">90&deg; Orario (Destra)</option><option value='2'");
+  if (apdsRot == 2) html += " selected";
+  html += F(">180&deg; (Capovolto)</option><option value='3'");
+  if (apdsRot == 3) html += " selected";
+  html += F(">270&deg; Orario (Sinistra)</option></select>");
   html += "<label class='chk'><input type='checkbox' name='apds_dark' value='1'";
   if (apdsDarkSleep) html += " checked";
-  html += F("> APDS-9960: Buio stanza = Modalit&agrave; Sonno automatica</label></div>");
+  html += F("> APDS-9960: Buio stanza = Modalit&agrave; Sonno automatica</label>");
+  if (apdsConnected) {
+    html += F("<label style='margin-top:8px'>Apprendimento Colori RGB (metti il colore davanti al floppy e premi)</label>"
+              "<div class='grid' style='grid-template-columns:repeat(3,1fr)'>");
+    const char* cNames[6] = {"Rosso", "Verde", "Blu", "Giallo", "Viola", "Mano"};
+    for (int i = 0; i < 6; i++) {
+      html += "<a class='btn' href='/act?cmd=cal_c" + String(i) + "'>" + String(cNames[i]) + (apdsColors[i].custom ? " *" : "") + "</a>";
+    }
+    html += F("</div><div style='margin-top:6px'><a class='btn' href='/act?cmd=cal_reset' style='width:100%'>Reset Colori Default</a></div>");
+  }
+  html += F("</div>");
 
   html += F("<div class='card'><h3>Rete Amici (ESP-NOW &amp; Nome)</h3>");
   html += "<label>Hostname mDNS (es. macplus o macplus2)</label>"
@@ -5649,6 +6310,9 @@ void handleWebSave() {
   dualTouchEnabled = localServer.hasArg("dual_touch");
   apdsEnabled = localServer.hasArg("apds_en");
   apdsDarkSleep = localServer.hasArg("apds_dark");
+  if (localServer.hasArg("apds_rot")) {
+    apdsRot = constrain(localServer.arg("apds_rot").toInt(), 0, 3);
+  }
 
   preferences.begin("mac-pet", false);
   preferences.putBool("night_mode", nightModeEnabled);
@@ -5680,6 +6344,7 @@ void handleWebSave() {
   preferences.putBool("dual_touch", dualTouchEnabled);
   preferences.putBool("apds_en", apdsEnabled);
   preferences.putBool("apds_dark", apdsDarkSleep);
+  preferences.putInt("apds_rot", apdsRot);
   preferences.putString("city", savedCity);
   if (savedApiKey.length() > 0) preferences.putString("api_key", savedApiKey);
   preferences.end();
@@ -5832,6 +6497,13 @@ void handleWebAction() {
     else if (cmd == "test_alarm")   triggerAlarmRing(true);
     else if (cmd == "snooze_alarm") snoozeAlarm();
     else if (cmd == "stop_alarm")   stopAlarm();
+    else if (cmd == "cal_c0")       learnApdsColor(0);
+    else if (cmd == "cal_c1")       learnApdsColor(1);
+    else if (cmd == "cal_c2")       learnApdsColor(2);
+    else if (cmd == "cal_c3")       learnApdsColor(3);
+    else if (cmd == "cal_c4")       learnApdsColor(4);
+    else if (cmd == "cal_c5")       learnApdsColor(5);
+    else if (cmd == "cal_reset")    resetApdsColors();
     else if (cmd == "theremin") {
       if (thereminActive || currentMood == MOOD_THEREMIN) exitThereminMode();
       else enterThereminMode();
@@ -6027,9 +6699,34 @@ bool isWeatherDaytime() {
 // =========================================================================
 // SETUP & CALIBRAZIONE SENSORI SU CANALI SEPARATI
 // =========================================================================
+static void recoverI2cBus(int sdaPin, int sclPin) {
+  // Sblocca qualsiasi slave I2C (OLED o APDS-9960) rimasto a metà transazione durante un reset senza togliere corrente!
+  pinMode(sdaPin, INPUT_PULLUP);
+  pinMode(sclPin, OUTPUT);
+  digitalWrite(sclPin, HIGH);
+  delayMicroseconds(10);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(sclPin, LOW);
+    delayMicroseconds(10);
+    digitalWrite(sclPin, HIGH);
+    delayMicroseconds(10);
+  }
+  // Genera condizione STOP pulita
+  pinMode(sdaPin, OUTPUT);
+  digitalWrite(sdaPin, LOW);
+  delayMicroseconds(10);
+  digitalWrite(sclPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(sdaPin, HIGH);
+  delayMicroseconds(10);
+  pinMode(sdaPin, INPUT_PULLUP);
+  pinMode(sclPin, INPUT_PULLUP);
+}
+
 void setup() {
   Serial.begin(115200);
-  delay(1200);
+  Serial.setTxTimeoutMs(0); // Non bloccare mai Serial.print su USB-CDC nativo ESP32-C3 dopo chiusura esptool!
+  delay(400);
   pinMode(TOUCH_PIN, INPUT_PULLDOWN);  // Pull-down interno: zero falsi reset/tocchi su scheda nuda senza TTP223!
   pinMode(TOUCH2_PIN, INPUT_PULLDOWN); // Pull-down interno: zero falsi tocchi se GPIO 1 è scollegato sul pet standard!
 
@@ -6038,14 +6735,31 @@ void setup() {
   oledType = constrain(preferences.getInt("oled_type", 0), 0, 1);
   preferences.end();
 
-  // 1. Canale I2C Hardware (GPIO 8/9): Display OLED (0x3C) + APDS-9960 opzionale (0x39)
+  // 1. Canale I2C Hardware (GPIO 8/9): Recovery bus anti-blocco post-reset + Display OLED (0x3C) + APDS-9960 (0x39)
+  recoverI2cBus(OLED_SDA, OLED_SCL);
   Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setClock(100000);
+  scanHwI2cBus();
   Wire.setClock(400000);
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println(F("OLED non trovato su GPIO 8/9!"));
-    for (;;);
+  bool oledOk = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+      oledOk = true;
+      break;
+    }
+    Serial.printf("ATTENZIONE: OLED tentativo %d/3 fallito, recovery I2C...\n", attempt + 1);
+    Wire.end();
+    recoverI2cBus(OLED_SDA, OLED_SCL);
+    delay(120);
+    Wire.begin(OLED_SDA, OLED_SCL);
+    Wire.setClock(100000);
   }
-  applyOledDriverConfig();
+  if (oledOk) {
+    Serial.printf("OK: OLED inizializzato -> tipo=%d (%s)\n", oledType, oledType == 1 ? "SH1106 1.3\"" : "SSD1306 0.96\"");
+    applyOledDriverConfig();
+  } else {
+    Serial.println(F("ERRORE: OLED non trovato su GPIO 8/9 (proseguo comunque senza blocco)!"));
+  }
   initApds9960(); // Auto-rileva APDS-9960 su 0x39 (se non montato sul pet standard -> apdsConnected=false, zero overhead!)
 
   bool forcePortal = false;
@@ -6108,7 +6822,9 @@ void setup() {
   dualTouchEnabled = preferences.getBool("dual_touch", false);
   apdsEnabled = preferences.getBool("apds_en", true);
   apdsDarkSleep = preferences.getBool("apds_dark", false);
+  apdsRot = constrain(preferences.getInt("apds_rot", 1), 0, 3);
   preferences.end();
+  loadApdsColors();
 
   // 2. Canale I2C Software isolato (GPIO 7/10) dedicato SOLO al GY-521
   // La calibrazione dello zero è ritardata (5s dopo l'avvio + attesa fermo) per evitare errori mentre lo appoggi
@@ -6762,20 +7478,24 @@ void checkSensors(unsigned long now) {
         recentDynPeakTime = now;
       }
 
-      // MODALITÀ THEREMIN 6-DOF: inclina Destra/Sinistra per le note pentatoniche, Avanti/Indietro per vibrato & tono!
+      // MODALITÀ THEREMIN 6-DOF (e AIR-THEREMIN 55 Hz se la mano è davanti all'APDS-9960!)
       if (currentMood == MOOD_THEREMIN || thereminActive) {
-        float tRoll  = gyInvertX ? -(gravZ - baseAz) : (gravZ - baseAz);
-        float tPitch = (fabs(baseAy) > fabs(baseAx)) ? (gravX - baseAx) : (gravY - baseAy);
-        if (gyInvertY) tPitch = -tPitch;
-        float normRoll = constrain((tRoll + 5.6f) / 11.2f, 0.0f, 0.999f);
-        int idx = constrain((int)(normRoll * 10.0f), 0, 9);
-        thereminNoteIdx = (int8_t)idx;
-        thereminTargetHz = THEREMIN_SCALE_HZ[idx];
-        float normPitch = constrain((tPitch + 5.5f) / 11.0f, 0.0f, 1.0f);
-        thereminVibDepth = 0.004f + normPitch * 0.042f;
-        thereminBright = 0.18f + normPitch * 0.78f;
-        targetX = constrain(tRoll * 2.4f, -14.0f, 14.0f);
-        targetY = constrain(tPitch * 1.6f, -8.0f, 8.0f);
+        bool handAirControl = (apdsConnected && apdsEnabled &&
+                               (((int)apdsProx > (int)apdsThereminBase + 6) || (apdsThereminHandMs > 0 && (now - apdsThereminHandMs < 600UL))));
+        if (!handAirControl) {
+          float tRoll  = gyInvertX ? -(gravZ - baseAz) : (gravZ - baseAz);
+          float tPitch = (fabs(baseAy) > fabs(baseAx)) ? (gravX - baseAx) : (gravY - baseAy);
+          if (gyInvertY) tPitch = -tPitch;
+          float normRoll = constrain((tRoll + 5.6f) / 11.2f, 0.0f, 0.999f);
+          int idx = constrain((int)(normRoll * 10.0f), 0, 9);
+          thereminNoteIdx = (int8_t)idx;
+          thereminTargetHz = THEREMIN_SCALE_HZ[idx];
+          float normPitch = constrain((tPitch + 5.5f) / 11.0f, 0.0f, 1.0f);
+          thereminVibDepth = 0.004f + normPitch * 0.042f;
+          thereminBright = 0.18f + normPitch * 0.78f;
+          targetX = constrain(tRoll * 2.4f, -14.0f, 14.0f);
+          targetY = constrain(tPitch * 1.6f, -8.0f, 8.0f);
+        }
         stateStartTime = now;
         lastInteractionTime = now;
         return;
@@ -7104,8 +7824,75 @@ void checkSensors(unsigned long now) {
 // =========================================================================
 // LOOP PRINCIPALE (60 FPS)
 // =========================================================================
+static unsigned long diagFreezeUntil = 0;
+
+static void handleSerialDiag(unsigned long now) {
+  if (!Serial.available()) return;
+  char cmd = (char)Serial.read();
+  if (cmd == '\r' || cmd == '\n' || cmd == ' ') return;
+
+  if (cmd == 'T' || cmd == 't' || cmd == 'R' || cmd == 'r') {
+    bool flip = (cmd == 'R' || cmd == 'r');
+    oledSendCmd1(flip ? 0xC0 : 0xC8);
+    display.clearDisplay();
+    display.drawRect(0, 0, 128, 64, SSD1306_WHITE);
+    display.fillRect(2, 2, 124, 13, SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_BLACK);
+    display.setCursor(16, 5);
+    display.print(flip ? "FLIP 180 (Y=0..15)" : "TOP Y=0..15 OK!");
+    display.setTextColor(SSD1306_WHITE);
+    display.drawFastHLine(0, 16, 128, SSD1306_WHITE);
+    display.drawFastHLine(0, 32, 128, SSD1306_WHITE);
+    display.drawFastHLine(0, 48, 128, SSD1306_WHITE);
+    display.setCursor(18, 21); display.print("P2-3: Y=16..31");
+    display.setCursor(18, 37); display.print("P4-5: Y=32..47");
+    display.setCursor(18, 53); display.print("P6-7: Y=48..63");
+    flushOledDisplay();
+    diagFreezeUntil = now + 8000UL;
+    Serial.printf("DIAG OLED %s attivo per 8s (oledType=%d)\n", flip ? "FLIP 180 (0xC0)" : "GRID 128x64 (0xC8)", oledType);
+  } else if (cmd == 'F' || cmd == 'f') {
+    display.fillRect(0, 0, 128, 64, SSD1306_WHITE);
+    flushOledDisplay();
+    diagFreezeUntil = now + 5000UL;
+    Serial.printf("DIAG OLED FULL WHITE (0xFF su 128x64) per 5s (oledType=%d)\n", oledType);
+  } else if (cmd == '0' || cmd == '1') {
+    oledType = (cmd == '1') ? 1 : 0;
+    oledSendCmd1(0xC8);
+    applyOledDriverConfig();
+    Serial.printf("DIAG OLED switch -> oledType=%d\n", oledType);
+  } else if (cmd == 'G' || cmd == 'g') {
+    uint8_t id = 0, en = 0, st = 0, pd = 0, gs = 0, gf = 0;
+    bool okId = apdsReadReg(0x92, id);
+    apdsReadReg(0x80, en);
+    apdsReadReg(0x93, st);
+    apdsReadReg(0x9C, pd);
+    apdsReadReg(0xAF, gs);
+    apdsReadReg(0xAE, gf);
+    Serial.printf("DIAG APDS: conn=%d en=%d ack=%d ID=0x%02X ENABLE=0x%02X STAT=0x%02X PROX=%u CLR=%u RGB=(%u,%u,%u) GSTAT=0x%02X GFLVL=%u last=%s\n",
+                  apdsConnected ? 1 : 0, apdsEnabled ? 1 : 0, okId ? 1 : 0,
+                  id, en, st, (unsigned)pd, (unsigned)apdsClear,
+                  (unsigned)apdsR, (unsigned)apdsG, (unsigned)apdsB, gs, (unsigned)gf, apdsLastGesture);
+  } else if (cmd == 'A' || cmd == 'a') {
+    savedVolume = 100;
+    playWebSynthNote(880.0f, 900);
+    Serial.printf("DIAG AUDIO: ready=%d vol=%d%% night=%d activeSnd=%d -> Tone 880Hz 900ms inviato su BCLK=%d LRC=%d DIN=%d\n",
+                  audioReady ? 1 : 0, savedVolume, cachedNightAudio ? 1 : 0, (int)activeSound,
+                  I2S_BCLK, I2S_LRC, I2S_DIN);
+  }
+}
+
 void loop() {
   unsigned long now = millis();
+  handleSerialDiag(now);
+  if (diagFreezeUntil != 0) {
+    if ((long)(now - diagFreezeUntil) < 0) {
+      delay(20);
+      return;
+    }
+    diagFreezeUntil = 0;
+    oledSendCmd1(0xC8); // Ripristina orientamento normale dopo eventuale test FLIP
+  }
 
   cachedNightAudio = isNightHours();
   applyPendingWeatherIfReady();
