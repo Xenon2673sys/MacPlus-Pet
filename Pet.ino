@@ -404,6 +404,20 @@ float geoCacheLat = 41.8919f;
 float geoCacheLon = 12.5113f;
 bool geoCacheValid = false;
 
+// --- Modalità "Scrivania Pro" (Previsioni prossime 6 ore Open-Meteo gratis + Avviso Ombrellino!) ---
+bool deskProEnabled = true;    // Salvato su Preferences ("desk_pro")
+unsigned long lastDeskProCameoTime = 0;
+unsigned long lastRainAlertSoundTime = 0;
+const unsigned long DESK_PRO_CAMEO_INTERVAL = 75UL * 1000UL;
+bool hourlyValid = false;
+int8_t hourlyHour[6] = {0, 0, 0, 0, 0, 0};     // +1h..+6h ora locale (0..23)
+int8_t hourlyTemp[6] = {0, 0, 0, 0, 0, 0};     // °C arrotondati
+int16_t hourlyCode[6] = {800, 800, 800, 800, 800, 800};
+uint8_t hourlyProb[6] = {0, 0, 0, 0, 0, 0};    // Probabilità pioggia 0..100%
+int8_t rainInHours = 0;        // 0=asciutto 6h, 1..6=pioggia/neve/temporale tra N ore
+uint8_t rainAlertProb = 0;
+int16_t rainAlertCode = 800;
+
 // Struttura per fetch meteo asincrono (FreeRTOS non bloccante)
 struct WeatherSnapshot {
   bool valid;
@@ -414,11 +428,19 @@ struct WeatherSnapshot {
   time_t sunset;
   uint8_t source;
   char desc[24];
+  bool hourlyValid;
+  int8_t hourlyHour[6];
+  int8_t hourlyTemp[6];
+  int16_t hourlyCode[6];
+  uint8_t hourlyProb[6];
+  int8_t rainInHours;
+  uint8_t rainAlertProb;
+  int16_t rainAlertCode;
 };
 void fetchWeatherSync(struct WeatherSnapshot &out);
 volatile bool weatherFetchInProgress = false;
 volatile bool hasPendingWeather = false;
-WeatherSnapshot pendingWeather = {false, 800, 0.0f, 0, 0, 0, 0, "ATTESA DATI"};
+WeatherSnapshot pendingWeather = {false, 800, 0.0f, 0, 0, 0, 0, "ATTESA DATI", false, {0,0,0,0,0,0}, {0,0,0,0,0,0}, {800,800,800,800,800,800}, {0,0,0,0,0,0}, 0, 0, 800};
 
 const unsigned long WEATHER_INTERVAL = 10UL * 60UL * 1000UL;   // Aggiornamento API ogni 10 minuti
 const unsigned long WEATHER_RETRY_INTERVAL = 20UL * 1000UL;    // Retry rapido ogni 20s se WiFi connesso ma meteo ancora in attesa
@@ -522,7 +544,8 @@ enum Mood {
   MOOD_SIMON,
   MOOD_SCREENSAVER,
   MOOD_TUG_OF_WAR,
-  MOOD_LEVEL_UP
+  MOOD_LEVEL_UP,
+  MOOD_DESK_PRO
 };
 
 // --- Effetti Audio ---
@@ -2865,7 +2888,7 @@ static int mapWmoToOwmCode(int wmo) {
   return 800;
 }
 
-static bool fetchOpenMeteo(struct WeatherSnapshot &out) {
+static bool fetchOpenMeteo(struct WeatherSnapshot &out, bool hourlyOnly = false) {
   String rawCity = String(savedCity);
   rawCity.trim();
   if (rawCity.length() == 0) rawCity = "Roma";
@@ -2906,41 +2929,75 @@ static bool fetchOpenMeteo(struct WeatherSnapshot &out) {
     }
     httpGeo.end();
     if (!gotCoords) {
-      strncpy(out.desc, "CITTA NON TROVATA", sizeof(out.desc) - 1);
-      out.desc[sizeof(out.desc) - 1] = '\0';
+      if (!hourlyOnly) {
+        strncpy(out.desc, "CITTA NON TROVATA", sizeof(out.desc) - 1);
+        out.desc[sizeof(out.desc) - 1] = '\0';
+      }
       return false;
     }
   }
 
-  // 2. Scarica meteo attuale + alba/tramonto (unixtime) da Open-Meteo (0 API Key, gratuito!)
-  char mUrl[240];
+  // 2. Scarica meteo attuale + previsioni prossime 6 ore + alba/tramonto (unixtime) da Open-Meteo (0 API Key, ~900B!)
+  char mUrl[300];
   snprintf(mUrl, sizeof(mUrl),
            "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
            "&current=temperature_2m,relative_humidity_2m,weather_code"
-           "&daily=sunrise,sunset&timeformat=unixtime&forecast_days=1",
+           "&hourly=temperature_2m,weather_code,precipitation_probability"
+           "&daily=sunrise,sunset&timeformat=unixtime&forecast_hours=7&forecast_days=1",
            geoCacheLat, geoCacheLon);
 
   HTTPClient httpM;
   httpM.begin(mUrl);
-  httpM.setTimeout(3500);
+  httpM.setTimeout(3800);
   int mCode = httpM.GET();
   bool ok = false;
   if (mCode == HTTP_CODE_OK) {
     String mPayload = httpM.getString();
     JsonDocument mDoc;
-    if (!deserializeJson(mDoc, mPayload) && !mDoc["current"]["temperature_2m"].isNull()) {
-      int wmo = mDoc["current"]["weather_code"].as<int>();
-      out.code = mapWmoToOwmCode(wmo);
-      String d = getWeatherDescIT(out.code);
-      strncpy(out.desc, d.c_str(), sizeof(out.desc) - 1);
-      out.desc[sizeof(out.desc) - 1] = '\0';
-      out.temp = mDoc["current"]["temperature_2m"].as<float>();
-      out.hum  = mDoc["current"]["relative_humidity_2m"].as<int>();
-      if (mDoc["daily"]["sunrise"].size() > 0) out.sunrise = mDoc["daily"]["sunrise"][0].as<long>();
-      if (mDoc["daily"]["sunset"].size() > 0)  out.sunset  = mDoc["daily"]["sunset"][0].as<long>();
-      out.source = 2; // Open-Meteo (Gratis)
-      out.valid = true;
-      ok = true;
+    if (!deserializeJson(mDoc, mPayload)) {
+      if (!hourlyOnly && !mDoc["current"]["temperature_2m"].isNull()) {
+        int wmo = mDoc["current"]["weather_code"].as<int>();
+        out.code = mapWmoToOwmCode(wmo);
+        String d = getWeatherDescIT(out.code);
+        strncpy(out.desc, d.c_str(), sizeof(out.desc) - 1);
+        out.desc[sizeof(out.desc) - 1] = '\0';
+        out.temp = mDoc["current"]["temperature_2m"].as<float>();
+        out.hum  = mDoc["current"]["relative_humidity_2m"].as<int>();
+        if (mDoc["daily"]["sunrise"].size() > 0) out.sunrise = mDoc["daily"]["sunrise"][0].as<long>();
+        if (mDoc["daily"]["sunset"].size() > 0)  out.sunset  = mDoc["daily"]["sunset"][0].as<long>();
+        out.source = 2; // Open-Meteo (Gratis)
+        out.valid = true;
+        ok = true;
+      }
+      // Parsing previsioni prossime 6 ore (+1h..+6h) per Scrivania Pro & Avviso Ombrellino!
+      JsonArray hTimes = mDoc["hourly"]["time"];
+      JsonArray hTemps = mDoc["hourly"]["temperature_2m"];
+      JsonArray hCodes = mDoc["hourly"]["weather_code"];
+      JsonArray hProbs = mDoc["hourly"]["precipitation_probability"];
+      if (hTimes.size() >= 7 && hTemps.size() >= 7 && hCodes.size() >= 7) {
+        out.rainInHours = 0;
+        out.rainAlertProb = 0;
+        out.rainAlertCode = 800;
+        for (int k = 0; k < 6; k++) {
+          time_t ts = (time_t)hTimes[k + 1].as<long>();
+          struct tm htm;
+          localtime_r(&ts, &htm);
+          out.hourlyHour[k] = (int8_t)htm.tm_hour;
+          out.hourlyTemp[k] = (int8_t)constrain((int)lroundf(hTemps[k + 1].as<float>()), -40, 60);
+          int owmC = mapWmoToOwmCode(hCodes[k + 1].as<int>());
+          out.hourlyCode[k] = (int16_t)owmC;
+          uint8_t pr = (hProbs.size() >= 7) ? (uint8_t)constrain(hProbs[k + 1].as<int>(), 0, 100) : 0;
+          out.hourlyProb[k] = pr;
+          bool wetCode = (owmC >= 200 && owmC < 700);
+          if (out.rainInHours == 0 && (wetCode || pr >= 45)) {
+            out.rainInHours = (int8_t)(k + 1); // Tra 1..6 ore!
+            out.rainAlertProb = (pr > 0) ? pr : 60;
+            out.rainAlertCode = wetCode ? (int16_t)owmC : 500;
+          }
+        }
+        out.hourlyValid = true;
+        if (hourlyOnly) ok = true;
+      }
     }
   }
   httpM.end();
@@ -2955,6 +3012,16 @@ void fetchWeatherSync(struct WeatherSnapshot &out) {
   out.sunrise = sunriseTime;
   out.sunset = sunsetTime;
   out.source = weatherSource;
+  out.hourlyValid = hourlyValid;
+  for (int k = 0; k < 6; k++) {
+    out.hourlyHour[k] = hourlyHour[k];
+    out.hourlyTemp[k] = hourlyTemp[k];
+    out.hourlyCode[k] = hourlyCode[k];
+    out.hourlyProb[k] = hourlyProb[k];
+  }
+  out.rainInHours = rainInHours;
+  out.rainAlertProb = rainAlertProb;
+  out.rainAlertCode = rainAlertCode;
   strncpy(out.desc, weatherDesc.c_str(), sizeof(out.desc) - 1);
   out.desc[sizeof(out.desc) - 1] = '\0';
 
@@ -2989,6 +3056,8 @@ void fetchWeatherSync(struct WeatherSnapshot &out) {
         out.source = 1; // OpenWeatherMap
         out.valid = true;
         http.end();
+        // Scarica comunque le previsioni orarie gratuite da Open-Meteo per Scrivania Pro!
+        fetchOpenMeteo(out, true);
         return;
       }
     }
@@ -2997,7 +3066,7 @@ void fetchWeatherSync(struct WeatherSnapshot &out) {
   }
 
   // Sorgente gratuita predefinita: Open-Meteo (zero API Key!)
-  fetchOpenMeteo(out);
+  fetchOpenMeteo(out, false);
 }
 
 void weatherFetchTask(void *pvParameters) {
@@ -3012,7 +3081,7 @@ void weatherFetchTask(void *pvParameters) {
 void startAsyncWeatherFetch() {
   if (weatherFetchInProgress || WiFi.status() != WL_CONNECTED) return;
   weatherFetchInProgress = true;
-  if (xTaskCreate(weatherFetchTask, "weatherTask", 6144, NULL, 1, NULL) != pdPASS) {
+  if (xTaskCreate(weatherFetchTask, "weatherTask", 7168, NULL, 1, NULL) != pdPASS) {
     weatherFetchInProgress = false;
   }
 }
@@ -3028,6 +3097,18 @@ void applyPendingWeatherIfReady() {
   sunsetTime    = pendingWeather.sunset;
   weatherSource = pendingWeather.source;
   weatherDesc   = String(pendingWeather.desc);
+  if (pendingWeather.hourlyValid) {
+    hourlyValid = true;
+    for (int k = 0; k < 6; k++) {
+      hourlyHour[k] = pendingWeather.hourlyHour[k];
+      hourlyTemp[k] = pendingWeather.hourlyTemp[k];
+      hourlyCode[k] = pendingWeather.hourlyCode[k];
+      hourlyProb[k] = pendingWeather.hourlyProb[k];
+    }
+    rainInHours   = pendingWeather.rainInHours;
+    rainAlertProb = pendingWeather.rainAlertProb;
+    rainAlertCode = pendingWeather.rainAlertCode;
+  }
 }
 
 // Lettura ora locale istantanea e non bloccante (nessun delay se NTP non sincronizzato)
@@ -6600,6 +6681,7 @@ const char* getMoodLabel(enum Mood m) {
     case MOOD_SCREENSAVER: return "Salvaschermo Mac!";
     case MOOD_TUG_OF_WAR: return "Tiro alla Fune 2x!";
     case MOOD_LEVEL_UP: return "LEVEL UP!";
+    case MOOD_DESK_PRO: return "Scrivania Pro (Previsioni)";
     default: return "Animazione";
   }
 }
@@ -6711,6 +6793,19 @@ void handleWebRoot() {
   html += "<div class='kv'><span>Energia</span><b>" + String(petEnergy) + "%</b></div>"
           "<div class='meter'><div style='width:" + String(petEnergy) + "%'></div></div>";
   html += "<div class='kv'><span>Meteo</span><b>" + weatherStr + "</b></div>";
+  String deskProStr = deskProEnabled ? "ATTIVA" : "Spenta";
+  if (hourlyValid) {
+    if (rainInHours > 0) {
+      const char *wKind = (rainAlertCode >= 600 && rainAlertCode < 700) ? "NEVE"
+                          : ((rainAlertCode >= 200 && rainAlertCode < 300) ? "TEMPORALE" : "PIOGGIA");
+      deskProStr += " &bull; " + String(wKind) + " tra " + String(rainInHours) + "h (" + String(rainAlertProb) + "%)!";
+    } else {
+      int8_t mn = hourlyTemp[0], mx = hourlyTemp[0];
+      for (int k = 1; k < 6; k++) { if (hourlyTemp[k] < mn) mn = hourlyTemp[k]; if (hourlyTemp[k] > mx) mx = hourlyTemp[k]; }
+      deskProStr += " &bull; 6h Asciutto (" + String(mn) + ".." + String(mx) + "&deg;C)";
+    }
+  }
+  html += "<div class='kv'><span>Scrivania Pro</span><b>" + deskProStr + "</b></div>";
   html += "<div class='kv'><span>Festivit&agrave; (Auto)</span><b>" + String(getHolidayName(getActiveHoliday())) + "</b></div>";
   html += "<div class='kv'><span>Pomodoro</span><b>" + pomoStr + "</b></div>";
   String alarmStr = "Spenta";
@@ -6813,7 +6908,10 @@ void handleWebRoot() {
             "<a class='btn' href='/act?cmd=dice'>Lancia Dado</a>"
             "<a class='btn' href='/act?cmd=mac'>Happy Mac</a>"
             "<a class='btn' href='/act?cmd=weather'>Meteo</a>"
-            "<a class='btn' href='/act?cmd=clock'>Orologio</a>"
+            "<a class='btn' href='/act?cmd=deskpro'>Previsioni Ore</a>"
+            "<a class='btn' href='/act?cmd=toggle_deskpro'>");
+  html += deskProEnabled ? F("Scrivania Pro: ON") : F("Scrivania Pro: OFF");
+  html += F("</a><a class='btn' href='/act?cmd=clock'>Orologio</a>"
             "<a class='btn' href='/act?cmd=starwars'>Star Wars</a>"
             "<a class='btn' href='/act?cmd=stranger'>Stranger</a>"
             "<a class='btn' href='/act?cmd=matrix'>Matrix</a>"
@@ -7078,6 +7176,9 @@ void handleWebRoot() {
   if (talkLevel == 4) html += " selected";
   html += F(">Logorroico (1 gag ogni ~7 sec)</option></select>");
 
+  html += "<label class='chk'><input type='checkbox' name='desk_pro' value='1'";
+  if (deskProEnabled) html += " checked";
+  html += F("> Modalit&agrave; Scrivania Pro (alterna micro-widget previsioni prossime 6 ore &amp; avviso ombrellino)</label>");
   html += "<label>Citt&agrave; Meteo (es. Roma, Milano, London,GB)</label>"
           "<input type='text' name='city' maxlength='39' value='" + htmlEscape(String(savedCity)) + "'>";
 
@@ -7221,6 +7322,7 @@ void handleWebSave() {
     oledType = constrain(localServer.arg("oled_type").toInt(), 0, 1);
   }
   dualTouchEnabled = localServer.hasArg("dual_touch");
+  deskProEnabled = localServer.hasArg("desk_pro");
   apdsEnabled = localServer.hasArg("apds_en");
   apdsDarkSleep = localServer.hasArg("apds_dark");
   if (localServer.hasArg("apds_rot")) {
@@ -7257,6 +7359,7 @@ void handleWebSave() {
   preferences.putBool("alarm_rep", alarmRepeatDaily);
   preferences.putInt("oled_type", oledType);
   preferences.putBool("dual_touch", dualTouchEnabled);
+  preferences.putBool("desk_pro", deskProEnabled);
   preferences.putBool("apds_en", apdsEnabled);
   preferences.putBool("apds_dark2", apdsDarkSleep);
   preferences.putInt("apds_rot", apdsRot);
@@ -7396,6 +7499,24 @@ void handleWebAction() {
     else if (cmd == "ams_prev")   { sendAmsRemoteCommand(0x04); }
     else if (cmd == "mac")        forceMood(MOOD_HAPPY_MAC);
     else if (cmd == "weather")    { weatherVariant = (weatherVariant + 1) % 2; forceMood(MOOD_WEATHER); }
+    else if (cmd == "deskpro")    {
+      if (!hourlyValid && WiFi.status() == WL_CONNECTED) startAsyncWeatherFetch();
+      lastDeskProCameoTime = now;
+      forceMood(MOOD_DESK_PRO);
+    }
+    else if (cmd == "toggle_deskpro") {
+      deskProEnabled = !deskProEnabled;
+      preferences.begin("mac-pet", false);
+      preferences.putBool("desk_pro", deskProEnabled);
+      preferences.end();
+      if (deskProEnabled) {
+        if (!hourlyValid && WiFi.status() == WL_CONNECTED) startAsyncWeatherFetch();
+        lastDeskProCameoTime = now;
+        forceMood(MOOD_DESK_PRO);
+      } else {
+        forceMood(MOOD_IDLE);
+      }
+    }
     else if (cmd == "clock")      forceMood(MOOD_CLOCK);
     else if (cmd == "starwars")   forceMood(MOOD_STARWARS);
     else if (cmd == "stranger")   forceMood(MOOD_STRANGER);
@@ -8013,6 +8134,7 @@ void setup() {
   alarmRepeatDaily = preferences.getBool("alarm_rep", true);
   oledType = constrain(preferences.getInt("oled_type", 0), 0, 1);
   dualTouchEnabled = preferences.getBool("dual_touch", false);
+  deskProEnabled = preferences.getBool("desk_pro", true);
   apdsEnabled = preferences.getBool("apds_en", true);
   apdsDarkSleep = preferences.getBool("apds_dark2", true);
   apdsRot = constrain(preferences.getInt("apds_rot", 1), 0, 3);
@@ -9927,8 +10049,14 @@ void scheduleNextMood() {
     return;
   }
 
-  // 6. Fase calma silenziosa: si guarda intorno (IDLE/LOOK) + eventuale Meteo silenzioso o Pre-nanna!
+  // 6. Fase calma silenziosa: si guarda intorno (IDLE/LOOK) + Scrivania Pro (Previsioni Ore) + Meteo o Pre-nanna!
   allowAutoSoundWindow = false;
+  if (deskProEnabled && hourlyValid && (now - lastDeskProCameoTime >= DESK_PRO_CAMEO_INTERVAL) &&
+      currentMood != MOOD_DESK_PRO && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+    lastDeskProCameoTime = now;
+    nextMood = MOOD_DESK_PRO; // Micro-widget Scrivania Pro (previsioni prossime ore & ombrellino!)
+    return;
+  }
   if (weatherValid && (now - lastWeatherCameoTime >= WEATHER_CAMEO_INTERVAL) &&
       currentMood != MOOD_WEATHER_REACT && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
     lastWeatherCameoTime = now;
@@ -10221,6 +10349,14 @@ void applyMoodTargets(enum Mood m) {
     case MOOD_LEVEL_UP:
       stateDuration = 5400;
       triggerSound(SND_LEVEL_UP, 2500);
+      break;
+    case MOOD_DESK_PRO:
+      stateDuration = (hourlyValid && rainInHours > 0) ? 7600 : 6200;
+      if (hourlyValid && rainInHours > 0 && rainInHours <= 3 && !cachedNightAudio &&
+          (millis() - lastRainAlertSoundTime > 1800000UL || lastRainAlertSoundTime == 0)) {
+        lastRainAlertSoundTime = millis();
+        triggerSound(SND_CHATTER_CURIOUS, 480);
+      }
       break;
   }
 }
@@ -14167,6 +14303,221 @@ void renderFace(unsigned long now, unsigned long elapsed) {
         int xw = (int)strlen(xpBuf) * 6;
         display.setCursor(max(8, 64 - xw / 2), 49);
         display.print(xpBuf);
+      }
+      break;
+    }
+
+    // --- MODALITA "SCRIVANIA PRO": MICRO-WIDGET PREVISIONI PROSSIME ORE & OMBRELLINO (y = 10..62) ---
+    case MOOD_DESK_PRO: {
+      auto drawMiniWIcon = [&](int cx, int cy, int code) {
+        if (code == 800) {
+          // Sole con raggi animati
+          display.fillCircle(cx, cy, 3, SSD1306_WHITE);
+          display.drawFastHLine(cx - 6, cy, 2, SSD1306_WHITE);
+          display.drawFastHLine(cx + 5, cy, 2, SSD1306_WHITE);
+          display.drawFastVLine(cx, cy - 6, 2, SSD1306_WHITE);
+          display.drawFastVLine(cx, cy + 5, 2, SSD1306_WHITE);
+          if ((now / 360) % 2 == 0) {
+            display.drawPixel(cx - 4, cy - 4, SSD1306_WHITE);
+            display.drawPixel(cx + 4, cy - 4, SSD1306_WHITE);
+            display.drawPixel(cx - 4, cy + 4, SSD1306_WHITE);
+            display.drawPixel(cx + 4, cy + 4, SSD1306_WHITE);
+          }
+        } else if (code == 801 || code == 802) {
+          // Sole + Nuvola
+          display.fillCircle(cx + 4, cy - 3, 2, SSD1306_WHITE);
+          display.fillCircle(cx - 3, cy + 1, 3, SSD1306_WHITE);
+          display.fillCircle(cx + 1, cy, 3, SSD1306_WHITE);
+          display.fillRect(cx - 3, cy + 1, 7, 4, SSD1306_WHITE);
+        } else if (code >= 700 && code < 800) {
+          // Nebbia / Foschia
+          display.drawFastHLine(cx - 6, cy - 3, 12, SSD1306_WHITE);
+          display.drawFastHLine(cx - 4, cy,     10, SSD1306_WHITE);
+          display.drawFastHLine(cx - 6, cy + 3, 11, SSD1306_WHITE);
+        } else if (code >= 200 && code < 300) {
+          // Temporale (Nuvola + Fulmine)
+          display.fillCircle(cx - 3, cy - 2, 3, SSD1306_WHITE);
+          display.fillCircle(cx + 2, cy - 2, 3, SSD1306_WHITE);
+          display.fillRect(cx - 3, cy - 2, 6, 4, SSD1306_WHITE);
+          if ((now / 240) % 2 == 0) {
+            display.drawLine(cx + 1, cy + 2, cx - 2, cy + 5, SSD1306_WHITE);
+            display.drawFastHLine(cx - 2, cy + 5, 4, SSD1306_WHITE);
+            display.drawLine(cx + 1, cy + 5, cx - 1, cy + 8, SSD1306_WHITE);
+          }
+        } else if (code >= 300 && code < 600) {
+          // Pioggia (Nuvola + Gocce animate)
+          display.fillCircle(cx - 3, cy - 2, 3, SSD1306_WHITE);
+          display.fillCircle(cx + 2, cy - 2, 3, SSD1306_WHITE);
+          display.fillRect(cx - 3, cy - 2, 6, 4, SSD1306_WHITE);
+          int dropOff = (int)((now / 150) % 3);
+          display.drawLine(cx - 4, cy + 3 + dropOff, cx - 5, cy + 5 + dropOff, SSD1306_WHITE);
+          display.drawLine(cx,     cy + 4 + ((dropOff + 1) % 3), cx - 1, cy + 6 + ((dropOff + 1) % 3), SSD1306_WHITE);
+          display.drawLine(cx + 4, cy + 3 + ((dropOff + 2) % 3), cx + 3, cy + 5 + ((dropOff + 2) % 3), SSD1306_WHITE);
+        } else if (code >= 600 && code < 700) {
+          // Neve (Nuvola + Fiocchi)
+          display.fillCircle(cx - 3, cy - 2, 3, SSD1306_WHITE);
+          display.fillCircle(cx + 2, cy - 2, 3, SSD1306_WHITE);
+          display.fillRect(cx - 3, cy - 2, 6, 4, SSD1306_WHITE);
+          int flk = (int)((now / 260) % 3);
+          display.drawPixel(cx - 4 + (flk % 2), cy + 4 + flk, SSD1306_WHITE);
+          display.drawPixel(cx + 1 - (flk % 2), cy + 5 + ((flk + 1) % 3), SSD1306_WHITE);
+          display.drawPixel(cx + 4,             cy + 3 + ((flk + 2) % 3), SSD1306_WHITE);
+        } else {
+          // Nuvoloso
+          display.fillCircle(cx - 4, cy + 1, 3, SSD1306_WHITE);
+          display.fillCircle(cx,     cy - 1, 4, SSD1306_WHITE);
+          display.fillCircle(cx + 4, cy + 1, 3, SSD1306_WHITE);
+          display.fillRect(cx - 4, cy + 1, 9, 4, SSD1306_WHITE);
+        }
+      };
+
+      // Cornice Classic Mac OS (y = 10..62)
+      display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+      display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+
+      struct tm tiNow;
+      char hhmm[8] = "--:--";
+      if (getFastLocalTime(tiNow)) {
+        snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tiNow.tm_hour, tiNow.tm_min);
+      }
+
+      if (!hourlyValid) {
+        display.setCursor(10, 12);
+        display.print("SCRIVANIA PRO");
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(14, 30);
+        display.print("CARICAMENTO");
+        display.setCursor(14, 42);
+        display.print("OPEN-METEO...");
+        break;
+      }
+
+      bool showUmbrellaPage = (rainInHours > 0) && (elapsed < 4100);
+
+      if (showUmbrellaPage) {
+        // PAGINA 1: AVVISO OMBRELLINO ANIMATO (Pioggia/Temporale/Neve in arrivo!)
+        display.setCursor(6, 12);
+        display.print("AVVISO METEO");
+        display.setCursor(92, 12);
+        display.print(hhmm);
+
+        // Ombrellino pixel art animato a sinistra (x=8..36, y=22..58)
+        int bob = ((now / 360) % 2 == 0) ? 0 : 1;
+        int ux = 22, uy = 37 + bob;
+        display.fillCircle(ux, uy, 12, SSD1306_WHITE);
+        display.fillRect(ux - 13, uy + 1, 27, 13, SSD1306_BLACK);
+        // Archi inferiori dell'ombrello
+        display.fillCircle(ux - 8, uy + 1, 2, SSD1306_BLACK);
+        display.fillCircle(ux,     uy + 1, 2, SSD1306_BLACK);
+        display.fillCircle(ux + 8, uy + 1, 2, SSD1306_BLACK);
+        // Puntale e manico a J
+        display.drawFastVLine(ux, uy - 14, 3, SSD1306_WHITE);
+        display.drawFastVLine(ux, uy + 1, 15, SSD1306_WHITE);
+        display.drawPixel(ux - 1, uy + 16, SSD1306_WHITE);
+        display.drawPixel(ux - 2, uy + 17, SSD1306_WHITE);
+        display.drawPixel(ux - 3, uy + 17, SSD1306_WHITE);
+        display.drawPixel(ux - 4, uy + 16, SSD1306_WHITE);
+        display.drawPixel(ux - 4, uy + 15, SSD1306_WHITE);
+
+        // Gocce animate (o fiocchi neve / lampo) sopra l'ombrellino
+        int dropPhase = (int)((now / 120) % 8);
+        for (int d = 0; d < 4; d++) {
+          int dx = 9 + d * 8;
+          int dy = 21 + ((dropPhase + d * 3) % 8);
+          if (dy < uy - 11 || abs(dx - ux) > 10) {
+            if (rainAlertCode >= 600 && rainAlertCode < 700) {
+              display.drawPixel(dx, dy, SSD1306_WHITE);
+            } else {
+              display.drawLine(dx, dy, dx - 1, dy + 2, SSD1306_WHITE);
+            }
+          }
+        }
+        if (rainAlertCode >= 200 && rainAlertCode < 300 && ((now / 220) % 2 == 0)) {
+          display.drawLine(35, 22, 32, 26, SSD1306_WHITE);
+          display.drawLine(32, 26, 35, 26, SSD1306_WHITE);
+          display.drawLine(35, 26, 33, 30, SSD1306_WHITE);
+        }
+
+        // Testo avviso a destra (max 13 char per riga dentro x=39..123!)
+        int rIdx = constrain((int)rainInHours - 1, 0, 5);
+        bool rainingNow = (weatherCode >= 200 && weatherCode < 700);
+        char l1[16], l2[16], l3[16];
+        if (rainAlertCode >= 600 && rainAlertCode < 700) {
+          if (rainingNow && rainInHours == 1) snprintf(l1, sizeof(l1), "NEVE IN CORSO");
+          else snprintf(l1, sizeof(l1), "NEVE TRA %dH!", (int)rainInHours);
+        } else if (rainAlertCode >= 200 && rainAlertCode < 300) {
+          if (rainingNow && rainInHours == 1) snprintf(l1, sizeof(l1), "TEMPORALE!");
+          else snprintf(l1, sizeof(l1), "TEMPORALE %dH!", (int)rainInHours);
+        } else {
+          if (rainingNow && rainInHours == 1) snprintf(l1, sizeof(l1), "PIOGGIA ORA!");
+          else snprintf(l1, sizeof(l1), "PIOGGIA %dH!", (int)rainInHours);
+        }
+        snprintf(l2, sizeof(l2), "ORE %02d:00 %dC", (int)hourlyHour[rIdx], (int)hourlyTemp[rIdx]);
+        snprintf(l3, sizeof(l3), "PROBABIL. %u%%", (unsigned)rainAlertProb);
+
+        display.fillRect(39, 22, 84, 10, SSD1306_WHITE);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(41, 23);
+        display.print(l1);
+
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(41, 35);
+        display.print(l2);
+        display.setCursor(41, 44);
+        display.print(l3);
+        if ((now / 450) % 2 == 0) {
+          display.setCursor(41, 53);
+          display.print("USA OMBRELLO!");
+        }
+      } else {
+        // PAGINA 2 (o fissa se asciutto): MICRO-WIDGET 3 FASCE ORARIE (+1h, +3h, +5h)
+        char hdrBuf[22];
+        snprintf(hdrBuf, sizeof(hdrBuf), "%s PROX 6H %dC", hhmm, (int)lroundf(weatherTemp));
+        display.setCursor(6, 12);
+        display.print(hdrBuf);
+
+        int slots[3] = {0, 2, 4}; // +1h, +3h, +5h
+        if (rainInHours == 2) slots[1] = 1;       // Mostra subito l'ora esatta della pioggia!
+        else if (rainInHours == 4) slots[1] = 3;
+        else if (rainInHours == 6) slots[2] = 5;
+
+        static const int colCx[3] = {23, 64, 104};
+        display.drawFastVLine(43, 20, 32, SSD1306_WHITE);
+        display.drawFastVLine(84, 20, 32, SSD1306_WHITE);
+        display.setTextColor(SSD1306_WHITE);
+
+        for (int c = 0; c < 3; c++) {
+          int idx = slots[c];
+          int cx = colCx[c];
+          char hb[6], tb[8];
+          snprintf(hb, sizeof(hb), "%02dh", (int)hourlyHour[idx]);
+          display.setCursor(cx - 9, 21);
+          display.print(hb);
+          drawMiniWIcon(cx, 34, hourlyCode[idx]);
+          snprintf(tb, sizeof(tb), "%dC", (int)hourlyTemp[idx]);
+          int tw = (int)strlen(tb) * 6;
+          display.setCursor(cx - tw / 2, 44);
+          display.print(tb);
+        }
+
+        // Barra riassuntiva inferiore (y=52..61)
+        display.drawFastHLine(4, 52, 120, SSD1306_WHITE);
+        char footBuf[22];
+        if (rainInHours > 0) {
+          snprintf(footBuf, sizeof(footBuf), "OMBRELLO TRA %dH %u%%", (int)rainInHours, (unsigned)rainAlertProb);
+        } else {
+          int8_t mn = hourlyTemp[0], mx = hourlyTemp[0];
+          for (int k = 1; k < 6; k++) {
+            if (hourlyTemp[k] < mn) mn = hourlyTemp[k];
+            if (hourlyTemp[k] > mx) mx = hourlyTemp[k];
+          }
+          snprintf(footBuf, sizeof(footBuf), "6H ASCIUTTO %d..%dC", (int)mn, (int)mx);
+        }
+        int fw = (int)strlen(footBuf) * 6;
+        display.setCursor(max(6, 64 - fw / 2), 54);
+        display.print(footBuf);
       }
       break;
     }
