@@ -8,6 +8,8 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <LittleFS.h>
+#include "minion_voices.h"
 #include <time.h>
 
 #include <Adafruit_GFX.h>
@@ -700,7 +702,8 @@ enum SoundEffect {
   SND_HOL_EASTER,
   SND_HOL_SUMMER,
   SND_HOL_HALLOWEEN,
-  SND_LEVEL_UP
+  SND_LEVEL_UP,
+  SND_MINION_VOICE
 };
 
 // --- Stato Bluetooth BLE iPhone (Apple ANCS + AMS Musica + Presenza) & Display Notifiche ---
@@ -992,8 +995,48 @@ bool initMPUIsolated() {
 enum AudioMode : uint8_t {
   AMODE_SFX      = 0,
   AMODE_JUKEBOX  = 1,
-  AMODE_THEREMIN = 2
+  AMODE_THEREMIN = 2,
+  AMODE_WAV      = 3
 };
+
+// --- Audio WAV Personalizzato su Flash 1 MB (LittleFS) + Effetto Voce Chipmunk / Elio / Robot ---
+bool littleFsReady = false;
+volatile bool wavPlaying = false;
+volatile bool wavStopReq = false;
+volatile bool wavStartReq = false;
+volatile bool wavLoopMode = false;
+volatile uint16_t wavPitchQ8 = 389;      // Q8 pitch (256=1.00x Norm, 389=1.52x Chipm, 486=1.90x Elio, 179=0.70x Vader)
+volatile uint8_t wavFxMode = 1;          // 0=Normale, 1=Chipmunk, 2=Super Elio, 3=Darth Vader, 4=Robot Ring-Mod
+volatile uint8_t pendingMinionClip = 0;  // Indice clip Minion (0..10) in PROGMEM per SND_MINION_VOICE
+uint8_t lastMinionClip = 255;            // Anti-ripetizione consecutiva
+uint8_t minionCycleIdx = 0;              // Indice sequenziale per tasto Dashboard "Voce Minion!"
+void triggerMinionVoice(int clipIdx = -1);
+int savedWavFx = 1;                      // Salvato su Preferences ("wav_fx"), usato anche dalla Sveglia WAV
+char wavPendingPath[40] = "";
+char wavDisplayTitle[22] = "";
+String alarmWavFile = "";                // Salvato su Preferences ("alarm_wav")
+void stopWavAndWait();
+static inline int wavFxPitchPct(uint8_t fx) {
+  switch (fx) {
+    case 0: return 100; // Normale 1.00x
+    case 1: return 152; // Chipmunk / Alvin 1.52x
+    case 2: return 190; // Super Elio 1.90x
+    case 3: return 70;  // Darth Vader 0.70x + casco eco
+    case 4: return 100; // Robot / Dalek 1.00x + Ring-Mod 55 Hz
+    default: return 100;
+  }
+}
+static inline const char* wavFxShortLabel(uint8_t fx) {
+  switch (fx) {
+    case 0: return "NORM";
+    case 1: return "CHIPM";
+    case 2: return "ELIO";
+    case 3: return "VADER";
+    case 4: return "ROBOT";
+    default: return "NORM";
+  }
+}
+bool startWavClip(const String &fileName, int fxMode, bool isAlarm = false);
 
 volatile enum AudioMode activeAudioMode = AMODE_SFX;
 volatile enum SoundEffect activeSound = SND_NONE;
@@ -1421,8 +1464,8 @@ void triggerSound(enum SoundEffect snd, uint16_t durationMs) {
                         snd == SND_LEVEL_UP ||
                         (snd >= SND_XMAS_JINGLE && snd <= SND_HOL_HALLOWEEN));
 
-  // Non interrompere Jukebox, Theremin o Jingle Festività con suoni autonomi di sottofondo
-  if (!isInteractive && (jukeboxPlaying || thereminActive || isHolidayJingleActive())) {
+  // Non interrompere Jukebox, WAV, Theremin o Jingle Festività con suoni autonomi di sottofondo
+  if (!isInteractive && (jukeboxPlaying || wavPlaying || thereminActive || isHolidayJingleActive())) {
     return;
   }
   if (thereminActive && snd != SND_SYNTH_NOTE) {
@@ -1439,9 +1482,10 @@ void triggerSound(enum SoundEffect snd, uint16_t durationMs) {
     if (talkLevel == 0 || amsPlaying || !allowAutoSoundWindow) return;
   }
 
-  // Interrompe eventuale jukebox/voce solo se arriva una notifica o nota piano interattiva
-  if (jukeboxPlaying && (snd == SND_NOTIFY_PING || snd == SND_NOTIFY_RING || snd == SND_BONK || snd == SND_SYNTH_NOTE)) {
+  // Interrompe eventuale jukebox/wav/voce solo se arriva una notifica o nota piano interattiva
+  if ((jukeboxPlaying || wavPlaying) && (snd == SND_NOTIFY_PING || snd == SND_NOTIFY_RING || snd == SND_BONK || snd == SND_SYNTH_NOTE)) {
     jukeboxStopReq = true;
+    wavStopReq = true;
   }
 
   pendingSoundType = snd;
@@ -1458,10 +1502,132 @@ void stopAudioStudio() {
   jukeboxStopReq = true;
   jukeboxPendingId = -1;
   jukeboxPlaying = false;
+  wavStopReq = true;
+  wavStartReq = false;
   thereminActive = false;
   activeAudioMode = AMODE_SFX;
   portEXIT_CRITICAL(&audioStudioMux);
   if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
+}
+
+void stopWavAndWait() {
+  if (!wavPlaying && !wavStartReq) return;
+  portENTER_CRITICAL(&audioStudioMux);
+  wavStopReq = true;
+  wavStartReq = false;
+  portEXIT_CRITICAL(&audioStudioMux);
+  if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
+  unsigned long t0 = millis();
+  while (wavPlaying && (millis() - t0 < 200UL)) {
+    delay(5);
+  }
+}
+
+static String sanitizeWavFileName(const String &raw) {
+  String s = raw;
+  int slash = s.lastIndexOf('/');
+  if (slash >= 0) s = s.substring(slash + 1);
+  int bslash = s.lastIndexOf('\\');
+  if (bslash >= 0) s = s.substring(bslash + 1);
+  int dot = s.lastIndexOf('.');
+  if (dot > 0) s = s.substring(0, dot);
+  s.toLowerCase();
+  String clean;
+  for (unsigned int i = 0; i < s.length() && clean.length() < 16; i++) {
+    char c = s.charAt(i);
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') clean += c;
+    else if (c == ' ') clean += '_';
+  }
+  if (clean.length() == 0) clean = "clip";
+  return clean + ".wav";
+}
+
+bool startWavClip(const String &fileName, int fxMode, bool isAlarm) {
+  if (!audioReady || !littleFsReady || savedVolume <= 0) return false;
+  String safe = sanitizeWavFileName(fileName);
+  String fullPath = "/wav/" + safe;
+  if (!LittleFS.exists(fullPath)) return false;
+
+  stopWavAndWait();
+  size_t clipBytes = 0;
+  File szF = LittleFS.open(fullPath, "r");
+  if (szF) { clipBytes = szF.size(); szF.close(); }
+  uint8_t fx = (uint8_t)constrain(fxMode, 0, 4);
+  int pClamped = wavFxPitchPct(fx);
+  uint16_t pQ8 = (uint16_t)((pClamped * 256L) / 100L);
+  unsigned long estMs = (clipBytes > 44) ? (((unsigned long)(clipBytes - 44) * 1000UL) / 16000UL) : 2000UL;
+  estMs = (estMs * 100UL) / (unsigned long)pClamped + 500UL;
+  estMs = constrain(estMs, 1200UL, 65000UL);
+
+  String disp = safe;
+  int dot = disp.lastIndexOf('.');
+  if (dot > 0) disp = disp.substring(0, dot);
+  disp.toUpperCase();
+  if (disp.length() > 11) disp = disp.substring(0, 11);
+  disp += " [";
+  disp += wavFxShortLabel(fx);
+  disp += "]";
+
+  portENTER_CRITICAL(&audioStudioMux);
+  thereminActive = false;
+  jukeboxStopReq = true;
+  jukeboxPendingId = -1;
+  jukeboxPlaying = false;
+  strncpy(wavPendingPath, fullPath.c_str(), sizeof(wavPendingPath) - 1);
+  wavPendingPath[sizeof(wavPendingPath) - 1] = '\0';
+  strncpy(wavDisplayTitle, disp.c_str(), sizeof(wavDisplayTitle) - 1);
+  wavDisplayTitle[sizeof(wavDisplayTitle) - 1] = '\0';
+  wavFxMode = fx;
+  wavPitchQ8 = pQ8;
+  wavLoopMode = isAlarm;
+  wavStopReq = false;
+  wavStartReq = true;
+  wavPlaying = true;
+  portEXIT_CRITICAL(&audioStudioMux);
+  if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
+
+  if (!isAlarm) {
+    unsigned long now = millis();
+    lastInteractionTime = now;
+    lastGagTime = now;
+    storyLen = 0;
+    storyIdx = 0;
+    storyStepVoicePending = false;
+    if (oledIsOff) setOledPower(true);
+    display.invertDisplay(false);
+    currentMood = MOOD_MUSIC;
+    nextMood = MOOD_MUSIC;
+    isTransitioning = false;
+    isBlinking = false;
+    lidClose = 0.0f;
+    targetLidClose = 0.0f;
+    targetEyeW = 34;
+    targetEyeH = 34;
+    stateStartTime = now;
+    stateDuration = estMs;
+  }
+  return true;
+}
+
+static String findFirstSavedWav() {
+  if (!littleFsReady) return "";
+  File dir = LittleFS.open("/wav");
+  if (!dir || !dir.isDirectory()) return "";
+  File f = dir.openNextFile();
+  while (f) {
+    if (!f.isDirectory()) {
+      String nm = String(f.name());
+      int sl = nm.lastIndexOf('/');
+      if (sl >= 0) nm = nm.substring(sl + 1);
+      f.close();
+      dir.close();
+      return nm;
+    }
+    f.close();
+    f = dir.openNextFile();
+  }
+  dir.close();
+  return "";
 }
 
 void playWebSynthNote(float hz, uint16_t durMs) {
@@ -1564,6 +1730,15 @@ static void startAlarmSoundBurst(unsigned long now) {
     if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
   } else if (alarmSoundMode == 5) {
     triggerSound(SND_HOURLY_CHIME, 1250);
+  } else if (alarmSoundMode == 6) {
+    String clip = alarmWavFile;
+    if (clip.length() == 0 || !littleFsReady || !LittleFS.exists("/wav/" + clip)) {
+      clip = findFirstSavedWav();
+    }
+    if (clip.length() > 0 && startWavClip(clip, savedWavFx, true)) {
+      return;
+    }
+    triggerSound(SND_NOTIFY_RING, 1050);
   } else {
     triggerSound(SND_NOTIFY_RING, 1050);
   }
@@ -1634,11 +1809,39 @@ unsigned long getTalkIntervalMs() {
   }
 }
 
+void triggerMinionVoice(int clipIdx) {
+  if (!audioReady || savedVolume <= 0) return;
+  uint8_t cid;
+  if (clipIdx >= 0 && clipIdx < MINION_CLIP_COUNT) {
+    cid = (uint8_t)clipIdx;
+  } else {
+    cid = (uint8_t)random(MINION_CLIP_COUNT);
+    if (cid == lastMinionClip && MINION_CLIP_COUNT > 1) {
+      cid = (cid + 1 + random(MINION_CLIP_COUNT - 1)) % MINION_CLIP_COUNT;
+    }
+  }
+  lastMinionClip = cid;
+  uint16_t len = pgm_read_word(&minionClipLen[cid]);
+  uint16_t durMs = (uint16_t)constrain(((uint32_t)len * 1000UL) / (uint32_t)SAMPLE_RATE + 60UL, 350UL, 3400UL);
+  pendingMinionClip = cid;
+  triggerSound(SND_MINION_VOICE, durMs);
+}
+
 void triggerRandomChatter() {
   if (!audioReady || savedVolume <= 0) return;
   if (petHappiness < 42 && random(100) < 55) {
+    if (random(100) < 45) {
+      const uint8_t lowMin[] = {2, 5, 0}; // No no Kevin! / Huh?! / Aaah
+      triggerMinionVoice(lowMin[random(3)]);
+      return;
+    }
     SoundEffect lowPool[] = {SND_VOICE_GRUMBLE, SND_SIGH, SND_VOICE_THINK, SND_CHATTER_CURIOUS};
     triggerSound(lowPool[random(4)], random(520, 820));
+    return;
+  }
+  // 50% una delle 11 voci Minion estratte + 50% una delle 10 voci robotiche classiche del Mac!
+  if (random(100) < 50) {
+    triggerMinionVoice(-1);
     return;
   }
   SoundEffect pool[] = {
@@ -1696,6 +1899,78 @@ void audioTask(void *pvParameters) {
   float thEnv = 0.0f;
   float thVibPhase = 0.0f;
 
+  // Stato Player Audio WAV da LittleFS (8-bit o 16-bit mono, Pitch Chipmunk/Elio/Profondo Q8 in tempo reale!)
+  File wavFile;
+  static uint8_t wavBuf[1024];
+  uint32_t wavBufLen = 0;
+  uint32_t wavPosQ8 = 0;
+  uint32_t wavStepQ8 = 256;
+  uint32_t wavDataStart = 44;
+  uint32_t wavDataEnd = 0;
+  bool wavIs16Bit = false;
+  int32_t wavLastS = 0;
+  uint8_t curWavFx = 0;
+  uint32_t wavRingPh = 0;
+  int32_t wavEnvPeak = 12000;
+  int32_t wavGainQ8 = 256;
+  // Stato Player Voci Minion in PROGMEM (16 kHz, 8-bit signed PCM, zero RAM & Broadcast AGC)
+  uint32_t minOff = 0, minLen = 0, minPos = 0;
+  int32_t minEnvPeak = 14000, minGainQ8 = 320;
+
+  auto closeWavClean = [&]() {
+    if (wavFile) wavFile.close();
+    wavBufLen = 0;
+    wavPosQ8 = 0;
+    wavPlaying = false;
+  };
+
+  auto openWavAndParse = [&](const char *path, uint16_t pitchQ8) -> bool {
+    closeWavClean();
+    if (!littleFsReady) return false;
+    wavFile = LittleFS.open(path, "r");
+    if (!wavFile || wavFile.size() < 48) {
+      closeWavClean();
+      return false;
+    }
+    uint8_t hdr[44];
+    size_t got = wavFile.read(hdr, 44);
+    uint32_t sr = SAMPLE_RATE;
+    wavIs16Bit = false;
+    wavDataStart = 0;
+    wavDataEnd = wavFile.size();
+    if (got == 44 && hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F' &&
+        hdr[8] == 'W' && hdr[9] == 'A' && hdr[10] == 'V' && hdr[11] == 'E') {
+      sr = (uint32_t)hdr[24] | ((uint32_t)hdr[25] << 8) | ((uint32_t)hdr[26] << 16) | ((uint32_t)hdr[27] << 24);
+      if (sr < 4000 || sr > 48000) sr = SAMPLE_RATE;
+      uint16_t bps = (uint16_t)hdr[34] | ((uint16_t)hdr[35] << 8);
+      wavIs16Bit = (bps == 16);
+      // Cerca il chunk "data" (di solito al byte 36)
+      uint32_t pos = 12;
+      wavDataStart = 44;
+      while (pos + 8 <= wavFile.size() && pos < 256) {
+        wavFile.seek(pos);
+        uint8_t ch[8];
+        if (wavFile.read(ch, 8) != 8) break;
+        uint32_t csz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) | ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
+        if (ch[0] == 'd' && ch[1] == 'a' && ch[2] == 't' && ch[3] == 'a') {
+          wavDataStart = pos + 8;
+          if (csz > 0 && (wavDataStart + csz) <= wavFile.size()) wavDataEnd = wavDataStart + csz;
+          break;
+        }
+        pos += 8 + csz + (csz & 1);
+      }
+    }
+    wavFile.seek(wavDataStart);
+    wavBufLen = wavFile.read(wavBuf, sizeof(wavBuf));
+    wavPosQ8 = 0;
+    wavLastS = 0;
+    uint32_t step = (uint32_t)(((uint64_t)sr * (uint64_t)pitchQ8) / (uint64_t)SAMPLE_RATE);
+    wavStepQ8 = constrain(step, 80UL, 1024UL);
+    Serial.printf("[WAV] open=%s sr=%u pitchQ8=%u stepQ8=%u bytes=%u\n",
+                  path, (unsigned)sr, (unsigned)pitchQ8, (unsigned)wavStepQ8, (unsigned)(wavDataEnd - wavDataStart));
+    return (wavBufLen >= (wavIs16Bit ? 4UL : 2UL));
+  };
+
   auto hzToPhaseInc = [&](float hz) -> uint32_t {
     if (hz < 20.0f) return 0UL;
     return (uint32_t)(hz * (4294967296.0f / (float)SAMPLE_RATE));
@@ -1719,7 +1994,18 @@ void audioTask(void *pvParameters) {
   };
 
   for (;;) {
-    // 1. Controlla richieste di cambio modalità (Stop / Theremin / Voce / Jukebox / SFX)
+    // 1. Controlla richieste di cambio modalità (Stop / WAV / Theremin / Jukebox / SFX)
+    if (wavStopReq) {
+      wavStopReq = false;
+      closeWavClean();
+      if (curMode == AMODE_WAV) {
+        curMode = AMODE_SFX;
+        curSound = SND_NONE;
+        activeAudioMode = AMODE_SFX;
+        silenceFlush = 4;
+      }
+    }
+
     if (jukeboxStopReq) {
       jukeboxStopReq = false;
       if (curMode == AMODE_JUKEBOX) {
@@ -1733,6 +2019,7 @@ void audioTask(void *pvParameters) {
 
     if (thereminActive) {
       if (curMode != AMODE_THEREMIN) {
+        closeWavClean();
         curMode = AMODE_THEREMIN;
         activeAudioMode = AMODE_THEREMIN;
         curSound = SND_NONE;
@@ -1748,7 +2035,34 @@ void audioTask(void *pvParameters) {
       silenceFlush = 4;
     }
 
-    if (jukeboxPendingId >= 0) {
+    if (wavStartReq && curMode != AMODE_THEREMIN) {
+      char pathCopy[40];
+      uint16_t pCopy;
+      uint8_t fxCopy;
+      portENTER_CRITICAL(&audioStudioMux);
+      wavStartReq = false;
+      strncpy(pathCopy, wavPendingPath, sizeof(pathCopy) - 1);
+      pathCopy[sizeof(pathCopy) - 1] = '\0';
+      pCopy = wavPitchQ8;
+      fxCopy = wavFxMode;
+      portEXIT_CRITICAL(&audioStudioMux);
+      if (openWavAndParse(pathCopy, pCopy)) {
+        curMode = AMODE_WAV;
+        activeAudioMode = AMODE_WAV;
+        curWavFx = fxCopy;
+        wavRingPh = 0;
+        wavEnvPeak = 14000;
+        wavGainQ8 = 320;
+        curSound = SND_NONE;
+        hasPendingSound = false;
+        jukeboxPlaying = false;
+        wavPlaying = true;
+        silenceFlush = 0;
+      } else {
+        closeWavClean();
+      }
+    } else if (jukeboxPendingId >= 0) {
+      closeWavClean();
       portENTER_CRITICAL(&audioStudioMux);
       jbTrackId = jukeboxPendingId;
       jukeboxPendingId = -1;
@@ -1768,13 +2082,24 @@ void audioTask(void *pvParameters) {
         silenceFlush = 0;
       }
     } else if (hasPendingSound && curMode != AMODE_THEREMIN) {
+      closeWavClean();
       hasPendingSound = false;
       curMode = AMODE_SFX;
       activeAudioMode = AMODE_SFX;
       jukeboxPlaying = false;
       curSound = pendingSoundType;
       soundSampleIndex = 0;
-      soundTotalSamples = ((uint32_t)SAMPLE_RATE * pendingSoundDurMs) / 1000UL;
+      if (curSound == SND_MINION_VOICE) {
+        uint8_t cid = pendingMinionClip % MINION_CLIP_COUNT;
+        minOff = pgm_read_dword(&minionClipOffset[cid]);
+        minLen = pgm_read_word(&minionClipLen[cid]);
+        minPos = 0;
+        minEnvPeak = 14000;
+        minGainQ8 = 320;
+        soundTotalSamples = minLen + 64;
+      } else {
+        soundTotalSamples = ((uint32_t)SAMPLE_RATE * pendingSoundDurMs) / 1000UL;
+      }
       if (soundTotalSamples < 1) soundTotalSamples = 1;
       invTotalSamples = 1.0f / (float)soundTotalSamples;
       phase1 = phase2 = phase3 = phase4 = 0.0f;
@@ -1818,6 +2143,26 @@ void audioTask(void *pvParameters) {
     int32_t echoFbQ8  = 60;  // ~0.23
     if (curMode == AMODE_JUKEBOX) {
       lpAlphaQ8 = 136; echoMixQ8 = 54; echoFbQ8 = 70;
+    } else if (curMode == AMODE_WAV) {
+      // Sfrutta fino al 100% della dinamica DAC I2S MAX98357A (proporzionale al volume, 0 se Muto)
+      volQ15 = min<int32_t>(32767, (volQ15 * 450) / 100);
+      if (curWavFx == 3) {
+        // Darth Vader: voce lenta e profonda con leggero riverbero da casco!
+        lpAlphaQ8 = 135; echoMixQ8 = 42; echoFbQ8 = 64;
+      } else if (curWavFx == 4) {
+        // Robot / Dalek: Ring-Modulator 55 Hz + eco metallico sci-fi!
+        lpAlphaQ8 = 210; echoMixQ8 = 28; echoFbQ8 = 48;
+      } else if (curWavFx == 1 || curWavFx == 2) {
+        // Chipmunk (1.52x) / Super Elio (1.90x): pulito e squillante!
+        lpAlphaQ8 = 200; echoMixQ8 = 10; echoFbQ8 = 14;
+      } else {
+        // Voce Normale (1.00x): trasparente e morbida anti-fruscio 8-bit!
+        lpAlphaQ8 = 192; echoMixQ8 = 10; echoFbQ8 = 14;
+      }
+    } else if (curMode == AMODE_SFX && curSound == SND_MINION_VOICE) {
+      // Voci Minion in PROGMEM: bilanciate allo stesso livello delle voci robotiche classiche del Mac!
+      lpAlphaQ8 = 196; echoMixQ8 = 10; echoFbQ8 = 14;
+      volQ15 = min<int32_t>(32767, (volQ15 * 165) / 100);
     } else if (curMode == AMODE_THEREMIN) {
       lpAlphaQ8 = 60 + (int32_t)(thereminBright * 145.0f); echoMixQ8 = 66; echoFbQ8 = 84;
     } else if (curSound == SND_HOURLY_CHIME || curSound == SND_MAC_CHIME || curSound == SND_SYNTH_NOTE || curSound == SND_BTTF || curSound == SND_STRANGER || curSound == SND_LEVEL_UP || (curSound >= SND_XMAS_JINGLE && curSound <= SND_HOL_HALLOWEEN)) {
@@ -1904,6 +2249,82 @@ void audioTask(void *pvParameters) {
         }
         sampleQ15 = mix;
         jbSampleInStep++;
+      } else if (curMode == AMODE_WAV) {
+        // === PLAYER AUDIO WAV DA LITTLEFS CON PITCH CHIPMUNK / ELIO / PROFONDO IN VIRGOLA FISSA Q8 ===
+        uint32_t bytesPerSmp = wavIs16Bit ? 2UL : 1UL;
+        uint32_t smpCount = wavBufLen / bytesPerSmp;
+        uint32_t idx = wavPosQ8 >> 8;
+        if (idx + 1 >= smpCount) {
+          // Ricarica blocco successivo dal file LittleFS tenendo l'ultimo campione per interpolazione senza click!
+          if (smpCount > 0) {
+            if (wavIs16Bit) {
+              wavBuf[0] = wavBuf[(smpCount - 1) * 2];
+              wavBuf[1] = wavBuf[(smpCount - 1) * 2 + 1];
+            } else {
+              wavBuf[0] = wavBuf[smpCount - 1];
+            }
+          }
+          uint32_t keep = (smpCount > 0) ? bytesPerSmp : 0;
+          uint32_t avail = (wavFile && wavFile.position() < wavDataEnd) ? (wavDataEnd - wavFile.position()) : 0;
+          uint32_t toRead = min<uint32_t>(sizeof(wavBuf) - keep, avail);
+          uint32_t got = (toRead > 0 && wavFile) ? wavFile.read(wavBuf + keep, toRead) : 0;
+          if (got < bytesPerSmp) {
+            if (wavLoopMode && wavFile) {
+              wavFile.seek(wavDataStart);
+              wavBufLen = wavFile.read(wavBuf, sizeof(wavBuf));
+              wavPosQ8 = 0;
+              idx = 0;
+              smpCount = wavBufLen / bytesPerSmp;
+            } else {
+              closeWavClean();
+              curMode = AMODE_SFX;
+              activeAudioMode = AMODE_SFX;
+              curSound = SND_NONE;
+              silenceFlush = 4;
+              sampleQ15 = 0;
+              smpCount = 0;
+            }
+          } else {
+            wavBufLen = keep + got;
+            wavPosQ8 = (wavPosQ8 & 0xFF);
+            idx = 0;
+            smpCount = wavBufLen / bytesPerSmp;
+          }
+        }
+        if (smpCount >= 2 && (idx + 1) < smpCount) {
+          int32_t s0, s1;
+          if (wavIs16Bit) {
+            s0 = (int16_t)((uint16_t)wavBuf[idx * 2] | ((uint16_t)wavBuf[idx * 2 + 1] << 8));
+            s1 = (int16_t)((uint16_t)wavBuf[(idx + 1) * 2] | ((uint16_t)wavBuf[(idx + 1) * 2 + 1] << 8));
+          } else {
+            s0 = ((int32_t)wavBuf[idx] - 128) << 8;
+            s1 = ((int32_t)wavBuf[idx + 1] - 128) << 8;
+          }
+          int32_t frac = (int32_t)(wavPosQ8 & 0xFF);
+          sampleQ15 = s0 + (((s1 - s0) * frac) >> 8);
+          if (curWavFx == 4) {
+            // Effetto Robot / Dalek in tempo reale: Ring-Modulator 55 Hz!
+            wavRingPh += 14763950UL;
+            int32_t mod = (sampleQ15 * (int32_t)sinTable[wavRingPh >> 24]) >> 15;
+            sampleQ15 = (mod * 3 + sampleQ15) >> 2;
+          }
+          // Broadcast AGC morbido a inviluppo lento (+8 dB percepiti senza distorcere la forma d'onda né alzare il fruscio!)
+          int32_t aRaw = (sampleQ15 >= 0) ? sampleQ15 : -sampleQ15;
+          if (aRaw > wavEnvPeak) wavEnvPeak += (aRaw - wavEnvPeak) >> 3;
+          else                   wavEnvPeak -= (wavEnvPeak - aRaw) >> 11;
+          int32_t tgtG = 256;
+          if (wavEnvPeak > 1400) {
+            tgtG = (30000L << 8) / max<int32_t>(wavEnvPeak, 11500L);
+            if (tgtG < 256) tgtG = 256;
+            else if (tgtG > 660) tgtG = 660;
+          }
+          wavGainQ8 += (tgtG - wavGainQ8) >> 5;
+          sampleQ15 = (sampleQ15 * wavGainQ8) >> 8;
+          wavLastS = sampleQ15;
+          wavPosQ8 += wavStepQ8;
+        } else {
+          sampleQ15 = 0;
+        }
       } else if (curMode == AMODE_THEREMIN) {
         // === MOTORE THEREMIN 6-DOF CONTROLLATO DAL GIROSCOPIO ===
         float targetEnv = thereminMuted ? 0.0f : 1.0f;
@@ -1931,6 +2352,21 @@ void audioTask(void *pvParameters) {
           continue;
         }
 
+        if (curSound == SND_MINION_VOICE) {
+          int32_t rawS = (minPos < minLen) ? ((int32_t)(int8_t)pgm_read_byte(&minionPcmData[minOff + minPos++]) << 8) : 0;
+          int32_t aRaw = (rawS >= 0) ? rawS : -rawS;
+          if (aRaw > minEnvPeak) minEnvPeak += (aRaw - minEnvPeak) >> 3;
+          else                   minEnvPeak -= (minEnvPeak - aRaw) >> 11;
+          int32_t tgtG = 256;
+          if (minEnvPeak > 1400) {
+            tgtG = (22000L << 8) / max<int32_t>(minEnvPeak, 12800L);
+            if (tgtG < 256) tgtG = 256;
+            else if (tgtG > 440) tgtG = 440;
+          }
+          minGainQ8 += (tgtG - minGainQ8) >> 5;
+          sampleQ15 = (rawS * minGainQ8) >> 8;
+          soundSampleIndex++;
+        } else {
         float t = (float)soundSampleIndex * INV_SR;
         float progress = (float)soundSampleIndex * invTotalSamples;
         float env = (1.0f - progress);
@@ -2804,6 +3240,7 @@ void audioTask(void *pvParameters) {
       else if (sample < -1.2f) sample = -1.2f;
       sampleQ15 = (int32_t)(sample * 32767.0f);
       soundSampleIndex++;
+        } // fine synth SFX
       } // fine AMODE_SFX
 
       if (phase1 >= 1024.0f) phase1 -= 1024.0f;
@@ -2823,9 +3260,11 @@ void audioTask(void *pvParameters) {
 
       // Soft-clipping caldo veloce in interi (previene distorsioni dure anche con 4 voci + boost vocale)
       int32_t absQ = (outQ15 >= 0) ? outQ15 : -outQ15;
-      if (absQ > 24000) {
-        int32_t over = absQ - 24000;
-        int32_t comp = 24000 + (over * 8767) / (over + 16000);
+      int32_t clipKnee = (curMode == AMODE_WAV || (curMode == AMODE_SFX && curSound == SND_MINION_VOICE)) ? 29000 : 24000;
+      if (absQ > clipKnee) {
+        int32_t over = absQ - clipKnee;
+        int32_t head = 32767 - clipKnee;
+        int32_t comp = clipKnee + (over * head) / (over + 16000);
         outQ15 = (outQ15 >= 0) ? comp : -comp;
       }
       if (outQ15 > 32767) outQ15 = 32767;
@@ -2833,8 +3272,8 @@ void audioTask(void *pvParameters) {
       chunkEnergy += (uint32_t)((outQ15 >= 0) ? outQ15 : -outQ15);
 
       int32_t scaled = (outQ15 * volQ15) >> 15;
-      if (scaled > 30000) scaled = 30000;
-      else if (scaled < -30000) scaled = -30000;
+      if (scaled > 32500) scaled = 32500;
+      else if (scaled < -32500) scaled = -32500;
       int16_t pcm = (int16_t)scaled;
       stereoBuf[i * 2] = pcm;
       stereoBuf[i * 2 + 1] = pcm;
@@ -6726,7 +7165,8 @@ void processPendingBleNotify(unsigned long now) {
     // Non interrompere mai un gioco attivo, Magic 8-Ball, Theremin o jingle festivo col banner "BENTORNATO!"!
     bool inActiveGame = (isAnyInteractiveGameMood(currentMood) || currentMood == MOOD_EIGHTBALL ||
                          currentMood == MOOD_THEREMIN || currentMood == MOOD_HOLIDAY ||
-                         currentMood == MOOD_LEVEL_UP || currentMood == MOOD_ABOUT_MAC || jukeboxPlaying);
+                         currentMood == MOOD_LEVEL_UP || currentMood == MOOD_ABOUT_MAC ||
+                         jukeboxPlaying || wavPlaying);
     if (it.icon == NICON_HOME && inActiveGame) {
       return;
     }
@@ -6921,7 +7361,7 @@ void handleWebRoot() {
          : "In attesa di fermo...");
 
   String html;
-  html.reserve(12800);
+  html.reserve(18500);
   html += F("<!DOCTYPE html><html lang='it'><head><meta charset='UTF-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>MacPlus-Pet Control Panel</title><style>"
@@ -6966,6 +7406,11 @@ void handleWebRoot() {
     html += F("<div class='msg'>Ricalibrazione GY-521 avviata: lascia fermo il Mac per 2s!</div>");
   } else if (localServer.hasArg("cured")) {
     html += F("<div class='msg'>Pet curato! Ora si sente benissimo!</div>");
+  } else if (localServer.hasArg("wavmsg")) {
+    String wm2 = localServer.arg("wavmsg");
+    if (wm2 == "deleted")      html += F("<div class='msg'>Clip audio eliminata! Memoria Flash liberata.</div>");
+    else if (wm2 == "cleared") html += F("<div class='msg'>Tutte le clip WAV eliminate! Flash audio vuota.</div>");
+    else if (wm2 == "alarm")   html += F("<div class='msg'>Clip impostata come Suoneria Sveglia Personalizzata!</div>");
   }
 
   // Card 1: Stato live + Emotion Engine stile EMO
@@ -7084,6 +7529,7 @@ void handleWebRoot() {
   // Card 2: Telecomando rapido & Mini-Giochi EMO
   html += F("<div class='card'><h3>Telecomando &amp; Giochi EMO</h3><div class='grid'>"
             "<a class='btn' href='/act?cmd=talk'>Parlami!</a>"
+            "<a class='btn' href='/act?cmd=minion'>Voce Minion!</a>"
             "<a class='btn' href='/act?cmd=story'>Mini-Storia!</a>"
             "<a class='btn' href='/act?cmd=knock'>Bussa!</a>"
             "<a class='btn' href='/act?cmd=bttf'>Ritorno Futuro</a>"
@@ -7181,6 +7627,109 @@ void handleWebRoot() {
             "<script>function pn(f){fetch('/note?f='+f+'&d=340').catch(()=>{});}</script>"
             "</div>");
 
+  // Card 2C: Audio WAV Personalizzato su Flash 1 MB (LittleFS) + Effetto Voce Chipmunk / Elio / Profondo!
+  html += F("<div class='card'><h3>Audio WAV &amp; Voce Chipmunk (Flash)</h3>");
+  if (!littleFsReady) {
+    html += F("<div class='kv'><span>Memoria Flash Audio</span><b>Non inizializzata</b></div>");
+  } else {
+    size_t totB = LittleFS.totalBytes();
+    size_t useB = LittleFS.usedBytes();
+    size_t freeB = (totB > useB) ? (totB - useB) : 0;
+    int pctUse = (totB > 0) ? (int)((useB * 100UL) / totB) : 0;
+    int freeSec = (int)(freeB / 16000UL);
+    html += "<div class='kv'><span>Spazio Usato / Totale</span><b>" + String((unsigned)(useB / 1024UL)) + " / " +
+            String((unsigned)(totB / 1024UL)) + " KB (liberi ~" + String(freeSec) + "s)</b></div>"
+            "<div class='meter'><div style='width:" + String(constrain(pctUse, 0, 100)) + "%'></div></div>";
+
+    html += "<div style='font-size:12px;color:#333;margin-bottom:6px'>Effetto salvato per Sveglia WAV: <b>" +
+            String(wavFxShortLabel((uint8_t)savedWavFx)) + "</b> (tocca un filtro sotto per testarlo subito!)</div>";
+
+    // Lista clip salvate in /wav/ con 5 tasti effetto 1-tap + Sveglia + Elimina!
+    int wavCount = 0;
+    File wDir = LittleFS.open("/wav");
+    if (wDir && wDir.isDirectory()) {
+      File wf = wDir.openNextFile();
+      while (wf) {
+        if (!wf.isDirectory()) {
+          String fn = String(wf.name());
+          int sl = fn.lastIndexOf('/');
+          if (sl >= 0) fn = fn.substring(sl + 1);
+          size_t fsz = wf.size();
+          float sec = (fsz > 44) ? ((float)(fsz - 44) / 16000.0f) : 0.0f;
+          bool isAl = (alarmWavFile.length() > 0 && alarmWavFile.equalsIgnoreCase(fn));
+          String escFn = htmlEscape(fn);
+          html += "<div style='border:1px solid #000;padding:6px 8px;margin-bottom:6px'>"
+                  "<div class='kv'><span><b>" + escFn + (isAl ? " [SVEGLIA]" : "") + "</b></span>"
+                  "<span>" + String((unsigned)((fsz + 1023) / 1024)) + " KB (~" + String(sec, 1) + "s)</span></div>"
+                  "<div class='grid' style='margin-top:4px;grid-template-columns:repeat(5,1fr);gap:4px'>"
+                  "<button type='button' class='btn' style='padding:6px 2px;font-size:11px' onclick=\"pw('" + escFn + "',0)\">Norm</button>"
+                  "<button type='button' class='btn' style='padding:6px 2px;font-size:11px' onclick=\"pw('" + escFn + "',1)\">Chipm</button>"
+                  "<button type='button' class='btn' style='padding:6px 2px;font-size:11px' onclick=\"pw('" + escFn + "',2)\">Elio</button>"
+                  "<button type='button' class='btn' style='padding:6px 2px;font-size:11px' onclick=\"pw('" + escFn + "',3)\">Vader</button>"
+                  "<button type='button' class='btn' style='padding:6px 2px;font-size:11px' onclick=\"pw('" + escFn + "',4)\">Robot</button>"
+                  "</div>"
+                  "<div class='grid' style='margin-top:5px;grid-template-columns:repeat(2,1fr)'>"
+                  "<a class='btn' href='/wav_alarm?f=" + urlEncode(fn) + "'>Usa come Sveglia</a>"
+                  "<a class='btn' href='/wav_del?f=" + urlEncode(fn) + "' style='background:#000;color:#fff'>Elimina</a>"
+                  "</div></div>";
+          wavCount++;
+        }
+        wf.close();
+        wf = wDir.openNextFile();
+      }
+      wDir.close();
+    }
+    if (wavCount == 0) {
+      html += F("<div style='font-size:12px;color:#555;margin:4px 0 8px'>Nessuna clip salvata. Carica un file .wav/.mp3/.m4a qui sotto!</div>");
+    } else {
+      html += F("<div class='grid' style='grid-template-columns:repeat(2,1fr);margin-bottom:8px'>"
+                "<a class='btn' href='/act?cmd=stop_audio'>Stop Audio</a>"
+                "<a class='btn' href='/wav_clear' onclick=\"return confirm('Eliminare tutte le clip WAV?')\">Svuota Tutti</a></div>");
+    }
+
+    html += F("<label>Carica Audio (.wav / .mp3 / .m4a / Memo Vocale)</label>"
+              "<input type='file' id='wf' accept='audio/*' style='width:100%;font-size:13px;margin-bottom:6px'>"
+              "<input type='text' id='wn' maxlength='14' placeholder='Nome clip opzionale (es. ciao)' style='margin-bottom:6px'>"
+              "<button type='button' class='btn btn-primary' style='margin-top:2px' onclick='upW()'>Converti 16kHz &amp; Salva</button>"
+              "<div id='ws' style='font-size:12px;font-weight:700;margin-top:6px;text-align:center'></div>"
+              "<script>"
+              "async function pw(f,fx){var st=document.getElementById('ws');st.innerText='Avvio...';"
+              "try{var r=await fetch('/wav_play?f='+encodeURIComponent(f)+'&fx='+fx+'&t='+Date.now(),{cache:'no-store'});"
+              "st.innerText=await r.text();}catch(e){st.innerText='Errore rete';}}"
+              "async function upW(){"
+              "var inp=document.getElementById('wf'),st=document.getElementById('ws');"
+              "if(!inp.files||!inp.files[0]){st.innerText='Seleziona prima un file audio!';return;}"
+              "try{"
+              "var file=inp.files[0];st.innerText='Decodifica audio...';"
+              "var ab=await file.arrayBuffer();"
+              "var AC=window.AudioContext||window.webkitAudioContext;"
+              "var ac=new AC();var buf=await ac.decodeAudioData(ab);"
+              "var sr=buf.sampleRate,ch0=buf.getChannelData(0),ch1=(buf.numberOfChannels>1)?buf.getChannelData(1):null;"
+              "var maxS=Math.min(Math.floor(buf.length*16000/sr),16000*42);"
+              "var ratio=buf.length/maxS,pk=0.01,tmp=new Float32Array(maxS);"
+              "for(var i=0;i<maxS;i++){var p=i*ratio,j=p|0,fr=p-j,j2=Math.min(j+1,buf.length-1);"
+              "var v=ch0[j]+(ch0[j2]-ch0[j])*fr;"
+              "if(ch1){v=(v+(ch1[j]+(ch1[j2]-ch1[j])*fr))*0.5;}"
+              "tmp[i]=v;var av=Math.abs(v);if(av>pk)pk=av;}"
+              "var g=0.96/pk,wav=new Uint8Array(44+maxS),dv=new DataView(wav.buffer);"
+              "var wr=function(o,s){for(var k=0;k<s.length;k++)wav[o+k]=s.charCodeAt(k);};"
+              "wr(0,'RIFF');dv.setUint32(4,36+maxS,true);wr(8,'WAVE');wr(12,'fmt ');"
+              "dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);"
+              "dv.setUint32(24,16000,true);dv.setUint32(28,16000,true);dv.setUint16(32,1,true);dv.setUint16(34,8,true);"
+              "wr(36,'data');dv.setUint32(40,maxS,true);"
+              "for(var i=0;i<maxS;i++){var s=Math.round(tmp[i]*g*127)+128;wav[44+i]=s<0?0:(s>255?255:s);}"
+              "var nm=(document.getElementById('wn').value||file.name||'clip').replace(/\\.[^.]+$/,'');"
+              "st.innerText='Carico '+Math.round(wav.length/1024)+' KB ('+(maxS/16000).toFixed(1)+'s)...';"
+              "var fd=new FormData();fd.append('file',new Blob([wav],{type:'audio/wav'}),nm+'.wav');"
+              "var r=await fetch('/wav_upload?name='+encodeURIComponent(nm),{method:'POST',body:fd});"
+              "if(r.ok){st.innerText='Salvato! Ricarico...';setTimeout(()=>location.reload(),450);}"
+              "else{st.innerText='Errore: '+(await r.text());}"
+              "if(ac.close)ac.close();"
+              "}catch(e){st.innerText='Errore conversione: '+e.message;}"
+              "}</script>");
+  }
+  html += F("</div>");
+
   // Card 3: Form impostazioni
   html += F("<form method='POST' action='/save'>");
   html += F("<div class='card'><h3>Notte &amp; Spegnimento OLED</h3>");
@@ -7221,7 +7770,9 @@ void handleWebRoot() {
   if (alarmSoundMode == 4) html += " selected";
   html += F(">Tetris 8-Bit</option><option value='5'");
   if (alarmSoundMode == 5) html += " selected";
-  html += F(">Carillon Dolce</option></select></div></div>");
+  html += F(">Carillon Dolce</option><option value='6'");
+  if (alarmSoundMode == 6) html += " selected";
+  html += F(">Audio WAV Personalizzato</option></select></div></div>");
   html += "<label class='chk'><input type='checkbox' name='alarm_rep' value='1'";
   if (alarmRepeatDaily) html += " checked";
   html += F("> Ripeti ogni giorno (altrimenti una sola volta)</label>"
@@ -7499,7 +8050,7 @@ void handleWebSave() {
     }
   }
   if (localServer.hasArg("alarm_snd")) {
-    alarmSoundMode = constrain(localServer.arg("alarm_snd").toInt(), 0, 5);
+    alarmSoundMode = constrain(localServer.arg("alarm_snd").toInt(), 0, 6);
   }
   if (!alarmEnabled) {
     alarmSnoozeActive = false;
@@ -7615,6 +8166,7 @@ void handleWebAction() {
     lastInteractionTime = now;
 
     if (cmd == "talk")            { petHappiness = min(100, petHappiness + 4); triggerRandomChatter(); }
+    else if (cmd == "minion")     { petHappiness = min(100, petHappiness + 4); triggerMinionVoice(minionCycleIdx); minionCycleIdx = (minionCycleIdx + 1) % MINION_CLIP_COUNT; }
     else if (cmd == "story")      { petHappiness = min(100, petHappiness + 5); startRandomMiniStory(now); }
     else if (cmd == "knock")      { forceMood(MOOD_KNOCK); }
     else if (cmd == "bttf")       { forceMood(MOOD_BTTF); }
@@ -7901,12 +8453,162 @@ void handleWebNote() {
   localServer.send(200, "text/plain", "OK");
 }
 
+static File wavUploadFile;
+static bool wavUploadError = false;
+static String wavUploadErrMsg = "";
+static String wavUploadPath = "";
+
+void handleWavUploadData() {
+  HTTPUpload &up = localServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    wavUploadError = false;
+    wavUploadErrMsg = "";
+    if (!littleFsReady) {
+      wavUploadError = true;
+      wavUploadErrMsg = "LittleFS non pronto";
+      return;
+    }
+    stopWavAndWait();
+    String rawName = localServer.hasArg("name") ? localServer.arg("name") : up.filename;
+    String safe = sanitizeWavFileName(rawName);
+    wavUploadPath = "/wav/" + safe;
+    // Se esiste già, rimuovilo prima così liberiamo subito i suoi blocchi!
+    if (LittleFS.exists(wavUploadPath)) LittleFS.remove(wavUploadPath);
+    size_t freeB = (LittleFS.totalBytes() > LittleFS.usedBytes()) ? (LittleFS.totalBytes() - LittleFS.usedBytes()) : 0;
+    if (freeB < 12288UL) {
+      wavUploadError = true;
+      wavUploadErrMsg = "Flash piena! Elimina prima una clip.";
+      return;
+    }
+    if (!LittleFS.exists("/wav")) LittleFS.mkdir("/wav");
+    wavUploadFile = LittleFS.open(wavUploadPath, "w");
+    if (!wavUploadFile) {
+      wavUploadError = true;
+      wavUploadErrMsg = "Impossibile creare file in Flash";
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!wavUploadError && wavUploadFile) {
+      size_t freeB = (LittleFS.totalBytes() > LittleFS.usedBytes()) ? (LittleFS.totalBytes() - LittleFS.usedBytes()) : 0;
+      if (freeB < (up.currentSize + 8192UL)) {
+        wavUploadFile.close();
+        LittleFS.remove(wavUploadPath);
+        wavUploadError = true;
+        wavUploadErrMsg = "Spazio Flash esaurito durante upload!";
+      } else {
+        size_t w = wavUploadFile.write(up.buf, up.currentSize);
+        if (w != up.currentSize) {
+          wavUploadFile.close();
+          LittleFS.remove(wavUploadPath);
+          wavUploadError = true;
+          wavUploadErrMsg = "Errore scrittura Flash";
+        }
+      }
+    }
+  } else if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED) {
+    if (wavUploadFile) wavUploadFile.close();
+    if (up.status == UPLOAD_FILE_ABORTED && wavUploadPath.length() > 0) {
+      LittleFS.remove(wavUploadPath);
+      wavUploadError = true;
+      wavUploadErrMsg = "Upload interrotto";
+    }
+  }
+}
+
+void handleWavUploadDone() {
+  if (wavUploadError) {
+    localServer.send(400, "text/plain", wavUploadErrMsg.length() ? wavUploadErrMsg : "Errore upload");
+  } else {
+    localServer.send(200, "text/plain", "OK");
+  }
+}
+
+void handleWavPlay() {
+  String fn = localServer.hasArg("f") ? localServer.arg("f") : "";
+  int fx = savedWavFx;
+  if (localServer.hasArg("fx")) {
+    fx = constrain(localServer.arg("fx").toInt(), 0, 4);
+    if (fx != savedWavFx) {
+      savedWavFx = fx;
+      preferences.begin("mac-pet", false);
+      preferences.putInt("wav_fx", savedWavFx);
+      preferences.end();
+    }
+  }
+  if (fn.length() > 0 && startWavClip(fn, fx, false)) {
+    localServer.send(200, "text/plain", "Play: " + fn + " [" + String(wavFxShortLabel((uint8_t)fx)) + " " + String(wavFxPitchPct((uint8_t)fx)) + "%]");
+  } else {
+    localServer.send(404, "text/plain", "Clip non trovata");
+  }
+}
+
+void handleWavDelete() {
+  if (littleFsReady && localServer.hasArg("f")) {
+    stopWavAndWait();
+    String safe = sanitizeWavFileName(localServer.arg("f"));
+    String full = "/wav/" + safe;
+    if (LittleFS.exists(full)) LittleFS.remove(full);
+    if (alarmWavFile.equalsIgnoreCase(safe)) {
+      alarmWavFile = "";
+      preferences.begin("mac-pet", false);
+      preferences.remove("alarm_wav");
+      preferences.end();
+    }
+  }
+  localServer.sendHeader("Location", "/?wavmsg=deleted");
+  localServer.send(303);
+}
+
+void handleWavClear() {
+  if (littleFsReady) {
+    stopWavAndWait();
+    File dir = LittleFS.open("/wav");
+    if (dir && dir.isDirectory()) {
+      File f = dir.openNextFile();
+      while (f) {
+        String p = String(f.name());
+        if (!p.startsWith("/")) p = "/wav/" + p;
+        f.close();
+        LittleFS.remove(p);
+        f = dir.openNextFile();
+      }
+      dir.close();
+    }
+    alarmWavFile = "";
+    preferences.begin("mac-pet", false);
+    preferences.remove("alarm_wav");
+    preferences.end();
+  }
+  localServer.sendHeader("Location", "/?wavmsg=cleared");
+  localServer.send(303);
+}
+
+void handleWavAlarm() {
+  if (littleFsReady && localServer.hasArg("f")) {
+    String safe = sanitizeWavFileName(localServer.arg("f"));
+    if (LittleFS.exists("/wav/" + safe)) {
+      alarmWavFile = safe;
+      alarmSoundMode = 6;
+      preferences.begin("mac-pet", false);
+      preferences.putString("alarm_wav", alarmWavFile);
+      preferences.putInt("alarm_snd", alarmSoundMode);
+      preferences.end();
+    }
+  }
+  localServer.sendHeader("Location", "/?wavmsg=alarm");
+  localServer.send(303);
+}
+
 void setupLocalWebServer() {
   if (webServerRunning || WiFi.status() != WL_CONNECTED) return;
   localServer.on("/", HTTP_GET, handleWebRoot);
   localServer.on("/save", HTTP_POST, handleWebSave);
   localServer.on("/act", HTTP_GET, handleWebAction);
   localServer.on("/note", HTTP_GET, handleWebNote);
+  localServer.on("/wav_upload", HTTP_POST, handleWavUploadDone, handleWavUploadData);
+  localServer.on("/wav_play", HTTP_GET, handleWavPlay);
+  localServer.on("/wav_del", HTTP_GET, handleWavDelete);
+  localServer.on("/wav_clear", HTTP_GET, handleWavClear);
+  localServer.on("/wav_alarm", HTTP_GET, handleWavAlarm);
   localServer.on("/notify", HTTP_ANY, handleWebNotify);
   localServer.on("/media", HTTP_ANY, handleWebMedia);
   localServer.on("/debug", HTTP_GET, handleWebDebug);
@@ -8423,7 +9125,9 @@ void setup() {
   holidayCameoMins = constrain(preferences.getInt("hol_min", 5), 0, 180);
   alarmEnabled = preferences.getBool("alarm_en", false);
   alarmTimeMin = constrain(preferences.getInt("alarm_min", 7 * 60 + 30), 0, 1439);
-  alarmSoundMode = constrain(preferences.getInt("alarm_snd", 0), 0, 5);
+  alarmSoundMode = constrain(preferences.getInt("alarm_snd", 0), 0, 6);
+  alarmWavFile = preferences.getString("alarm_wav", "");
+  savedWavFx = constrain(preferences.getInt("wav_fx", 1), 0, 4);
   alarmRepeatDaily = preferences.getBool("alarm_rep", true);
   oledType = constrain(preferences.getInt("oled_type", 0), 0, 1);
   dualTouchEnabled = preferences.getBool("dual_touch", false);
@@ -8444,6 +9148,16 @@ void setup() {
   catchHighScore = preferences.getUShort("hi_cat", 0);
   preferences.end();
   loadApdsColors();
+
+  // Inizializza memoria Flash Audio 1 MB (LittleFS) per clip WAV personalizzate + Voce Chipmunk
+  littleFsReady = LittleFS.begin(true);
+  if (littleFsReady) {
+    if (!LittleFS.exists("/wav")) LittleFS.mkdir("/wav");
+    Serial.printf("OK: LittleFS Audio attivo (%u / %u KB)\n",
+                  (unsigned)(LittleFS.usedBytes() / 1024UL), (unsigned)(LittleFS.totalBytes() / 1024UL));
+  } else {
+    Serial.println(F("ATTENZIONE: LittleFS non montato."));
+  }
 
   // 2. Canale I2C Software isolato (GPIO 7/10) dedicato SOLO al GY-521
   // La calibrazione dello zero è ritardata (5s dopo l'avvio + attesa fermo) per evitare errori mentre lo appoggi
@@ -9208,7 +9922,7 @@ void checkSensors(unsigned long now) {
       petStreak = 0;
       thereminMuted = !thereminMuted;
       lastInteractionTime = now;
-    } else if (currentMood == MOOD_MUSIC && jukeboxPlaying) {
+    } else if (currentMood == MOOD_MUSIC && (jukeboxPlaying || wavPlaying)) {
       petStreak = 0;
       stopAudioStudio();
       forceMood(MOOD_WINK);
@@ -10149,7 +10863,7 @@ void loop() {
   // Rintocco Carillon Orario automatico (allo scoccare di ogni ora esatta, solo di giorno con OLED acceso)
   static unsigned long lastChimeCheckMs = 0;
   if (hourlyChimeEnabled && !oledIsOff && !cachedNightAudio && !apdsSleepingByDark &&
-      !thereminActive && !jukeboxPlaying && !amsPlaying && !isPickedUp && !isFallenSide &&
+      !thereminActive && !jukeboxPlaying && !wavPlaying && !amsPlaying && !isPickedUp && !isFallenSide &&
       currentMood != MOOD_NOTIFY && currentMood != MOOD_SLAM &&
       currentMood != MOOD_HOLIDAY && !isHolidayJingleActive() &&
       (now - lastChimeCheckMs >= 1000UL)) {
@@ -10167,7 +10881,7 @@ void loop() {
 
   // Jukebox Automatico Periodico (ogni N minuti configurabili da Dashboard, solo di giorno e se non occupato)
   if (jukeboxAutoEnabled && jukeboxAutoMins > 0 && savedVolume > 0 && talkLevel > 0 &&
-      !oledIsOff && !cachedNightAudio && !apdsSleepingByDark && !amsPlaying && !jukeboxPlaying && !thereminActive &&
+      !oledIsOff && !cachedNightAudio && !apdsSleepingByDark && !amsPlaying && !jukeboxPlaying && !wavPlaying && !thereminActive &&
       !alarmRinging && !isPickedUp && !isFallenSide && holdStage == 0 &&
       (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
     unsigned long jbPeriodMs = (unsigned long)jukeboxAutoMins * 60000UL;
@@ -10220,7 +10934,7 @@ void loop() {
     elapsed = 0;
   }
 
-  bool audioLocked = (currentMood == MOOD_MUSIC && jukeboxPlaying) ||
+  bool audioLocked = (currentMood == MOOD_MUSIC && (jukeboxPlaying || wavPlaying)) ||
                      (currentMood == MOOD_HOLIDAY && isHolidayJingleActive()) ||
                      (currentMood == MOOD_LEVEL_UP && activeSound == SND_LEVEL_UP);
   if (!isTransitioning && (holdStage == 0) && !audioLocked && (elapsed >= stateDuration)) {
@@ -10564,19 +11278,24 @@ void applyMoodTargets(enum Mood m) {
     }
     case MOOD_HAPPY: {
       targetEyeW = 38; targetEyeH = 38; stateDuration = 2500;
-      SoundEffect hSnd[] = {SND_VOICE_GREET, SND_VOICE_SING, SND_CHATTER_HAPPY, SND_VOICE_BABBLE, SND_HAPPY_TRILL};
-      triggerSound(hSnd[random(5)], random(560, 950));
+      if (random(100) < 38) {
+        const uint8_t happyMin[] = {1, 3, 4, 6, 8, 9, 10};
+        triggerMinionVoice(happyMin[random(7)]);
+      } else {
+        SoundEffect hSnd[] = {SND_VOICE_GREET, SND_VOICE_SING, SND_CHATTER_HAPPY, SND_VOICE_BABBLE, SND_HAPPY_TRILL};
+        triggerSound(hSnd[random(5)], random(560, 950));
+      }
       break;
     }
     case MOOD_PURR:       targetEyeW = 40; targetEyeH = 36; stateDuration = 2500; triggerSound(SND_PURR, 650); break;
-    case MOOD_OVERJOYED:  stateDuration = 3000; triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 740); break;
+    case MOOD_OVERJOYED:  stateDuration = 3000; if (random(100) < 38) { const uint8_t joyMin[] = {4, 1, 10}; triggerMinionVoice(joyMin[random(3)]); } else { triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 740); } break;
     case MOOD_LASER_EYES: targetEyeW = 34; targetEyeH = 30; stateDuration = 3800; triggerSound(SND_LASER_SABER, 1200); break;
     case MOOD_WINK:       stateDuration = 1850; triggerSound((random(2) == 0) ? SND_VOICE_WHISTLE : SND_VOICE_GREET, 560); break;
-    case MOOD_SURPRISED:  targetY = -2; targetEyeW = 40; targetEyeH = 46; stateDuration = 2400; triggerSound(SND_SURPRISE, 320); break;
+    case MOOD_SURPRISED:  targetY = -2; targetEyeW = 40; targetEyeH = 46; stateDuration = 2400; if (random(100) < 35) { triggerMinionVoice((random(2) == 0) ? 5 : 7); } else { triggerSound(SND_SURPRISE, 320); } break;
     case MOOD_SLEEPY:     targetY = 5; targetEyeH = 26; targetLidClose = 0.45f; stateDuration = 4000; triggerSound(SND_SIGH, 750); break;
     case MOOD_ASLEEP:     targetY = 4; targetEyeW = 36; targetEyeH = 36; targetLidClose = 0.0f; stateDuration = 8000; break;
-    case MOOD_SUSPICIOUS: targetEyeW = 38; targetEyeH = 14; stateDuration = 3600; triggerSound((random(2) == 0) ? SND_HMM : SND_VOICE_THINK, 760); break;
-    case MOOD_EYEROLL:    targetEyeH = 38; stateDuration = 3000; triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 720); break;
+    case MOOD_SUSPICIOUS: targetEyeW = 38; targetEyeH = 14; stateDuration = 3600; if (random(100) < 35) { triggerMinionVoice((random(2) == 0) ? 5 : 2); } else { triggerSound((random(2) == 0) ? SND_HMM : SND_VOICE_THINK, 760); } break;
+    case MOOD_EYEROLL:    targetEyeH = 38; stateDuration = 3000; if (random(100) < 35) { triggerMinionVoice((random(2) == 0) ? 0 : 2); } else { triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 720); } break;
     case MOOD_LOVE:       stateDuration = 3500; triggerSound((random(2) == 0) ? SND_VOICE_AFFECTION : SND_GIGGLE, 720); break;
     case MOOD_DIZZY:      stateDuration = 3600; triggerSound(SND_DIZZY, 900); break;
     case MOOD_SHIVER:     targetEyeW = 34; targetEyeH = 30; stateDuration = 3300; triggerSound(SND_SHIVER, 900); break;
@@ -10706,11 +11425,13 @@ void applyMoodTargets(enum Mood m) {
       break;
     case MOOD_EAT:
       targetEyeW = 34; targetEyeH = 32; targetY = -5; stateDuration = 4600;
-      triggerSound(SND_MUNCH, 1400);
+      if (random(100) < 42) triggerMinionVoice(10); // "Indiri maridaba... BANANA!"
+      else                  triggerSound(SND_MUNCH, 1400);
       break;
     case MOOD_ANGRY:
       targetEyeW = 36; targetEyeH = 26; stateDuration = 3600;
-      triggerSound(SND_ANGRY, 850);
+      if (random(100) < 35) triggerMinionVoice(2); // "No no no no no, Kevin!"
+      else                  triggerSound(SND_ANGRY, 850);
       break;
     case MOOD_SHY:
       targetEyeW = 36; targetEyeH = 38; targetX = 8; targetY = 5; stateDuration = 3800;
@@ -10718,7 +11439,8 @@ void applyMoodTargets(enum Mood m) {
       break;
     case MOOD_BORED:
       targetEyeW = 36; targetEyeH = 28; targetLidClose = 0.45f; stateDuration = 4500;
-      triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 850);
+      if (random(100) < 35) triggerMinionVoice(0); // "Aaaah..."
+      else                  triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 850);
       break;
     case MOOD_SICK:
       targetEyeW = 34; targetEyeH = 26; targetY = 4; targetLidClose = 0.40f; stateDuration = 4500;
@@ -10822,6 +11544,9 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
   if (currentMood != MOOD_MUSIC && currentMood != MOOD_ALARM && jukeboxPlaying) {
     jukeboxStopReq = true;
   }
+  if (currentMood != MOOD_MUSIC && currentMood != MOOD_ALARM && wavPlaying) {
+    wavStopReq = true;
+  }
   if (currentMood != MOOD_THEREMIN && thereminActive) {
     thereminActive = false;
   }
@@ -10837,6 +11562,10 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
         // Riavvia la suoneria scelta finché l'utente non fa Snooze (1x) o Stop (Hold/2x)!
         if (alarmSoundMode >= 1 && alarmSoundMode <= 4) {
           if (!jukeboxPlaying && (now - alarmLastSoundMs >= 1500UL)) {
+            startAlarmSoundBurst(now);
+          }
+        } else if (alarmSoundMode == 6) {
+          if (!wavPlaying && activeSound == SND_NONE && (now - alarmLastSoundMs >= 1500UL)) {
             startAlarmSoundBurst(now);
           }
         } else {
@@ -13707,9 +14436,9 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       break;
     }
 
-    // --- EMO MUSICA / DJ CON CUFFIE, BEAT & EQUALIZZATORE LIVE ---
+    // --- EMO MUSICA / DJ / VOCE WAV CON CUFFIE, BEAT & EQUALIZZATORE LIVE ---
     case MOOD_MUSIC: {
-      int beat = jukeboxPlaying ? (int)((audioVizLevel * 5) / 100) : (int)(fabs(sin(now / 180.0f)) * 4.0f);
+      int beat = (jukeboxPlaying || wavPlaying) ? (int)((audioVizLevel * 5) / 100) : (int)(fabs(sin(now / 180.0f)) * 4.0f);
       // Archetto cuffie stile EMO ben visibile in alto + padiglioni laterali
       display.drawCircle(64, 56 - beat / 2, 54, SSD1306_WHITE);
       display.drawCircle(64, 57 - beat / 2, 54, SSD1306_WHITE);
@@ -13724,18 +14453,18 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       display.fillCircle(cxL, cy + 7, 12, SSD1306_BLACK);
       display.fillCircle(cxR, cy, 13, SSD1306_WHITE);
       display.fillCircle(cxR, cy + 7, 12, SSD1306_BLACK);
-      // Note musicali fluttuanti + barra Now Playing (iPhone/Android AMS o Jukebox!) + equalizzatore reale!
+      // Note musicali fluttuanti + barra Now Playing (iPhone/Android AMS, Jukebox o WAV!) + equalizzatore reale!
       int nOff = (now / 55) % 16;
       drawMusicNote(22, 22 - nOff);
       drawMusicNote(101, 24 - ((nOff + 8) % 16));
-      if (jukeboxPlaying) {
+      if (jukeboxPlaying || wavPlaying) {
         // Equalizzatore live 7 barre guidato dall'ampiezza reale del segnale I2S!
         for (int b = 0; b < 7; b++) {
           int barH = 2 + (audioVizBands[b] * 9) / 100;
           display.fillRect(36 + b * 8, 50 - barH, 5, barH, SSD1306_WHITE);
         }
-        // Titolo brano Jukebox in basso
-        const char *jbName = jukeboxTracks[jukeboxCurrentId].title;
+        // Titolo brano Jukebox o Clip WAV in basso
+        const char *jbName = wavPlaying ? wavDisplayTitle : jukeboxTracks[jukeboxCurrentId].title;
         display.fillRect(4, 53, 120, 9, SSD1306_WHITE);
         display.setTextSize(1);
         display.setTextColor(SSD1306_BLACK);
