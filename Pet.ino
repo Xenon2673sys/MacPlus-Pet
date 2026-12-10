@@ -323,15 +323,52 @@ uint16_t petDaysAlive = 1;      // Salvato su Preferences ("pet_days")
 int16_t  petLastYday = -1;      // Salvato su Preferences ("pet_yday")
 uint16_t arcadeHighScore = 0;   // Salvato su Preferences ("hi_arc")
 uint16_t simonHighScore = 0;    // Salvato su Preferences ("hi_sim")
+uint16_t spaceHighScore = 0;    // Salvato su Preferences ("hi_spc")
+uint16_t breakoutHighScore = 0; // Salvato su Preferences ("hi_brk")
+uint16_t catchHighScore = 0;    // Salvato su Preferences ("hi_cat")
 uint8_t  petStatsDirtyCnt = 0;
 bool     levelUpPending = false;
 uint32_t levelUpNewLv = 1;
 bool     bootAboutPending = false;
+unsigned long bootAboutShowAtMs = 0;
 
-// --- Magic 8-Ball Autentica 20 risposte (#6) ---
+// --- Magic 8-Ball Autentica 20 risposte (#6) + Carosello Giochi su Orologio ---
 uint8_t eightBallIdx = 0;
 unsigned long lastEightBallMs = 0;
-int8_t clockLauncherIdx = -1;   // -1=Orologio normale, 0=Arcade A/B, 1=Simon Colori, 2=Magic 8-Ball
+int8_t clockLauncherIdx = -1;   // -1=Orologio, 0=Arcade, 1=Space Mac, 2=Breakout, 3=Acchiappa, 4=Simon, 5=Magic 8-Ball
+
+// --- Controllo fluido condiviso per Mini-Giochi (Dual Touch SX/DX + Tilt GY-521 opzionale) ---
+int8_t gameTouchSteer = 0;      // -1=SX premuto, +1=DX premuto, 0=neutro
+float  gameTiltRoll = 0.0f;     // Inclinazione Roll normalizzata -1.0..+1.0 (0 se fermo in piano)
+
+// --- Mini-Gioco SPACE MAC (Space Invaders Classic Mac!) ---
+float spcShipX = 64.0f;
+float spcBulX = 0.0f, spcBulY = -10.0f;
+float spcEnBulX = 0.0f, spcEnBulY = 80.0f;
+bool  spcAliens[10];
+float spcAlienX = 14.0f, spcAlienY = 18.0f, spcAlienVx = 0.55f;
+uint16_t spcScore = 0;
+uint8_t spcWave = 1, spcLives = 3;
+bool spcGameOver = false;
+unsigned long spcGameOverMs = 0, spcLastShotMs = 0, spcHitFlashUntil = 0;
+
+// --- Mini-Gioco BREAKOUT MAC (Arkanoid Mattoncini!) ---
+float brkPadX = 64.0f;
+float brkBallX = 64.0f, brkBallY = 48.0f, brkBallVx = 1.6f, brkBallVy = -1.75f;
+uint8_t brkBricks[3] = {0xFF, 0xFF, 0xFF};
+uint16_t brkScore = 0;
+uint8_t brkLives = 3, brkLevel = 1;
+bool brkGameOver = false;
+unsigned long brkGameOverMs = 0;
+
+// --- Mini-Gioco ACCHIAPPA FLOPPY (Floppy & Cuori vs Bombe 1984!) ---
+float catX = 64.0f;
+float catItemX[3], catItemY[3], catItemVy[3];
+uint8_t catItemType[3];         // 0=Floppy (+1), 1=Cuore (+3), 2=Bomba (-1 vita!)
+uint16_t catScore = 0;
+uint8_t catLives = 3;
+bool catGameOver = false;
+unsigned long catGameOverMs = 0, catHitFlashUntil = 0;
 
 // --- Mini-Gioco Arcade "Flappy/Dino Mac" con tasti A/B (#7) ---
 float arcMacY = 46.0f;
@@ -344,7 +381,7 @@ bool arcObsScored[2] = {false, false};
 uint16_t arcScore = 0;
 bool arcGameOver = false;
 unsigned long arcGameOverMs = 0;
-float arcSpeed = 2.15f;
+float arcSpeed = 1.75f;
 
 // --- Simon Says 5 Colori APDS-9960 (ESCLUSO Mano!) (#8) ---
 uint8_t simonSeq[12];
@@ -361,9 +398,14 @@ float toastX[4], toastY[4];
 float starX[20], starY[20], starZ[20];
 
 void addPetXp(uint16_t pts, bool isPetAction = false);
+void losePetXp(uint16_t pts);
+uint32_t getPetLevelInfo(uint32_t xp, uint32_t &outXpInLv, uint32_t &outXpNeed);
 void savePetStatsNow();
 void startArcadeGame();
 void startSimonGame();
+void startSpaceGame();
+void startBreakoutGame();
+void startCatchGame();
 void startTugOfWarAsInitiator();
 void handleTugPullLocal(unsigned long now);
 
@@ -419,6 +461,18 @@ uint8_t hourlyProb[6] = {0, 0, 0, 0, 0, 0};    // Probabilità pioggia 0..100%
 int8_t rainInHours = 0;        // 0=asciutto 6h, 1..6=pioggia/neve/temporale tra N ore
 uint8_t rainAlertProb = 0;
 int16_t rainAlertCode = 800;
+// Dati Meteo Pro aggiuntivi da Open-Meteo gratis (Percepita, Vento, Pressione, UV, Min/Max, Prossimi 3 Giorni)
+float weatherFeelsLike = 0.0f;
+float weatherWindKmh = 0.0f;
+int16_t weatherPressure = 1013;
+float weatherUvMax = 0.0f;
+int8_t todayTempMin = 0, todayTempMax = 0;
+bool dailyValid = false;
+uint8_t dailyWday[3] = {0, 1, 2};
+int16_t dailyCode[3] = {800, 800, 800};
+int8_t dailyMin[3] = {0, 0, 0}, dailyMax[3] = {0, 0, 0};
+uint8_t dailyProb[3] = {0, 0, 0};
+int8_t weatherPageIdx = 0;     // 0=Attuale, 1=Previsioni 6h, 2=Dettagli (Vento/UV/Alba), 3=Prossimi 3 Giorni
 
 // Struttura per fetch meteo asincrono (FreeRTOS non bloccante)
 struct WeatherSnapshot {
@@ -438,11 +492,28 @@ struct WeatherSnapshot {
   int8_t rainInHours;
   uint8_t rainAlertProb;
   int16_t rainAlertCode;
+  float feelsLike;
+  float windKmh;
+  int16_t pressure;
+  float uvMax;
+  int8_t todayMin;
+  int8_t todayMax;
+  bool dailyValid;
+  uint8_t dailyWday[3];
+  int16_t dailyCode[3];
+  int8_t dailyMin[3];
+  int8_t dailyMax[3];
+  uint8_t dailyProb[3];
 };
 void fetchWeatherSync(struct WeatherSnapshot &out);
 volatile bool weatherFetchInProgress = false;
 volatile bool hasPendingWeather = false;
-WeatherSnapshot pendingWeather = {false, 800, 0.0f, 0, 0, 0, 0, "ATTESA DATI", false, {0,0,0,0,0,0}, {0,0,0,0,0,0}, {800,800,800,800,800,800}, {0,0,0,0,0,0}, 0, 0, 800};
+WeatherSnapshot pendingWeather = {
+  false, 800, 0.0f, 0, 0, 0, 0, "ATTESA DATI",
+  false, {0,0,0,0,0,0}, {0,0,0,0,0,0}, {800,800,800,800,800,800}, {0,0,0,0,0,0}, 0, 0, 800,
+  0.0f, 0.0f, 1013, 0.0f, 0, 0,
+  false, {0,1,2}, {800,800,800}, {0,0,0}, {0,0,0}, {0,0,0}
+};
 
 const unsigned long WEATHER_INTERVAL = 10UL * 60UL * 1000UL;   // Aggiornamento API ogni 10 minuti
 const unsigned long WEATHER_RETRY_INTERVAL = 20UL * 1000UL;    // Retry rapido ogni 20s se WiFi connesso ma meteo ancora in attesa
@@ -547,8 +618,16 @@ enum Mood {
   MOOD_SCREENSAVER,
   MOOD_TUG_OF_WAR,
   MOOD_LEVEL_UP,
-  MOOD_DESK_PRO
+  MOOD_DESK_PRO,
+  MOOD_SPACE_MAC,
+  MOOD_BREAKOUT,
+  MOOD_CATCH_GAME
 };
+
+static inline bool isAnyInteractiveGameMood(enum Mood m) {
+  return (m == MOOD_ARCADE_GAME || m == MOOD_SIMON || m == MOOD_TUG_OF_WAR ||
+          m == MOOD_SPACE_MAC || m == MOOD_BREAKOUT || m == MOOD_CATCH_GAME);
+}
 
 // --- Effetti Audio ---
 enum SoundEffect {
@@ -1335,6 +1414,7 @@ void triggerSound(enum SoundEffect snd, uint16_t durationMs) {
   if (!audioReady || savedVolume <= 0) return;
   unsigned long now = millis();
   bool isInteractive = (now - lastInteractionTime <= 4500UL) || alarmRinging ||
+                       isAnyInteractiveGameMood(currentMood) ||
                        (snd == SND_NOTIFY_PING || snd == SND_NOTIFY_RING ||
                         snd == SND_POMODORO_DONE || snd == SND_BONK ||
                         snd == SND_HOURLY_CHIME || snd == SND_SYNTH_NOTE ||
@@ -2939,24 +3019,28 @@ static bool fetchOpenMeteo(struct WeatherSnapshot &out, bool hourlyOnly = false)
     }
   }
 
-  // 2. Scarica meteo attuale + previsioni prossime 6 ore + alba/tramonto (unixtime) da Open-Meteo (0 API Key, ~900B!)
-  char mUrl[300];
+  // 2. Scarica meteo attuale + dettagli (percepita, vento, pressione) + prossime 6 ore + prossimi 3 giorni da Open-Meteo (0 API Key, ~1.4KB!)
+  char mUrl[420];
   snprintf(mUrl, sizeof(mUrl),
            "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-           "&current=temperature_2m,relative_humidity_2m,weather_code"
+           "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,surface_pressure"
            "&hourly=temperature_2m,weather_code,precipitation_probability"
-           "&daily=sunrise,sunset&timeformat=unixtime&forecast_hours=7&forecast_days=1",
+           "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_probability_max"
+           "&timeformat=unixtime&forecast_hours=7&forecast_days=4",
            geoCacheLat, geoCacheLon);
 
   HTTPClient httpM;
   httpM.begin(mUrl);
-  httpM.setTimeout(3800);
+  httpM.setTimeout(4000);
   int mCode = httpM.GET();
   bool ok = false;
   if (mCode == HTTP_CODE_OK) {
     String mPayload = httpM.getString();
     JsonDocument mDoc;
     if (!deserializeJson(mDoc, mPayload)) {
+      if (!mDoc["current"]["apparent_temperature"].isNull()) out.feelsLike = mDoc["current"]["apparent_temperature"].as<float>();
+      if (!mDoc["current"]["wind_speed_10m"].isNull())       out.windKmh   = mDoc["current"]["wind_speed_10m"].as<float>();
+      if (!mDoc["current"]["surface_pressure"].isNull())     out.pressure  = (int16_t)lroundf(mDoc["current"]["surface_pressure"].as<float>());
       if (!hourlyOnly && !mDoc["current"]["temperature_2m"].isNull()) {
         int wmo = mDoc["current"]["weather_code"].as<int>();
         out.code = mapWmoToOwmCode(wmo);
@@ -2970,6 +3054,31 @@ static bool fetchOpenMeteo(struct WeatherSnapshot &out, bool hourlyOnly = false)
         out.source = 2; // Open-Meteo (Gratis)
         out.valid = true;
         ok = true;
+      }
+      // Parsing dettagli giornalieri (Oggi Min/Max + UV Max + Prossimi 3 giorni!)
+      JsonArray dTimes = mDoc["daily"]["time"];
+      JsonArray dCodes = mDoc["daily"]["weather_code"];
+      JsonArray dMaxs  = mDoc["daily"]["temperature_2m_max"];
+      JsonArray dMins  = mDoc["daily"]["temperature_2m_min"];
+      JsonArray dUvs   = mDoc["daily"]["uv_index_max"];
+      JsonArray dProbs = mDoc["daily"]["precipitation_probability_max"];
+      if (dMaxs.size() > 0 && dMins.size() > 0) {
+        out.todayMax = (int8_t)constrain((int)lroundf(dMaxs[0].as<float>()), -40, 60);
+        out.todayMin = (int8_t)constrain((int)lroundf(dMins[0].as<float>()), -40, 60);
+      }
+      if (dUvs.size() > 0) out.uvMax = dUvs[0].as<float>();
+      if (dTimes.size() >= 4 && dCodes.size() >= 4 && dMaxs.size() >= 4 && dMins.size() >= 4) {
+        for (int j = 0; j < 3; j++) {
+          time_t dts = (time_t)dTimes[j + 1].as<long>() + 43200L; // mezzogiorno locale per giorno settimana sicuro
+          struct tm dtm;
+          localtime_r(&dts, &dtm);
+          out.dailyWday[j] = (uint8_t)(dtm.tm_wday % 7);
+          out.dailyCode[j] = (int16_t)mapWmoToOwmCode(dCodes[j + 1].as<int>());
+          out.dailyMin[j]  = (int8_t)constrain((int)lroundf(dMins[j + 1].as<float>()), -40, 60);
+          out.dailyMax[j]  = (int8_t)constrain((int)lroundf(dMaxs[j + 1].as<float>()), -40, 60);
+          out.dailyProb[j] = (dProbs.size() >= 4) ? (uint8_t)constrain(dProbs[j + 1].as<int>(), 0, 100) : 0;
+        }
+        out.dailyValid = true;
       }
       // Parsing previsioni prossime 6 ore (+1h..+6h) per Scrivania Pro & Avviso Ombrellino!
       JsonArray hTimes = mDoc["hourly"]["time"];
@@ -3024,6 +3133,20 @@ void fetchWeatherSync(struct WeatherSnapshot &out) {
   out.rainInHours = rainInHours;
   out.rainAlertProb = rainAlertProb;
   out.rainAlertCode = rainAlertCode;
+  out.feelsLike = weatherFeelsLike;
+  out.windKmh = weatherWindKmh;
+  out.pressure = weatherPressure;
+  out.uvMax = weatherUvMax;
+  out.todayMin = todayTempMin;
+  out.todayMax = todayTempMax;
+  out.dailyValid = dailyValid;
+  for (int j = 0; j < 3; j++) {
+    out.dailyWday[j] = dailyWday[j];
+    out.dailyCode[j] = dailyCode[j];
+    out.dailyMin[j] = dailyMin[j];
+    out.dailyMax[j] = dailyMax[j];
+    out.dailyProb[j] = dailyProb[j];
+  }
   strncpy(out.desc, weatherDesc.c_str(), sizeof(out.desc) - 1);
   out.desc[sizeof(out.desc) - 1] = '\0';
 
@@ -3083,7 +3206,7 @@ void weatherFetchTask(void *pvParameters) {
 void startAsyncWeatherFetch() {
   if (weatherFetchInProgress || WiFi.status() != WL_CONNECTED) return;
   weatherFetchInProgress = true;
-  if (xTaskCreate(weatherFetchTask, "weatherTask", 7168, NULL, 1, NULL) != pdPASS) {
+  if (xTaskCreate(weatherFetchTask, "weatherTask", 8192, NULL, 1, NULL) != pdPASS) {
     weatherFetchInProgress = false;
   }
 }
@@ -3099,6 +3222,22 @@ void applyPendingWeatherIfReady() {
   sunsetTime    = pendingWeather.sunset;
   weatherSource = pendingWeather.source;
   weatherDesc   = String(pendingWeather.desc);
+  weatherFeelsLike = pendingWeather.feelsLike;
+  weatherWindKmh   = pendingWeather.windKmh;
+  weatherPressure  = pendingWeather.pressure;
+  weatherUvMax     = pendingWeather.uvMax;
+  todayTempMin     = pendingWeather.todayMin;
+  todayTempMax     = pendingWeather.todayMax;
+  if (pendingWeather.dailyValid) {
+    dailyValid = true;
+    for (int j = 0; j < 3; j++) {
+      dailyWday[j] = pendingWeather.dailyWday[j];
+      dailyCode[j] = pendingWeather.dailyCode[j];
+      dailyMin[j]  = pendingWeather.dailyMin[j];
+      dailyMax[j]  = pendingWeather.dailyMax[j];
+      dailyProb[j] = pendingWeather.dailyProb[j];
+    }
+  }
   if (pendingWeather.hourlyValid) {
     hourlyValid = true;
     for (int k = 0; k < 6; k++) {
@@ -3658,10 +3797,24 @@ static void handleApdsGesture(const char *dirName, int8_t dirCode, unsigned long
     return;
   }
 
-  // 5. Su Orologio: gesto DX / SX scorre il carosello giochi (Arcade A/B, Simon Colori, Magic 8-Ball)!
+  // 5. Su Orologio: gesto DX / SX scorre il carosello 6 giochi (Arcade, Space, Breakout, Acchiappa, Simon, Magic 8-Ball)!
   if (currentMood == MOOD_CLOCK) {
-    if (clockLauncherIdx < 0) clockLauncherIdx = (dirCode == 1) ? 0 : 2;
-    else clockLauncherIdx = (dirCode == 1) ? ((clockLauncherIdx + 1) % 3) : ((clockLauncherIdx + 2) % 3);
+    if (clockLauncherIdx < 0) clockLauncherIdx = (dirCode == 1) ? 0 : 5;
+    else clockLauncherIdx = (dirCode == 1) ? ((clockLauncherIdx + 1) % 6) : ((clockLauncherIdx + 5) % 6);
+    stateStartTime = now;
+    stateDuration = 12000;
+    triggerSound(SND_PING, 95);
+    return;
+  }
+
+  // 5B. Su Meteo o Scrivania Pro: gesto DX / SX scorre le 4 pagine Meteo (Attuale -> 6 Ore -> Dettagli -> 3 Giorni)!
+  if (currentMood == MOOD_WEATHER || currentMood == MOOD_DESK_PRO) {
+    if (currentMood == MOOD_DESK_PRO) {
+      weatherPageIdx = (dirCode == 1) ? 2 : 0;
+      forceMoodInstant(MOOD_WEATHER);
+    } else {
+      weatherPageIdx = (dirCode == 1) ? ((weatherPageIdx + 1) % 4) : ((weatherPageIdx + 3) % 4);
+    }
     stateStartTime = now;
     stateDuration = 12000;
     triggerSound(SND_PING, 95);
@@ -3798,7 +3951,8 @@ void updateApds9960(unsigned long now) {
   static unsigned long lastInhibitFlushMs = 0;
   bool apdsInhibit = isPickedUp || pickupChillMode || isFallenSide || isTiltedNow || (handHoldSamples >= 1) ||
                      ((long)(now - pickupCooldownUntil) < 0) || ((long)(now - apdsMotionLockUntil) < 0) || (gyroEnv > 18.0f) ||
-                     currentMood == MOOD_EIGHTBALL || currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_TUG_OF_WAR || currentMood == MOOD_SLAM;
+                     currentMood == MOOD_EIGHTBALL || currentMood == MOOD_SLAM ||
+                     (isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_SIMON);
   if (apdsInhibit) {
     if (!wasApdsInhibited || gActive || apdsInspectActive || apdsPureSampling || (now - lastInhibitFlushMs >= 150UL)) {
       bool wasInspect = (apdsInspectActive || apdsPureSampling);
@@ -6570,10 +6724,9 @@ void processPendingBleNotify(unsigned long now) {
   portEXIT_CRITICAL(&bleNotifyMux);
   if (hasItem) {
     // Non interrompere mai un gioco attivo, Magic 8-Ball, Theremin o jingle festivo col banner "BENTORNATO!"!
-    bool inActiveGame = (currentMood == MOOD_SIMON || currentMood == MOOD_ARCADE_GAME ||
-                         currentMood == MOOD_TUG_OF_WAR || currentMood == MOOD_EIGHTBALL ||
+    bool inActiveGame = (isAnyInteractiveGameMood(currentMood) || currentMood == MOOD_EIGHTBALL ||
                          currentMood == MOOD_THEREMIN || currentMood == MOOD_HOLIDAY ||
-                         currentMood == MOOD_LEVEL_UP || jukeboxPlaying);
+                         currentMood == MOOD_LEVEL_UP || currentMood == MOOD_ABOUT_MAC || jukeboxPlaying);
     if (it.icon == NICON_HOME && inActiveGame) {
       return;
     }
@@ -6710,6 +6863,9 @@ const char* getMoodLabel(enum Mood m) {
     case MOOD_TUG_OF_WAR: return "Tiro alla Fune 2x!";
     case MOOD_LEVEL_UP: return "LEVEL UP!";
     case MOOD_DESK_PRO: return "Scrivania Pro (Previsioni)";
+    case MOOD_SPACE_MAC: return "Space Mac!";
+    case MOOD_BREAKOUT: return "Breakout Mac!";
+    case MOOD_CATCH_GAME: return "Acchiappa Floppy!";
     default: return "Animazione";
   }
 }
@@ -6834,6 +6990,10 @@ void handleWebRoot() {
     }
   }
   html += "<div class='kv'><span>Scrivania Pro</span><b>" + deskProStr + "</b></div>";
+  if (weatherValid && dailyValid) {
+    html += "<div class='kv'><span>Dettagli Meteo</span><b>Percep. " + String(weatherFeelsLike, 1) + "&deg;C &bull; Vento " +
+            String(weatherWindKmh, 0) + " km/h &bull; " + String(weatherPressure) + " hPa &bull; UV " + String(weatherUvMax, 1) + "</b></div>";
+  }
   html += "<div class='kv'><span>Festivit&agrave; (Auto)</span><b>" + String(getHolidayName(getActiveHoliday())) + "</b></div>";
   html += "<div class='kv'><span>Pomodoro</span><b>" + pomoStr + "</b></div>";
   String alarmStr = "Spenta";
@@ -6868,15 +7028,18 @@ void handleWebRoot() {
   html += F("</div>");
 
   // Card 1A: Menu Dedicato Tamagotchi & Crescita (Livello, XP, Cura Raffreddore, About Mac, Caffè/Snack)
-  uint32_t curLv = 1 + (petXp / 100UL);
-  uint32_t xpInLv = petXp % 100UL;
+  uint32_t xpInLv = 0, xpNeed = 300;
+  uint32_t curLv = getPetLevelInfo(petXp, xpInLv, xpNeed);
+  uint32_t xpPct = (xpNeed > 0) ? ((xpInLv * 100UL) / xpNeed) : 0;
   html += F("<div class='card'><h3>Tamagotchi &amp; Crescita</h3>");
   html += "<div class='kv'><span>Livello &amp; Grado</span><b>LV." + String(curLv) + " &bull; " + String(getPetRankTitle(curLv)) + "</b></div>";
-  html += "<div class='kv'><span>Esperienza</span><b>" + String(petXp) + " XP (" + String(100UL - xpInLv) + " XP al LV." + String(curLv + 1) + ")</b></div>"
-          "<div class='meter'><div style='width:" + String(xpInLv) + "%'></div></div>";
+  html += "<div class='kv'><span>Esperienza</span><b>" + String(petXp) + " XP (" + String(xpNeed - xpInLv) + " XP al LV." + String(curLv + 1) + ")</b></div>"
+          "<div class='meter'><div style='width:" + String(xpPct) + "%'></div></div>";
   html += "<div class='kv'><span>Salute</span><b>" + String(petIsSick ? "RAFFREDDATO!" : "In forma") + "</b></div>";
   html += "<div class='kv'><span>Vita &amp; Coccole</span><b>" + String(petDaysAlive) + " gg &bull; " + String(petTotalPets) + " coccole</b></div>";
-  html += "<div class='kv'><span>Record Giochi</span><b>Arcade: " + String(arcadeHighScore) + " &bull; Simon: " + String(simonHighScore) + "</b></div>";
+  html += "<div class='kv'><span>Record Giochi</span><b>Arc:" + String(arcadeHighScore) +
+          " &bull; Spc:" + String(spaceHighScore) + " &bull; Brk:" + String(breakoutHighScore) +
+          " &bull; Flp:" + String(catchHighScore) + " &bull; Sim:" + String(simonHighScore) + "</b></div>";
   html += F("<div class='grid' style='margin-top:8px;grid-template-columns:repeat(3,1fr)'>"
             "<a class='btn' href='/act?cmd=about'>About Mac</a>"
             "<a class='btn' href='/act?cmd=eat'>Dai Caff&egrave;/Snack</a>");
@@ -6929,6 +7092,9 @@ void handleWebRoot() {
             "<a class='btn' href='/act?cmd=magic'>Magia</a>"
             "<a class='btn' href='/act?cmd=gaming'>Gaming</a>"
             "<a class='btn' href='/act?cmd=arcade'>Arcade A/B</a>"
+            "<a class='btn' href='/act?cmd=space'>Space Mac</a>"
+            "<a class='btn' href='/act?cmd=breakout'>Breakout</a>"
+            "<a class='btn' href='/act?cmd=catch'>Acchiappa!</a>"
             "<a class='btn' href='/act?cmd=simon'>Simon Colori</a>"
             "<a class='btn' href='/act?cmd=8ball'>Magic 8-Ball</a>"
             "<a class='btn' href='/act?cmd=saver'>Salvaschermo</a>"
@@ -7462,6 +7628,9 @@ void handleWebAction() {
     else if (cmd == "magic")      { petHappiness = min(100, petHappiness + 6); forceMood(MOOD_MAGIC); }
     else if (cmd == "gaming")     { petHappiness = min(100, petHappiness + 5); forceMood(MOOD_GAMING); }
     else if (cmd == "arcade")     startArcadeGame();
+    else if (cmd == "space")      startSpaceGame();
+    else if (cmd == "breakout")   startBreakoutGame();
+    else if (cmd == "catch")      startCatchGame();
     else if (cmd == "simon")      startSimonGame();
     else if (cmd == "8ball")      { eightBallIdx = (uint8_t)(esp_random() % 20); lastEightBallMs = now; forceMood(MOOD_EIGHTBALL); }
     else if (cmd == "about")      forceMood(MOOD_ABOUT_MAC);
@@ -7887,14 +8056,42 @@ void savePetStatsNow() {
   preferences.putShort("pet_yday", petLastYday);
   preferences.putUShort("hi_arc", arcadeHighScore);
   preferences.putUShort("hi_sim", simonHighScore);
+  preferences.putUShort("hi_spc", spaceHighScore);
+  preferences.putUShort("hi_brk", breakoutHighScore);
+  preferences.putUShort("hi_cat", catchHighScore);
   preferences.end();
 }
 
+uint32_t getPetLevelInfo(uint32_t xp, uint32_t &outXpInLv, uint32_t &outXpNeed) {
+  // Scala XP progressiva Tamagotchi: LV.1->2 = 300 XP, LV.2->3 = 450 XP, LV.3->4 = 600 XP (+150 XP per livello)
+  uint32_t lv = 1;
+  uint32_t rem = xp;
+  uint32_t need = 300UL;
+  while (rem >= need && lv < 99) {
+    rem -= need;
+    lv++;
+    need = 150UL + lv * 150UL;
+  }
+  outXpInLv = rem;
+  outXpNeed = need;
+  return lv;
+}
+
+void losePetXp(uint16_t pts) {
+  if (pts == 0 || petXp == 0) return;
+  petXp = (petXp > pts) ? (petXp - pts) : 0;
+  petStatsDirtyCnt++;
+  if (petStatsDirtyCnt >= 4) {
+    savePetStatsNow();
+  }
+}
+
 void addPetXp(uint16_t pts, bool isPetAction) {
-  uint32_t oldLv = 1 + (petXp / 100UL);
+  uint32_t tmpIn = 0, tmpNeed = 300;
+  uint32_t oldLv = getPetLevelInfo(petXp, tmpIn, tmpNeed);
   petXp += pts;
   if (isPetAction) petTotalPets++;
-  uint32_t newLv = 1 + (petXp / 100UL);
+  uint32_t newLv = getPetLevelInfo(petXp, tmpIn, tmpNeed);
   petStatsDirtyCnt++;
   if (newLv > oldLv) {
     levelUpPending = true;
@@ -7921,7 +8118,7 @@ void startArcadeGame() {
   arcScore = 0;
   arcGameOver = false;
   arcGameOverMs = 0;
-  arcSpeed = 2.15f;
+  arcSpeed = 1.75f;
   display.invertDisplay(false);
   currentMood = MOOD_ARCADE_GAME;
   nextMood = MOOD_ARCADE_GAME;
@@ -7934,6 +8131,74 @@ void startArcadeGame() {
   lastGagTime = now;
   storyLen = 0; storyIdx = 0;
   triggerSound(SND_ARCADE, 900);
+}
+
+void startSpaceGame() {
+  unsigned long now = millis();
+  if (oledIsOff) setOledPower(true);
+  stopAudioStudio();
+  isPickedUp = false; pickupChillMode = false; isFallenSide = false;
+  spcShipX = 64.0f;
+  spcBulY = -10.0f;
+  spcEnBulY = 80.0f;
+  for (int i = 0; i < 10; i++) spcAliens[i] = true;
+  spcAlienX = 14.0f; spcAlienY = 18.0f; spcAlienVx = 0.40f;
+  spcScore = 0; spcWave = 1; spcLives = 3;
+  spcGameOver = false; spcGameOverMs = 0; spcLastShotMs = now; spcHitFlashUntil = 0;
+  gameTouchSteer = 0; gameTiltRoll = 0.0f;
+  display.invertDisplay(false);
+  currentMood = MOOD_SPACE_MAC; nextMood = MOOD_SPACE_MAC;
+  isTransitioning = false; lidClose = 0.0f; targetLidClose = 0.0f;
+  stateStartTime = now; stateDuration = 180000UL;
+  lastInteractionTime = now; lastGagTime = now;
+  storyLen = 0; storyIdx = 0;
+  triggerSound(SND_ARCADE, 800);
+}
+
+void startBreakoutGame() {
+  unsigned long now = millis();
+  if (oledIsOff) setOledPower(true);
+  stopAudioStudio();
+  isPickedUp = false; pickupChillMode = false; isFallenSide = false;
+  brkPadX = 64.0f;
+  brkBallX = 64.0f; brkBallY = 48.0f;
+  brkBallVx = (esp_random() % 2 == 0) ? 1.15f : -1.15f;
+  brkBallVy = -1.30f;
+  brkBricks[0] = 0xFF; brkBricks[1] = 0xFF; brkBricks[2] = 0xFF;
+  brkScore = 0; brkLives = 3; brkLevel = 1;
+  brkGameOver = false; brkGameOverMs = 0;
+  gameTouchSteer = 0; gameTiltRoll = 0.0f;
+  display.invertDisplay(false);
+  currentMood = MOOD_BREAKOUT; nextMood = MOOD_BREAKOUT;
+  isTransitioning = false; lidClose = 0.0f; targetLidClose = 0.0f;
+  stateStartTime = now; stateDuration = 180000UL;
+  lastInteractionTime = now; lastGagTime = now;
+  storyLen = 0; storyIdx = 0;
+  triggerSound(SND_ARCADE, 800);
+}
+
+void startCatchGame() {
+  unsigned long now = millis();
+  if (oledIsOff) setOledPower(true);
+  stopAudioStudio();
+  isPickedUp = false; pickupChillMode = false; isFallenSide = false;
+  catX = 64.0f;
+  for (int i = 0; i < 3; i++) {
+    catItemX[i] = (float)random(12, 116);
+    catItemY[i] = 16.0f - i * 20.0f;
+    catItemVy[i] = 0.58f + (float)random(0, 26) * 0.01f;
+    catItemType[i] = (i == 2) ? 2 : 0;
+  }
+  catScore = 0; catLives = 3;
+  catGameOver = false; catGameOverMs = 0; catHitFlashUntil = 0;
+  gameTouchSteer = 0; gameTiltRoll = 0.0f;
+  display.invertDisplay(false);
+  currentMood = MOOD_CATCH_GAME; nextMood = MOOD_CATCH_GAME;
+  isTransitioning = false; lidClose = 0.0f; targetLidClose = 0.0f;
+  stateStartTime = now; stateDuration = 180000UL;
+  lastInteractionTime = now; lastGagTime = now;
+  storyLen = 0; storyIdx = 0;
+  triggerSound(SND_ARCADE, 800);
 }
 
 void startSimonGame() {
@@ -8174,6 +8439,9 @@ void setup() {
   petLastYday = preferences.getShort("pet_yday", -1);
   arcadeHighScore = preferences.getUShort("hi_arc", 0);
   simonHighScore = preferences.getUShort("hi_sim", 0);
+  spaceHighScore = preferences.getUShort("hi_spc", 0);
+  breakoutHighScore = preferences.getUShort("hi_brk", 0);
+  catchHighScore = preferences.getUShort("hi_cat", 0);
   preferences.end();
   loadApdsColors();
 
@@ -8289,6 +8557,7 @@ void setup() {
   nextStoryTime = millis() + (unsigned long)random(300000, 600000); // Prima mini-storia dopo 5-10 min
   triggerSound(SND_MAC_CHIME, 1000);
   bootAboutPending = true;
+  bootAboutShowAtMs = millis() + 8500UL; // Dopo Happy Mac, calibrazione e banner BLE iniziale!
   lastEmotionTick = millis();
   stateStartTime = millis();
   if (mpuConnected) {
@@ -8367,6 +8636,7 @@ void triggerEyeSlam(int8_t dir, float peakAccel) {
   lastInteractionTime = now;
   if (lastSlamTriggerTime == 0 || (now - lastSlamTriggerTime > 900UL)) {
     petHappiness = max(5, petHappiness - 14);
+    losePetXp(8);
   }
   lastSlamTriggerTime = now;
   calmMovesSinceGag = 0;
@@ -8387,16 +8657,23 @@ void checkSensors(unsigned long now) {
   bool touch2Now = dualTouchEnabled && (digitalRead(TOUCH2_PIN) == HIGH);
   static bool prevTouch1Raw = false;
 
-  // === CONTROLLI DIRETTI A ZERO LATENZA PER MINI-GIOCHI INTERATTIVI (#7 Arcade A/B, #8 Simon, #10 Tiro alla Fune) ===
-  if (currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_SIMON || currentMood == MOOD_TUG_OF_WAR) {
+  // === CONTROLLI DIRETTI A ZERO LATENZA PER MINI-GIOCHI INTERATTIVI (Arcade, Space Mac, Breakout, Acchiappa, Simon, Tiro Fune) ===
+  bool skipNormalTouch = false;
+  if (isAnyInteractiveGameMood(currentMood)) {
     bool r1 = (touch1Now && !prevTouch1Raw);
     bool r2 = (touch2Now && !lastTouch2State);
     static unsigned long gameHoldStart = 0;
+    static unsigned long gameBothHoldStart = 0;
     bool anyT = (touch1Now || touch2Now);
     if (anyT) {
       if (gameHoldStart == 0) gameHoldStart = now;
     } else {
       gameHoldStart = 0;
+    }
+    if (touch1Now && touch2Now) {
+      if (gameBothHoldStart == 0) gameBothHoldStart = now;
+    } else {
+      gameBothHoldStart = 0;
     }
 
     if (currentMood == MOOD_ARCADE_GAME) {
@@ -8410,7 +8687,7 @@ void checkSensors(unsigned long now) {
         if (arcGameOver) {
           if (now - arcGameOverMs >= 450UL) startArcadeGame();
         } else if (arcJumpsLeft > 0) {
-          arcMacVy = -4.25f;
+          arcMacVy = -3.95f;
           arcJumpsLeft--;
           triggerSound(SND_PING, 65);
         }
@@ -8419,10 +8696,45 @@ void checkSensors(unsigned long now) {
         if (arcGameOver) {
           if (now - arcGameOverMs >= 450UL) startArcadeGame();
         } else {
-          arcMacVy = -5.15f;
-          arcDashUntil = now + 380UL;
+          arcMacVy = -4.75f;
+          arcDashUntil = now + 400UL;
           if (arcJumpsLeft > 0) arcJumpsLeft--;
           triggerSound(SND_BOING, 130);
+        }
+      }
+    } else if (currentMood == MOOD_SPACE_MAC || currentMood == MOOD_BREAKOUT || currentMood == MOOD_CATCH_GAME) {
+      // Controllo fluido SX/DX (tieni premuto SX o DX per scorrere, oppure inclina il MacPlus!)
+      // Uscita: 2 mani insieme (SX+DX >=350ms), oppure Touch Singolo Hold >=750ms, oppure a Game Over Hold >=600ms!
+      bool curOver = (currentMood == MOOD_SPACE_MAC) ? spcGameOver : ((currentMood == MOOD_BREAKOUT) ? brkGameOver : catGameOver);
+      unsigned long curOverMs = (currentMood == MOOD_SPACE_MAC) ? spcGameOverMs : ((currentMood == MOOD_BREAKOUT) ? brkGameOverMs : catGameOverMs);
+      bool wantExit = (dualTouchEnabled && gameBothHoldStart > 0 && (now - gameBothHoldStart >= 350UL)) ||
+                      (!dualTouchEnabled && gameHoldStart > 0 && (now - gameHoldStart >= 750UL)) ||
+                      (curOver && gameHoldStart > 0 && (now - gameHoldStart >= 600UL));
+      if (wantExit) {
+        gameTouchSteer = 0;
+        gameHoldStart = 0;
+        gameBothHoldStart = 0;
+        touchWaitRelease = true;
+        forceMood(MOOD_HAPPY);
+      } else if (curOver && (r1 || r2) && (now - curOverMs >= 450UL)) {
+        if (currentMood == MOOD_SPACE_MAC) startSpaceGame();
+        else if (currentMood == MOOD_BREAKOUT) startBreakoutGame();
+        else startCatchGame();
+      } else {
+        if (touch1Now && !touch2Now)      gameTouchSteer = -1; // SX
+        else if (touch2Now && !touch1Now) gameTouchSteer = 1;  // DX
+        else                              gameTouchSteer = 0;
+        if (gameTouchSteer != 0 || fabs(gameTiltRoll) > 0.05f) {
+          lastInteractionTime = now;
+        }
+        if (r1 || r2) {
+          lastInteractionTime = now;
+          if (currentMood == MOOD_SPACE_MAC && spcBulY < 10.0f) {
+            spcBulX = spcShipX;
+            spcBulY = 53.0f;
+            spcLastShotMs = now;
+            triggerSound(SND_PING, 50);
+          }
         }
       }
     } else if (currentMood == MOOD_TUG_OF_WAR) {
@@ -8441,15 +8753,18 @@ void checkSensors(unsigned long now) {
     lastTouch2State = touch2Now;
     lastTouchState = anyT;
     pendingTapCount = 0;
-    return;
+    skipNormalTouch = true;
+  } else {
+    gameTouchSteer = 0;
   }
 
+  if (!skipNormalTouch) {
   // Rilevamento direzione carezza SX <-> DX e Super Coccole a 2 mani (solo se Doppio Touch attivo!)
   if (dualTouchEnabled && !isPickedUp && !pickupChillMode && !isFallenSide && !isTiltedNow && !alarmRinging && !thereminActive &&
       (long)(now - touchCooldownUntil) >= 0) {
     bool rise1 = (touch1Now && !prevTouch1Raw);
     bool rise2 = (touch2Now && !lastTouch2State);
-    unsigned long swipeCooldownMs = (currentMood == MOOD_CLOCK) ? 380UL : 650UL;
+    unsigned long swipeCooldownMs = (currentMood == MOOD_CLOCK || currentMood == MOOD_WEATHER || currentMood == MOOD_DESK_PRO) ? 380UL : 650UL;
     if (rise1) {
       touch1LastRiseMs = now;
       if (touch2LastRiseMs > 0 && (now - touch2LastRiseMs) < 460UL && (now - lastDualSwipeMs) > swipeCooldownMs) {
@@ -8467,9 +8782,20 @@ void checkSensors(unsigned long now) {
           forceMood(MOOD_OVERJOYED);
           triggerSound(SND_VOICE_EXCITED, 620);
         } else if (currentMood == MOOD_CLOCK) {
-          // Swipe DX -> SX su Orologio: scorre indietro il carosello giochi (Arcade / Simon / Magic 8-Ball)!
-          if (clockLauncherIdx < 0) clockLauncherIdx = 2;
-          else clockLauncherIdx = (clockLauncherIdx + 2) % 3;
+          // Swipe DX -> SX su Orologio: scorre indietro il carosello 6 giochi!
+          if (clockLauncherIdx < 0) clockLauncherIdx = 5;
+          else clockLauncherIdx = (clockLauncherIdx + 5) % 6;
+          stateStartTime = now;
+          stateDuration = 12000;
+          triggerSound(SND_PING, 95);
+        } else if (currentMood == MOOD_WEATHER || currentMood == MOOD_DESK_PRO) {
+          // Swipe DX -> SX su Meteo: scorre indietro tra Attuale / 6 Ore / Dettagli / 3 Giorni!
+          if (currentMood == MOOD_DESK_PRO) {
+            weatherPageIdx = 0;
+            forceMoodInstant(MOOD_WEATHER);
+          } else {
+            weatherPageIdx = (weatherPageIdx + 3) % 4;
+          }
           stateStartTime = now;
           stateDuration = 12000;
           triggerSound(SND_PING, 95);
@@ -8502,9 +8828,20 @@ void checkSensors(unsigned long now) {
           forceMood(MOOD_OVERJOYED);
           triggerSound(SND_VOICE_EXCITED, 620);
         } else if (currentMood == MOOD_CLOCK) {
-          // Swipe SX -> DX su Orologio: scorre avanti il carosello giochi (Arcade / Simon / Magic 8-Ball)!
+          // Swipe SX -> DX su Orologio: scorre avanti il carosello 6 giochi!
           if (clockLauncherIdx < 0) clockLauncherIdx = 0;
-          else clockLauncherIdx = (clockLauncherIdx + 1) % 3;
+          else clockLauncherIdx = (clockLauncherIdx + 1) % 6;
+          stateStartTime = now;
+          stateDuration = 12000;
+          triggerSound(SND_PING, 95);
+        } else if (currentMood == MOOD_WEATHER || currentMood == MOOD_DESK_PRO) {
+          // Swipe SX -> DX su Meteo: scorre avanti tra Attuale -> 6 Ore -> Dettagli -> 3 Giorni!
+          if (currentMood == MOOD_DESK_PRO) {
+            weatherPageIdx = 2;
+            forceMoodInstant(MOOD_WEATHER);
+          } else {
+            weatherPageIdx = (weatherPageIdx + 1) % 4;
+          }
           stateStartTime = now;
           stateDuration = 12000;
           triggerSound(SND_PING, 95);
@@ -8780,8 +9117,16 @@ void checkSensors(unsigned long now) {
           // - Doppio tap a DESTRA (TOUCH2_PIN, GPIO 1) -> Meteo / Tempo!
           // - Doppio tap a SINISTRA (TOUCH_PIN, GPIO 3) -> Orologio (e da Orologio avvia/ferma Pomodoro)!
           if (side == 2) {
-            weatherVariant = (weatherVariant + 1) % 2;
-            forceMood(MOOD_WEATHER);
+            if (currentMood == MOOD_WEATHER) {
+              weatherPageIdx = (weatherPageIdx + 1) % 4;
+              stateStartTime = now;
+              stateDuration = 12000;
+              triggerSound(SND_PING, 95);
+            } else {
+              weatherPageIdx = 0;
+              weatherVariant = (weatherVariant + 1) % 2;
+              forceMood(MOOD_WEATHER);
+            }
           } else {
             if (currentMood == MOOD_CLOCK && clockLauncherIdx >= 0) {
               clockLauncherIdx = -1;
@@ -8843,11 +9188,12 @@ void checkSensors(unsigned long now) {
       clockLauncherIdx = -1;
       petStreak = 0;
       lastInteractionTime = now;
-      if (pick == 0) {
-        startArcadeGame();
-      } else if (pick == 1) {
-        startSimonGame();
-      } else {
+      if (pick == 0)      startArcadeGame();
+      else if (pick == 1) startSpaceGame();
+      else if (pick == 2) startBreakoutGame();
+      else if (pick == 3) startCatchGame();
+      else if (pick == 4) startSimonGame();
+      else {
         eightBallIdx = (uint8_t)(esp_random() % 20);
         lastEightBallMs = now;
         forceMoodInstant(MOOD_EIGHTBALL);
@@ -8892,6 +9238,7 @@ void checkSensors(unsigned long now) {
 
       if (petStreak >= 5) {
         petHappiness = max(20, petHappiness - 6);
+        losePetXp(4);
         Mood annoyedPool[] = {MOOD_EYEROLL, MOOD_SUSPICIOUS, MOOD_ANGRY, MOOD_GLITCH, MOOD_BOMB};
         forceMood(annoyedPool[random(5)]);
         if (petStreak >= 7) petStreak = 0;
@@ -8905,6 +9252,7 @@ void checkSensors(unsigned long now) {
     }
   }
   } // fine blocco touch (disattivo mentre isPickedUp == true)
+  } // fine !skipNormalTouch
 
   // Lettura GY-521 (Accelerometro + Giroscopio) dal bus separato GPIO 7 / GPIO 10 ogni 10 ms (100 Hz)
   if (mpuConnected && (now - lastMpuReadTime >= 10)) {
@@ -8962,6 +9310,12 @@ void checkSensors(unsigned long now) {
           calibPrevY = ay;
           calibPrevZ = az;
           calibHasPrev = true;
+        }
+        // Anche se la calibrazione iniziale 5s non è ancora finita, consente subito lo sterzo giroscopio nei giochi!
+        if (isAnyInteractiveGameMood(currentMood)) {
+          float gRoll = gyInvertX ? -az : az;
+          if (fabs(gRoll) < 0.55f) gameTiltRoll = 0.0f;
+          else gameTiltRoll = constrain(-((gRoll > 0.0f) ? (gRoll - 0.55f) : (gRoll + 0.55f)) / 3.4f, -1.0f, 1.0f);
         }
         return; // Non attivare reazioni finché lo zero non è calibrato
       }
@@ -9078,8 +9432,7 @@ void checkSensors(unsigned long now) {
           handHoldSamples >= 1 || shakePeakCount > 0) {
         apdsMotionLockUntil = now + 850UL;
       }
-      bool canShake8Ball = (currentMood != MOOD_EIGHTBALL && currentMood != MOOD_ARCADE_GAME &&
-                            currentMood != MOOD_SIMON && currentMood != MOOD_TUG_OF_WAR &&
+      bool canShake8Ball = (!isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_EIGHTBALL &&
                             currentMood != MOOD_THEREMIN && currentMood != MOOD_ALARM &&
                             (now - lastEightBallMs > 2800UL));
       if (canShake8Ball) {
@@ -9129,7 +9482,11 @@ void checkSensors(unsigned long now) {
       }
 
       // Inibisce SLAM/SOLLEVAMENTO/CADUTA/INCLINAZIONE durante giochi interattivi e lettura risposta Magic 8-Ball!
-      if (currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_SIMON || currentMood == MOOD_TUG_OF_WAR || currentMood == MOOD_EIGHTBALL) {
+      // Per Space Mac, Breakout e Acchiappa Floppy fornisce lo sterzo fluido tramite inclinazione Roll del GY-521!
+      if (isAnyInteractiveGameMood(currentMood) || currentMood == MOOD_EIGHTBALL) {
+        float gRoll = gyInvertX ? -(gravZ - baseAz) : (gravZ - baseAz);
+        if (fabs(gRoll) < 0.55f) gameTiltRoll = 0.0f;
+        else gameTiltRoll = constrain(-((gRoll > 0.0f) ? (gRoll - 0.55f) : (gRoll + 0.55f)) / 3.4f, -1.0f, 1.0f);
         return;
       }
 
@@ -9147,6 +9504,7 @@ void checkSensors(unsigned long now) {
           handHoldSamples = 0;
           deskRestSamples = 0;
           petHappiness = max(5, petHappiness - 22);
+          losePetXp(12);
           lastUpsideDownDropTime = now;
           forceMood(MOOD_SAD_MAC);
         } else if (now - lastUpsideDownDropTime >= 2000UL) {
@@ -9235,6 +9593,7 @@ void checkSensors(unsigned long now) {
             lastInteractionTime = now;
             lastFallenCryTime = now;
             petHappiness = max(5, petHappiness - 10);
+            losePetXp(6);
             triggerSound(SND_SURPRISE, 360);
           }
         } else if (sideFallSamples > 0) {
@@ -9716,6 +10075,12 @@ void loop() {
       if ((now - lastPetTime > 300000UL) && (now - lastInteractionTime > 300000UL)) { // 5 min senza carezze/interazione
         petHappiness = max(20, petHappiness - 1);
       }
+      // Perdita XP Tamagotchi se trascurato (umore <30%) o raffreddore non curato!
+      if (petIsSick) {
+        losePetXp(2);
+      } else if (petHappiness < 30) {
+        losePetXp(1);
+      }
       // Piccola probabilità di raffreddore virtuale con freddo (<10°C) o pioggia/neve
       if (!petIsSick && weatherValid &&
           (weatherTemp < 10.0f || (weatherCode >= 300 && weatherCode < 700)) &&
@@ -9836,10 +10201,19 @@ void loop() {
 
   unsigned long elapsed = (now >= stateStartTime) ? (now - stateStartTime) : 0;
 
+  // Mostra automaticamente "ABOUT MACPLUS" dopo il boot completo (con delay 8,5s così non viene coperto da Happy Mac / BLE!)
+  if (bootAboutPending && (long)(now - bootAboutShowAtMs) >= 0 &&
+      !alarmRinging && !isPickedUp && !isFallenSide && !oledIsOff && !apdsSleepingByDark &&
+      !isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_NOTIFY &&
+      currentMood != MOOD_HAPPY_MAC && currentMood != MOOD_LEVEL_UP) {
+    bootAboutPending = false;
+    forceMoodInstant(MOOD_ABOUT_MAC);
+    elapsed = 0;
+  }
+
   // Celebrazione automatica LEVEL UP con animazione + fanfara appena fuori da giochi/allarmi!
   if (levelUpPending && !alarmRinging && !isPickedUp && !isFallenSide && !oledIsOff &&
-      currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_SIMON &&
-      currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_NOTIFY &&
+      !isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_NOTIFY &&
       currentMood != MOOD_LEVEL_UP) {
     levelUpPending = false;
     forceMoodInstant(MOOD_LEVEL_UP);
@@ -10008,16 +10382,6 @@ void startRandomMiniStory(unsigned long now) {
 void scheduleNextMood() {
   unsigned long now = millis();
 
-  // Subito dopo il boot completo (finito Happy Mac o eventuale banner BLE/MacNet iniziale), mostra automaticamente "About Mac" una volta!
-  if (bootAboutPending) {
-    if (!alarmRinging && !isPickedUp && !isFallenSide && !apdsSleepingByDark) {
-      bootAboutPending = false;
-      lastInteractionTime = now;
-      nextMood = MOOD_ABOUT_MAC;
-      return;
-    }
-  }
-
   if (currentMood == MOOD_MUSIC && amsPlaying) {
     lastAmsDjCameoTime = now; // Pausa ~10s di espressioni tra un giro di cuffie DJ e il successivo
   }
@@ -10170,6 +10534,7 @@ void applyMoodTargets(enum Mood m) {
   }
   if (m != MOOD_HOLIDAY) forcedHoliday = 0;
   if (m != MOOD_CLOCK) clockLauncherIdx = -1;
+  if (m != MOOD_WEATHER) weatherPageIdx = 0;
   stateStartTime = millis();
   targetLidClose = 0.0f;
   targetEyeW = 36;
@@ -10402,7 +10767,7 @@ void applyMoodTargets(enum Mood m) {
       break;
     case MOOD_ABOUT_MAC:
       bootAboutPending = false;
-      stateDuration = 7800;
+      stateDuration = 8800;
       triggerSound(SND_MAC_CHIME, 650);
       break;
     case MOOD_EIGHTBALL:
@@ -10442,6 +10807,11 @@ void applyMoodTargets(enum Mood m) {
         lastRainAlertSoundTime = millis();
         triggerSound(SND_CHATTER_CURIOUS, 480);
       }
+      break;
+    case MOOD_SPACE_MAC:
+    case MOOD_BREAKOUT:
+    case MOOD_CATCH_GAME:
+      stateDuration = 180000;
       break;
   }
 }
@@ -11033,7 +11403,7 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
       }
       float dtS = frameDtScale;
       // Gravità e salto fluido del mini-Mac (pavimento a y=46 -> piedi a y=58)
-      arcMacVy += 0.34f * dtS;
+      arcMacVy += 0.29f * dtS;
       arcMacY += arcMacVy * dtS;
       if (arcMacY >= 46.0f) {
         arcMacY = 46.0f;
@@ -11044,13 +11414,13 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
         if (arcMacVy < 0.0f) arcMacVy = 0.0f;
       }
       bool dashing = ((long)(arcDashUntil - now) > 0);
-      float curSpd = (arcSpeed + (dashing ? 1.25f : 0.0f)) * dtS;
+      float curSpd = (arcSpeed + (dashing ? 1.05f : 0.0f)) * dtS;
       for (int i = 0; i < 2; i++) {
         arcObsX[i] -= curSpd;
         if (!arcObsScored[i] && arcObsX[i] < 14.0f) {
           arcObsScored[i] = true;
           arcScore++;
-          arcSpeed = min(4.2f, 2.15f + (float)arcScore * 0.08f);
+          arcSpeed = min(3.4f, 1.75f + (float)arcScore * 0.055f);
           if (arcScore % 5 == 0) triggerSound(SND_HAPPY_TRILL, 360);
         }
         if (arcObsX[i] < -14.0f) {
@@ -11219,11 +11589,303 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
       }
       break;
     }
+    case MOOD_SPACE_MAC: {
+      if (spcGameOver) {
+        if (now - spcGameOverMs > 5500UL) forceMood(MOOD_HAPPY);
+        break;
+      }
+      float dtS = frameDtScale;
+      float steer = (gameTouchSteer != 0) ? ((float)gameTouchSteer * 2.1f) : (gameTiltRoll * 2.55f);
+      spcShipX = constrain(spcShipX + steer * dtS, 10.0f, 118.0f);
+      // Auto-fuoco laser rapido ogni 360 ms
+      if (spcBulY < 10.0f && (now - spcLastShotMs >= 360UL)) {
+        spcBulX = spcShipX;
+        spcBulY = 53.0f;
+        spcLastShotMs = now;
+        triggerSound(SND_PING, 45);
+      }
+      if (spcBulY >= 10.0f) {
+        spcBulY -= 3.1f * dtS;
+        if (spcBulY < 16.0f) spcBulY = -10.0f;
+      }
+      // Movimento formazione alieni (2 righe x 5 colonne)
+      int aliveCnt = 0;
+      float minAX = 128.0f, maxAX = 0.0f, maxAY = 0.0f;
+      for (int i = 0; i < 10; i++) {
+        if (!spcAliens[i]) continue;
+        aliveCnt++;
+        int c = i % 5, r = i / 5;
+        float ax = spcAlienX + c * 18.0f;
+        float ay = spcAlienY + r * 10.0f;
+        if (ax < minAX) minAX = ax;
+        if (ax + 10.0f > maxAX) maxAX = ax + 10.0f;
+        if (ay + 6.0f > maxAY) maxAY = ay + 6.0f;
+        // Collisione laser giocatore -> alieno
+        if (spcBulY >= 16.0f && spcBulX >= ax - 2.0f && spcBulX <= ax + 11.0f &&
+            spcBulY >= ay - 2.0f && spcBulY <= ay + 8.0f) {
+          spcAliens[i] = false;
+          spcBulY = -10.0f;
+          spcScore += 10;
+          addPetXp(1, false);
+          if (spcScore > spaceHighScore) { spaceHighScore = spcScore; savePetStatsNow(); }
+          triggerSound(SND_PONG, 70);
+          aliveCnt--;
+        }
+      }
+      if (aliveCnt <= 0) {
+        // Ondata completata!
+        spcWave++;
+        spcScore += 25;
+        addPetXp(10, false);
+        if (spcScore > spaceHighScore) { spaceHighScore = spcScore; savePetStatsNow(); }
+        for (int i = 0; i < 10; i++) spcAliens[i] = true;
+        spcAlienX = 14.0f;
+        spcAlienY = 18.0f;
+        spcAlienVx = 0.40f + min(0.85f, (float)(spcWave - 1) * 0.11f);
+        triggerSound(SND_HAPPY_TRILL, 520);
+      } else {
+        spcAlienX += spcAlienVx * dtS;
+        if ((spcAlienVx > 0 && maxAX >= 123.0f) || (spcAlienVx < 0 && minAX <= 5.0f)) {
+          spcAlienVx = -spcAlienVx;
+          spcAlienY += 3.0f;
+        }
+        // Fuoco alieno occasionale
+        if (spcEnBulY > 64.0f && random(100) < (2 + spcWave)) {
+          int pick = random(10);
+          for (int k = 0; k < 10; k++) {
+            int idx = (pick + k) % 10;
+            if (spcAliens[idx]) {
+              spcEnBulX = spcAlienX + (idx % 5) * 18.0f + 5.0f;
+              spcEnBulY = spcAlienY + (idx / 5) * 10.0f + 6.0f;
+              break;
+            }
+          }
+        }
+        if (spcEnBulY <= 64.0f) {
+          spcEnBulY += (1.15f + min(0.75f, spcWave * 0.09f)) * dtS;
+          if (spcEnBulY >= 54.0f && spcEnBulY <= 61.0f && fabs(spcEnBulX - spcShipX) < 8.5f) {
+            spcEnBulY = 80.0f;
+            spcHitFlashUntil = now + 260UL;
+            if (spcLives > 1) {
+              spcLives--;
+              triggerSound(SND_BONK, 220);
+            } else {
+              spcLives = 0;
+              spcGameOver = true;
+              spcGameOverMs = now;
+              savePetStatsNow();
+              triggerSound(SND_SAD_MAC, 850);
+            }
+          }
+        }
+        if (maxAY >= 52.0f) {
+          spcGameOver = true;
+          spcGameOverMs = now;
+          savePetStatsNow();
+          triggerSound(SND_SAD_MAC, 850);
+        }
+      }
+      stateStartTime = now;
+      break;
+    }
+    case MOOD_BREAKOUT: {
+      if (brkGameOver) {
+        if (now - brkGameOverMs > 5500UL) forceMood(MOOD_HAPPY);
+        break;
+      }
+      float dtS = frameDtScale;
+      float tAbs = fabs(gameTiltRoll);
+      // Curva progressiva solo per Breakout: preciso a piccole inclinazioni, scatto rapido fino a 7,2 px/frame se inclini di più!
+      float brkGyroSteer = (gameTiltRoll * 2.8f) + (gameTiltRoll * tAbs * 4.4f);
+      float steer = (gameTouchSteer != 0) ? ((float)gameTouchSteer * 2.8f) : brkGyroSteer;
+      brkPadX = constrain(brkPadX + steer * dtS, 14.0f, 114.0f);
+
+      brkBallX += brkBallVx * dtS;
+      brkBallY += brkBallVy * dtS;
+      // Rimbalzo pareti sinistra/destra/soffitto
+      if (brkBallX <= 4.0f) { brkBallX = 4.0f; brkBallVx = fabs(brkBallVx); triggerSound(SND_PING, 35); }
+      else if (brkBallX >= 123.0f) { brkBallX = 123.0f; brkBallVx = -fabs(brkBallVx); triggerSound(SND_PING, 35); }
+      if (brkBallY <= 17.0f) { brkBallY = 17.0f; brkBallVy = fabs(brkBallVy); triggerSound(SND_PING, 35); }
+
+      // Rimbalzo racchetta (y=58, larghezza 24px -> +-12)
+      if (brkBallVy > 0.0f && brkBallY >= 56.0f && brkBallY <= 60.0f && fabs(brkBallX - brkPadX) <= 13.5f) {
+        brkBallY = 55.5f;
+        float rel = (brkBallX - brkPadX) / 12.0f;
+        float spd = min(2.15f, 1.38f + (brkLevel - 1) * 0.14f);
+        brkBallVx = constrain(rel * 1.75f, -1.85f, 1.85f);
+        if (fabs(brkBallVx) < 0.35f) brkBallVx = (rel >= 0.0f) ? 0.45f : -0.45f;
+        brkBallVy = -spd;
+        triggerSound(SND_PONG, 55);
+      }
+
+      // Collisione mattoncini (3 righe x 8 colonne, x=4+c*15 w=13, y=18+r*5 h=3)
+      bool hitAny = false;
+      int bricksLeft = 0;
+      for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 8; c++) {
+          if (!(brkBricks[r] & (1 << c))) continue;
+          bricksLeft++;
+          float bx = 4.0f + c * 15.0f;
+          float by = 18.0f + r * 5.0f;
+          if (!hitAny && brkBallX >= bx - 2.0f && brkBallX <= bx + 14.0f &&
+              brkBallY >= by - 2.0f && brkBallY <= by + 4.5f) {
+            brkBricks[r] &= ~(1 << c);
+            brkBallVy = -brkBallVy;
+            brkScore++;
+            addPetXp(1, false);
+            if (brkScore > breakoutHighScore) { breakoutHighScore = brkScore; savePetStatsNow(); }
+            triggerSound(SND_PING, 55);
+            hitAny = true;
+            bricksLeft--;
+          }
+        }
+      }
+      if (bricksLeft == 0) {
+        brkLevel++;
+        brkBricks[0] = 0xFF; brkBricks[1] = 0xFF; brkBricks[2] = 0xFF;
+        brkBallX = brkPadX; brkBallY = 48.0f;
+        brkBallVy = -min(2.05f, 1.38f + (brkLevel - 1) * 0.14f);
+        addPetXp(15, false);
+        triggerSound(SND_HAPPY_TRILL, 520);
+      }
+      // Pallina persa in fondo
+      if (brkBallY > 63.5f) {
+        if (brkLives > 1) {
+          brkLives--;
+          brkBallX = brkPadX; brkBallY = 48.0f;
+          brkBallVx = (esp_random() % 2 == 0) ? 1.15f : -1.15f;
+          brkBallVy = -1.30f;
+          triggerSound(SND_BONK, 220);
+        } else {
+          brkLives = 0;
+          brkGameOver = true;
+          brkGameOverMs = now;
+          savePetStatsNow();
+          triggerSound(SND_SAD_MAC, 850);
+        }
+      }
+      stateStartTime = now;
+      break;
+    }
+    case MOOD_CATCH_GAME: {
+      if (catGameOver) {
+        if (now - catGameOverMs > 5500UL) forceMood(MOOD_HAPPY);
+        break;
+      }
+      float dtS = frameDtScale;
+      float steer = (gameTouchSteer != 0) ? ((float)gameTouchSteer * 2.7f) : (gameTiltRoll * 3.2f);
+      catX = constrain(catX + steer * dtS, 14.0f, 114.0f);
+
+      float spdBoost = min(0.90f, (float)catScore * 0.015f);
+      for (int i = 0; i < 3; i++) {
+        catItemY[i] += (catItemVy[i] + spdBoost) * dtS;
+        // Presa dal cestino (y=54..61, +-12 px)
+        if (catItemY[i] >= 51.0f && catItemY[i] <= 61.0f && fabs(catItemX[i] - catX) <= 13.0f) {
+          if (catItemType[i] == 2) {
+            // Bomba presa! (-1 vita e -4 XP!)
+            catHitFlashUntil = now + 260UL;
+            losePetXp(4);
+            if (catLives > 1) {
+              catLives--;
+              triggerSound(SND_BOMB_EXPLODE, 360);
+            } else {
+              catLives = 0;
+              catGameOver = true;
+              catGameOverMs = now;
+              savePetStatsNow();
+              triggerSound(SND_SAD_MAC, 850);
+            }
+          } else if (catItemType[i] == 1) {
+            // Cuore bonus (+3 pt, +3 XP!)
+            catScore += 3;
+            addPetXp(3, false);
+            if (catScore > catchHighScore) { catchHighScore = catScore; savePetStatsNow(); }
+            triggerSound(SND_HAPPY_TRILL, 360);
+          } else {
+            // Floppy (+1 pt, +1 XP!)
+            catScore++;
+            addPetXp(1, false);
+            if (catScore > catchHighScore) { catchHighScore = catScore; savePetStatsNow(); }
+            triggerSound(SND_PING, 65);
+          }
+          // Respawn oggetto in alto
+          catItemX[i] = (float)random(12, 116);
+          catItemY[i] = 16.0f - (float)random(6, 20);
+          catItemVy[i] = 0.58f + (float)random(0, 28) * 0.01f;
+          int roll = random(100);
+          catItemType[i] = (roll < 30) ? 2 : ((roll < 45) ? 1 : 0);
+        } else if (catItemY[i] > 64.0f) {
+          // Oggetto sceso oltre il fondo
+          catItemX[i] = (float)random(12, 116);
+          catItemY[i] = 16.0f - (float)random(4, 16);
+          catItemVy[i] = 0.58f + (float)random(0, 28) * 0.01f;
+          int roll = random(100);
+          catItemType[i] = (roll < 30) ? 2 : ((roll < 45) ? 1 : 0);
+        }
+      }
+      stateStartTime = now;
+      break;
+    }
     default: break;
   }
 }
 
 // --- Helper Grafici ---
+void drawMiniWeatherIcon(int cx, int cy, int code, unsigned long now) {
+  if (code == 800) {
+    display.fillCircle(cx, cy, 3, SSD1306_WHITE);
+    display.drawFastHLine(cx - 6, cy, 2, SSD1306_WHITE);
+    display.drawFastHLine(cx + 5, cy, 2, SSD1306_WHITE);
+    display.drawFastVLine(cx, cy - 6, 2, SSD1306_WHITE);
+    display.drawFastVLine(cx, cy + 5, 2, SSD1306_WHITE);
+    if ((now / 360) % 2 == 0) {
+      display.drawPixel(cx - 4, cy - 4, SSD1306_WHITE);
+      display.drawPixel(cx + 4, cy - 4, SSD1306_WHITE);
+      display.drawPixel(cx - 4, cy + 4, SSD1306_WHITE);
+      display.drawPixel(cx + 4, cy + 4, SSD1306_WHITE);
+    }
+  } else if (code == 801 || code == 802) {
+    display.fillCircle(cx + 4, cy - 3, 2, SSD1306_WHITE);
+    display.fillCircle(cx - 3, cy + 1, 3, SSD1306_WHITE);
+    display.fillCircle(cx + 1, cy, 3, SSD1306_WHITE);
+    display.fillRect(cx - 3, cy + 1, 7, 4, SSD1306_WHITE);
+  } else if (code >= 700 && code < 800) {
+    display.drawFastHLine(cx - 6, cy - 3, 12, SSD1306_WHITE);
+    display.drawFastHLine(cx - 4, cy,     10, SSD1306_WHITE);
+    display.drawFastHLine(cx - 6, cy + 3, 11, SSD1306_WHITE);
+  } else if (code >= 200 && code < 300) {
+    display.fillCircle(cx - 3, cy - 2, 3, SSD1306_WHITE);
+    display.fillCircle(cx + 2, cy - 2, 3, SSD1306_WHITE);
+    display.fillRect(cx - 3, cy - 2, 6, 4, SSD1306_WHITE);
+    if ((now / 240) % 2 == 0) {
+      display.drawLine(cx + 1, cy + 2, cx - 2, cy + 5, SSD1306_WHITE);
+      display.drawFastHLine(cx - 2, cy + 5, 4, SSD1306_WHITE);
+      display.drawLine(cx + 1, cy + 5, cx - 1, cy + 8, SSD1306_WHITE);
+    }
+  } else if (code >= 300 && code < 600) {
+    display.fillCircle(cx - 3, cy - 2, 3, SSD1306_WHITE);
+    display.fillCircle(cx + 2, cy - 2, 3, SSD1306_WHITE);
+    display.fillRect(cx - 3, cy - 2, 6, 4, SSD1306_WHITE);
+    int dropOff = (int)((now / 150) % 3);
+    display.drawLine(cx - 4, cy + 3 + dropOff, cx - 5, cy + 5 + dropOff, SSD1306_WHITE);
+    display.drawLine(cx,     cy + 4 + ((dropOff + 1) % 3), cx - 1, cy + 6 + ((dropOff + 1) % 3), SSD1306_WHITE);
+    display.drawLine(cx + 4, cy + 3 + ((dropOff + 2) % 3), cx + 3, cy + 5 + ((dropOff + 2) % 3), SSD1306_WHITE);
+  } else if (code >= 600 && code < 700) {
+    display.fillCircle(cx - 3, cy - 2, 3, SSD1306_WHITE);
+    display.fillCircle(cx + 2, cy - 2, 3, SSD1306_WHITE);
+    display.fillRect(cx - 3, cy - 2, 6, 4, SSD1306_WHITE);
+    int flk = (int)((now / 260) % 3);
+    display.drawPixel(cx - 4 + (flk % 2), cy + 4 + flk, SSD1306_WHITE);
+    display.drawPixel(cx + 1 - (flk % 2), cy + 5 + ((flk + 1) % 3), SSD1306_WHITE);
+    display.drawPixel(cx + 4,             cy + 3 + ((flk + 2) % 3), SSD1306_WHITE);
+  } else {
+    display.fillCircle(cx - 4, cy + 1, 3, SSD1306_WHITE);
+    display.fillCircle(cx,     cy - 1, 4, SSD1306_WHITE);
+    display.fillCircle(cx + 4, cy + 1, 3, SSD1306_WHITE);
+    display.fillRect(cx - 4, cy + 1, 9, 4, SSD1306_WHITE);
+  }
+}
+
 void drawHeart(int cx, int cy, int r) {
   int d = r / 2;
   display.fillCircle(cx - d, cy - d / 2, d, SSD1306_WHITE);
@@ -12105,9 +12767,141 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       break;
     }
 
-    // --- FINESTRA METEO MAC OS CON ANIMAZIONI PERSONALIZZATE ---
+    // --- FINESTRA METEO MAC OS PRO (4 PAGINE SWIPE SX<->DX: Attuale / 6 Ore / Dettagli / 3 Giorni!) ---
     case MOOD_WEATHER: {
       display.invertDisplay(false);
+      if (weatherPageIdx == 1) {
+        // PAGINA 2/4: PREVISIONI PROSSIME 6 ORE (+1h, +3h, +5h & Avviso Ombrellino!)
+        display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+        display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(6, 12);
+        display.print("PROSSIME 6 ORE");
+        display.setCursor(104, 12);
+        display.print("2/4");
+        if (!hourlyValid) {
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(14, 34);
+          display.print("ATTESA OPEN-METEO");
+        } else {
+          int slots[3] = {0, 2, 4};
+          if (rainInHours == 2) slots[1] = 1;
+          else if (rainInHours == 4) slots[1] = 3;
+          else if (rainInHours == 6) slots[2] = 5;
+          static const int colCx[3] = {23, 64, 104};
+          display.drawFastVLine(43, 20, 32, SSD1306_WHITE);
+          display.drawFastVLine(84, 20, 32, SSD1306_WHITE);
+          display.setTextColor(SSD1306_WHITE);
+          for (int c = 0; c < 3; c++) {
+            int idx = slots[c];
+            int cx = colCx[c];
+            char hb[6], tb[8];
+            snprintf(hb, sizeof(hb), "%02dh", (int)hourlyHour[idx]);
+            display.setCursor(cx - 9, 21);
+            display.print(hb);
+            drawMiniWeatherIcon(cx, 34, hourlyCode[idx], now);
+            snprintf(tb, sizeof(tb), "%dC", (int)hourlyTemp[idx]);
+            int tw = (int)strlen(tb) * 6;
+            display.setCursor(cx - tw / 2, 44);
+            display.print(tb);
+          }
+          display.drawFastHLine(4, 52, 120, SSD1306_WHITE);
+          char footBuf[22];
+          if (rainInHours > 0) snprintf(footBuf, sizeof(footBuf), "PIOGGIA %dH %u%%", (int)rainInHours, (unsigned)rainAlertProb);
+          else                 snprintf(footBuf, sizeof(footBuf), "6H ASCIUTTO OK");
+          display.setCursor(6, 54);
+          display.print(footBuf);
+          for (int p = 0; p < 4; p++) {
+            int px = 98 + p * 6;
+            if (p == 1) display.fillCircle(px, 57, 2, SSD1306_WHITE);
+            else        display.drawCircle(px, 57, 1, SSD1306_WHITE);
+          }
+        }
+        break;
+      } else if (weatherPageIdx == 2) {
+        // PAGINA 3/4: DETTAGLI LIVE (Percepita, Vento, Pressione, UV, Min/Max, Alba/Tramonto!)
+        display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+        display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(6, 12);
+        display.print("DETTAGLI METEO");
+        display.setCursor(104, 12);
+        display.print("3/4");
+        display.setTextColor(SSD1306_WHITE);
+        if (!weatherValid) {
+          display.setCursor(14, 34);
+          display.print("ATTESA DATI METEO");
+        } else {
+          char b1[22], b2[22], b3[22], b4[22];
+          snprintf(b1, sizeof(b1), "PERC:%dC  UV:%.1f", (int)lroundf(weatherFeelsLike), weatherUvMax);
+          snprintf(b2, sizeof(b2), "VENTO:%dkm/h %dhP", (int)lroundf(weatherWindKmh), (int)weatherPressure);
+          snprintf(b3, sizeof(b3), "OGGI:%d..%dC U:%d%%", (int)todayTempMin, (int)todayTempMax, weatherHum);
+          if (sunriseTime > 0 && sunsetTime > 0) {
+            struct tm srTm, ssTm;
+            localtime_r(&sunriseTime, &srTm);
+            localtime_r(&sunsetTime, &ssTm);
+            snprintf(b4, sizeof(b4), "AL %02d:%02d TR %02d:%02d", srTm.tm_hour, srTm.tm_min, ssTm.tm_hour, ssTm.tm_min);
+          } else {
+            snprintf(b4, sizeof(b4), "< SWIPE PAGINE >");
+          }
+          display.setCursor(6, 22); display.print(b1);
+          display.setCursor(6, 31); display.print(b2);
+          display.setCursor(6, 40); display.print(b3);
+          display.setCursor(6, 49); display.print(b4);
+          for (int p = 0; p < 4; p++) {
+            int px = 98 + p * 6;
+            if (p == 2) display.fillCircle(px, 58, 2, SSD1306_WHITE);
+            else        display.drawCircle(px, 58, 1, SSD1306_WHITE);
+          }
+        }
+        break;
+      } else if (weatherPageIdx == 3) {
+        // PAGINA 4/4: PROSSIMI 3 GIORNI (Giorno, Icona, Min/Max °C, % Pioggia!)
+        display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+        display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(6, 12);
+        display.print("PROSSIMI 3 GG");
+        display.setCursor(104, 12);
+        display.print("4/4");
+        display.setTextColor(SSD1306_WHITE);
+        if (!dailyValid) {
+          display.setCursor(14, 34);
+          display.print("ATTESA OPEN-METEO");
+        } else {
+          static const char* gIT[7] = {"DOM", "LUN", "MAR", "MER", "GIO", "VEN", "SAB"};
+          static const int colCx[3] = {23, 64, 104};
+          display.drawFastVLine(43, 20, 32, SSD1306_WHITE);
+          display.drawFastVLine(84, 20, 32, SSD1306_WHITE);
+          for (int c = 0; c < 3; c++) {
+            int cx = colCx[c];
+            display.setCursor(cx - 9, 21);
+            display.print(gIT[dailyWday[c] % 7]);
+            drawMiniWeatherIcon(cx, 34, dailyCode[c], now);
+            char tb[10];
+            snprintf(tb, sizeof(tb), "%d/%d", (int)dailyMin[c], (int)dailyMax[c]);
+            int tw = (int)strlen(tb) * 6;
+            display.setCursor(cx - tw / 2, 44);
+            display.print(tb);
+          }
+          display.drawFastHLine(4, 52, 120, SSD1306_WHITE);
+          char pb[22];
+          snprintf(pb, sizeof(pb), "P:%u%% %u%% %u%%", (unsigned)dailyProb[0], (unsigned)dailyProb[1], (unsigned)dailyProb[2]);
+          display.setCursor(6, 54);
+          display.print(pb);
+          for (int p = 0; p < 4; p++) {
+            int px = 98 + p * 6;
+            if (p == 3) display.fillCircle(px, 57, 2, SSD1306_WHITE);
+            else        display.drawCircle(px, 57, 1, SSD1306_WHITE);
+          }
+        }
+        break;
+      }
+
+      // PAGINA 1/4: METEO ATTUALE CLASSIC MAC OS (con 4 pallini pagina in basso a destra)
       int winShakeX = (weatherValid && weatherCode >= 200 && weatherCode < 300 && (now % 1100) < 180) ? random(-1, 2) : 0;
 
       display.drawRect(winShakeX, 0, 128, 64, SSD1306_WHITE);
@@ -12140,7 +12934,7 @@ void renderFace(unsigned long now, unsigned long elapsed) {
 
         display.setCursor(49 + winShakeX, 36);
         display.print(weatherDesc);
-        display.setCursor(49 + winShakeX, 48);
+        display.setCursor(49 + winShakeX, 46);
         display.print("UMID: " + String(weatherHum) + "%");
       }
 
@@ -12151,6 +12945,11 @@ void renderFace(unsigned long now, unsigned long elapsed) {
         display.setTextSize(1);
         display.setCursor(9 + winShakeX, 53);
         display.print(timeBuf);
+      }
+      for (int p = 0; p < 4; p++) {
+        int px = 98 + p * 6;
+        if (p == 0) display.fillCircle(px, 57, 2, SSD1306_WHITE);
+        else        display.drawCircle(px, 57, 1, SSD1306_WHITE);
       }
       break;
     }
@@ -12257,9 +13056,9 @@ void renderFace(unsigned long now, unsigned long elapsed) {
         display.setCursor(115 + chv, 31);
         display.print(">");
 
-        // Icona + nome gioco centrati
+        // Icona + nome gioco centrati (6 giochi: 0=Arcade, 1=Space Mac, 2=Breakout, 3=Acchiappa, 4=Simon, 5=Magic 8-Ball)
         if (clockLauncherIdx == 0) {
-          // Icona Arcade A/B (mini Mac che salta un floppy!)
+          // 0: Arcade A/B (mini Mac che salta un floppy!)
           int hop = ((now / 260) % 2 == 0) ? 0 : 2;
           display.drawRoundRect(46, 23 - hop, 13, 14, 2, SSD1306_WHITE);
           display.drawRect(49, 25 - hop, 7, 5, SSD1306_WHITE);
@@ -12270,7 +13069,40 @@ void renderFace(unsigned long now, unsigned long elapsed) {
           display.setCursor(34, 41);
           display.print("ARCADE A/B");
         } else if (clockLauncherIdx == 1) {
-          // Icona Simon 5 Colori (anello a 4 quadranti lampeggiante)
+          // 1: Space Mac (navicella + alieno + raggio laser!)
+          int ax = 59 + (((now / 320) % 2 == 0) ? -2 : 2);
+          display.fillRect(ax, 23, 10, 4, SSD1306_WHITE);
+          display.drawPixel(ax + 2, 22, SSD1306_WHITE);
+          display.drawPixel(ax + 7, 22, SSD1306_WHITE);
+          display.drawPixel(ax + 2, 24, SSD1306_BLACK);
+          display.drawPixel(ax + 7, 24, SSD1306_BLACK);
+          display.drawFastVLine(64, 29, 3, SSD1306_WHITE);
+          display.fillTriangle(64, 33, 57, 38, 71, 38, SSD1306_WHITE);
+          display.setCursor(37, 41);
+          display.print("SPACE MAC");
+        } else if (clockLauncherIdx == 2) {
+          // 2: Breakout Mac (mattoncini + pallina + racchetta!)
+          for (int c = 0; c < 4; c++) {
+            display.fillRect(45 + c * 10, 23, 8, 3, SSD1306_WHITE);
+            if (c != 1) display.drawRect(45 + c * 10, 27, 8, 3, SSD1306_WHITE);
+          }
+          int bx = 60 + (((now / 240) % 2 == 0) ? -3 : 3);
+          display.fillRect(bx, 32, 3, 3, SSD1306_WHITE);
+          display.fillRect(54, 37, 20, 2, SSD1306_WHITE);
+          display.setCursor(28, 41);
+          display.print("BREAKOUT MAC");
+        } else if (clockLauncherIdx == 3) {
+          // 3: Acchiappa Floppy (floppy che cade nel cestino!)
+          int fy = 22 + (int)((now / 180) % 6);
+          display.drawRect(60, fy, 8, 8, SSD1306_WHITE);
+          display.fillRect(62, fy, 4, 3, SSD1306_WHITE);
+          display.drawFastHLine(54, 38, 20, SSD1306_WHITE);
+          display.drawFastVLine(54, 34, 5, SSD1306_WHITE);
+          display.drawFastVLine(73, 34, 5, SSD1306_WHITE);
+          display.setCursor(34, 41);
+          display.print("ACCHIAPPA!");
+        } else if (clockLauncherIdx == 4) {
+          // 4: Simon 5 Colori (anello a 4 quadranti lampeggiante)
           int q = (int)((now / 280) % 4);
           display.drawCircle(64, 30, 8, SSD1306_WHITE);
           display.drawFastHLine(56, 30, 17, SSD1306_WHITE);
@@ -12282,7 +13114,7 @@ void renderFace(unsigned long now, unsigned long elapsed) {
           display.setCursor(28, 41);
           display.print("SIMON COLORI");
         } else {
-          // Icona Magic 8-Ball
+          // 5: Magic 8-Ball
           display.drawCircle(64, 30, 9, SSD1306_WHITE);
           display.fillCircle(64, 30, 5, SSD1306_WHITE);
           display.setTextColor(SSD1306_BLACK);
@@ -12293,14 +13125,14 @@ void renderFace(unsigned long now, unsigned long elapsed) {
           display.print("MAGIC 8-BALL");
         }
 
-        // Barra inferiore con istruzione "1x TAP: GIOCA!" + 3 pallini pagina
+        // Barra inferiore con istruzione "1xTAP:GIOCA" + 6 pallini pagina
         display.drawFastHLine(4, 51, 120, SSD1306_WHITE);
-        display.setCursor(8, 53);
-        display.print("1x TAP: GIOCA!");
-        for (int p = 0; p < 3; p++) {
-          int px = 103 + p * 6;
+        display.setCursor(7, 53);
+        display.print("1xTAP:GIOCA");
+        for (int p = 0; p < 6; p++) {
+          int px = 86 + p * 6;
           if (p == clockLauncherIdx) display.fillCircle(px, 56, 2, SSD1306_WHITE);
-          else                       display.drawCircle(px, 56, 2, SSD1306_WHITE);
+          else                       display.drawCircle(px, 56, 1, SSD1306_WHITE);
         }
         break;
       }
@@ -14143,8 +14975,8 @@ void renderFace(unsigned long now, unsigned long elapsed) {
 
     // --- #5: ABOUT THIS MACINTOSH (Statistiche Tamagotchi: Livello, XP, Giorni, Carezze, Record!) ---
     case MOOD_ABOUT_MAC: {
-      uint32_t lv = 1 + (petXp / 100UL);
-      uint32_t xpInLv = petXp % 100UL;
+      uint32_t xpInLv = 0, xpNeed = 300;
+      uint32_t lv = getPetLevelInfo(petXp, xpInLv, xpNeed);
       display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
       display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
       display.setTextSize(1);
@@ -14163,7 +14995,7 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       display.setCursor(31, 23);
       display.printf("LV.%lu %s", (unsigned long)lv, getPetRankTitle(lv));
       display.drawRect(31, 33, 88, 6, SSD1306_WHITE);
-      int xpW = (int)((xpInLv * 84UL) / 100UL);
+      int xpW = (xpNeed > 0) ? (int)((xpInLv * 84UL) / xpNeed) : 0;
       if (xpW > 0) display.fillRect(33, 35, xpW, 2, SSD1306_WHITE);
       // Statistiche in basso (alterna Giorni/Carezze e Record Giochi!)
       display.setCursor(9, 44);
@@ -14404,7 +15236,8 @@ void renderFace(unsigned long now, unsigned long elapsed) {
 
     // --- CELEBRAZIONE LEVEL UP TAMAGOTCHI (y = 10..62) ---
     case MOOD_LEVEL_UP: {
-      uint32_t lv = (levelUpNewLv > 1) ? levelUpNewLv : (1 + (petXp / 100UL));
+      uint32_t tIn = 0, tNeed = 300;
+      uint32_t lv = (levelUpNewLv > 1) ? levelUpNewLv : getPetLevelInfo(petXp, tIn, tNeed);
       display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
       display.drawRect(5, 12, 118, 48, SSD1306_WHITE);
 
@@ -14679,6 +15512,152 @@ void renderFace(unsigned long now, unsigned long elapsed) {
         int fw = (int)strlen(footBuf) * 6;
         display.setCursor(max(6, 64 - fw / 2), 54);
         display.print(footBuf);
+      }
+      break;
+    }
+
+    // --- MINI-GIOCO SPACE MAC (Space Invaders Classic Mac, y = 10..62) ---
+    case MOOD_SPACE_MAC: {
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(3, 10);
+      display.printf("SPC W%u", (unsigned)spcWave);
+      display.setCursor(52, 10);
+      display.printf("%u", (unsigned)spcScore);
+      for (int l = 0; l < spcLives; l++) {
+        display.fillCircle(106 + l * 7, 13, 2, SSD1306_WHITE);
+      }
+      display.drawFastHLine(2, 16, 124, SSD1306_WHITE);
+
+      // Alieni 2x5 animati
+      bool legFlip = ((now / 260) % 2 == 0);
+      for (int i = 0; i < 10; i++) {
+        if (!spcAliens[i]) continue;
+        int ax = (int)spcAlienX + (i % 5) * 18;
+        int ay = (int)spcAlienY + (i / 5) * 10;
+        display.fillRect(ax + 1, ay + 1, 8, 4, SSD1306_WHITE);
+        display.drawPixel(ax + 3, ay + 2, SSD1306_BLACK);
+        display.drawPixel(ax + 6, ay + 2, SSD1306_BLACK);
+        display.drawPixel(ax + 2, ay, SSD1306_WHITE);
+        display.drawPixel(ax + 7, ay, SSD1306_WHITE);
+        if (legFlip) {
+          display.drawPixel(ax, ay + 5, SSD1306_WHITE);
+          display.drawPixel(ax + 9, ay + 5, SSD1306_WHITE);
+        } else {
+          display.drawPixel(ax + 2, ay + 5, SSD1306_WHITE);
+          display.drawPixel(ax + 7, ay + 5, SSD1306_WHITE);
+        }
+      }
+      // Laser giocatore e plasma nemico
+      if (spcBulY >= 16.0f) display.drawFastVLine((int)spcBulX, (int)spcBulY, 4, SSD1306_WHITE);
+      if (spcEnBulY <= 62.0f) display.fillRect((int)spcEnBulX - 1, (int)spcEnBulY, 2, 4, SSD1306_WHITE);
+
+      // Navicella Mac in basso (y=55..61)
+      if ((long)(now - spcHitFlashUntil) >= 0 || ((now / 60) % 2 == 0)) {
+        int sx = (int)spcShipX;
+        display.fillTriangle(sx, 55, sx - 7, 61, sx + 7, 61, SSD1306_WHITE);
+        display.drawPixel(sx, 58, SSD1306_BLACK);
+      }
+
+      if (spcGameOver) {
+        display.fillRect(16, 19, 96, 35, SSD1306_BLACK);
+        display.drawRect(16, 19, 96, 35, SSD1306_WHITE);
+        display.setCursor(37, 23); display.print("GAME OVER");
+        display.setCursor(24, 34); display.printf("PT:%u HI:%u", (unsigned)spcScore, (unsigned)spaceHighScore);
+        display.setCursor(22, 44); display.print("TAP:RIGIOCA");
+      }
+      break;
+    }
+
+    // --- MINI-GIOCO BREAKOUT MAC (Arkanoid Mattoncini, y = 10..62) ---
+    case MOOD_BREAKOUT: {
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(3, 10);
+      display.printf("BRK L%u", (unsigned)brkLevel);
+      display.setCursor(52, 10);
+      display.printf("%u", (unsigned)brkScore);
+      for (int l = 0; l < brkLives; l++) {
+        display.fillCircle(106 + l * 7, 13, 2, SSD1306_WHITE);
+      }
+      display.drawRect(2, 16, 124, 46, SSD1306_WHITE);
+
+      // 3 righe x 8 mattoncini
+      for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 8; c++) {
+          if (!(brkBricks[r] & (1 << c))) continue;
+          int bx = 4 + c * 15;
+          int by = 18 + r * 5;
+          if (r == 0)      display.fillRect(bx, by, 13, 3, SSD1306_WHITE);
+          else if (r == 1) { display.drawRect(bx, by, 13, 3, SSD1306_WHITE); display.drawFastHLine(bx + 2, by + 1, 9, SSD1306_WHITE); }
+          else             display.drawRect(bx, by, 13, 3, SSD1306_WHITE);
+        }
+      }
+      // Pallina e Racchetta (y=58)
+      display.fillRect((int)brkBallX - 1, (int)brkBallY - 1, 3, 3, SSD1306_WHITE);
+      display.fillRoundRect((int)brkPadX - 12, 57, 24, 3, 1, SSD1306_WHITE);
+
+      if (brkGameOver) {
+        display.fillRect(16, 19, 96, 35, SSD1306_BLACK);
+        display.drawRect(16, 19, 96, 35, SSD1306_WHITE);
+        display.setCursor(37, 23); display.print("GAME OVER");
+        display.setCursor(24, 34); display.printf("PT:%u HI:%u", (unsigned)brkScore, (unsigned)breakoutHighScore);
+        display.setCursor(22, 44); display.print("TAP:RIGIOCA");
+      }
+      break;
+    }
+
+    // --- MINI-GIOCO ACCHIAPPA FLOPPY (Floppy & Cuori vs Bombe 1984, y = 10..62) ---
+    case MOOD_CATCH_GAME: {
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(3, 10);
+      display.print("FLOPPY");
+      display.setCursor(52, 10);
+      display.printf("%u", (unsigned)catScore);
+      for (int l = 0; l < catLives; l++) {
+        display.fillCircle(106 + l * 7, 13, 2, SSD1306_WHITE);
+      }
+      display.drawFastHLine(2, 16, 124, SSD1306_WHITE);
+
+      // Oggetti che cadono (0=Floppy, 1=Cuore Bonus, 2=Bomba Mac!)
+      for (int i = 0; i < 3; i++) {
+        int ix = (int)catItemX[i];
+        int iy = (int)catItemY[i];
+        if (iy < 17 || iy > 60) continue;
+        if (catItemType[i] == 2) {
+          // Bomba Mac 1984 con miccia scintillante
+          display.fillCircle(ix, iy + 3, 4, SSD1306_WHITE);
+          display.drawLine(ix + 2, iy - 1, ix + 4, iy - 3, SSD1306_WHITE);
+          if ((now / 110) % 2 == 0) display.drawPixel(ix + 5, iy - 3, SSD1306_WHITE);
+        } else if (catItemType[i] == 1) {
+          // Cuore bonus
+          drawHeart(ix, iy + 2, 3);
+        } else {
+          // Floppy Disk
+          display.drawRect(ix - 4, iy, 8, 8, SSD1306_WHITE);
+          display.fillRect(ix - 2, iy, 4, 3, SSD1306_WHITE);
+          display.drawPixel(ix, iy + 5, SSD1306_WHITE);
+        }
+      }
+
+      // Cestino / Mac Caddy in basso (y=55..61)
+      if ((long)(now - catHitFlashUntil) >= 0 || ((now / 60) % 2 == 0)) {
+        int cx = (int)catX;
+        display.drawFastHLine(cx - 11, 61, 23, SSD1306_WHITE);
+        display.drawFastHLine(cx - 10, 60, 21, SSD1306_WHITE);
+        display.drawFastVLine(cx - 11, 55, 6, SSD1306_WHITE);
+        display.drawFastVLine(cx + 11, 55, 6, SSD1306_WHITE);
+        display.drawFastVLine(cx - 10, 56, 5, SSD1306_WHITE);
+        display.drawFastVLine(cx + 10, 56, 5, SSD1306_WHITE);
+      }
+
+      if (catGameOver) {
+        display.fillRect(16, 19, 96, 35, SSD1306_BLACK);
+        display.drawRect(16, 19, 96, 35, SSD1306_WHITE);
+        display.setCursor(37, 23); display.print("GAME OVER");
+        display.setCursor(24, 34); display.printf("PT:%u HI:%u", (unsigned)catScore, (unsigned)catchHighScore);
+        display.setCursor(22, 44); display.print("TAP:RIGIOCA");
       }
       break;
     }
