@@ -100,6 +100,7 @@ static const int16_t DEFAULT_COL_PROTO[6][3] = {
 };
 ColorProto apdsColors[6];
 bool apdsResetInspectReq = false;
+unsigned long apdsMotionLockUntil = 0;
 unsigned long apdsGainSettleUntil = 0; // Ignora letture FLASH/amb finché l'ALS non finisce un ciclo pulito dopo il ritorno 16x->4x!
 void loadApdsColors();
 void learnApdsColor(int slot);
@@ -330,6 +331,7 @@ bool     bootAboutPending = false;
 // --- Magic 8-Ball Autentica 20 risposte (#6) ---
 uint8_t eightBallIdx = 0;
 unsigned long lastEightBallMs = 0;
+int8_t clockLauncherIdx = -1;   // -1=Orologio normale, 0=Arcade A/B, 1=Simon Colori, 2=Magic 8-Ball
 
 // --- Mini-Gioco Arcade "Flappy/Dino Mac" con tasti A/B (#7) ---
 float arcMacY = 46.0f;
@@ -3656,7 +3658,17 @@ static void handleApdsGesture(const char *dirName, int8_t dirCode, unsigned long
     return;
   }
 
-  // 5. Su Mosca: un gesto DX o SX la scaccia subito (e se c'è l'amico vicino gliela passa sullo schermo!)
+  // 5. Su Orologio: gesto DX / SX scorre il carosello giochi (Arcade A/B, Simon Colori, Magic 8-Ball)!
+  if (currentMood == MOOD_CLOCK) {
+    if (clockLauncherIdx < 0) clockLauncherIdx = (dirCode == 1) ? 0 : 2;
+    else clockLauncherIdx = (dirCode == 1) ? ((clockLauncherIdx + 1) % 3) : ((clockLauncherIdx + 2) % 3);
+    stateStartTime = now;
+    stateDuration = 12000;
+    triggerSound(SND_PING, 95);
+    return;
+  }
+
+  // 6. Su Mosca: un gesto DX o SX la scaccia subito (e se c'è l'amico vicino gliela passa sullo schermo!)
   if (currentMood == MOOD_FLY) {
     petHappiness = min(100, petHappiness + 5);
     if (isSocialPeerReady()) {
@@ -3781,12 +3793,15 @@ void updateApds9960(unsigned long now) {
     apdsRetryColorAt = 0;
   }
 
-  // INIBIZIONE TOTALE APDS-9960 (RGB, Gesture, Flash) quando il MacPlus è sollevato, inclinato, in mano, agitato o in giochi non-RGB!
-  bool apdsInhibit = isPickedUp || pickupChillMode || isFallenSide || isTiltedNow || (handHoldSamples >= 4) ||
-                     ((long)(now - pickupCooldownUntil) < 0) || (gyroEnv > 30.0f) ||
-                     currentMood == MOOD_EIGHTBALL || currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_TUG_OF_WAR;
+  // INIBIZIONE TOTALE APDS-9960 (RGB, Gesture, Flash) quando il MacPlus si muove anche leggermente, è sollevato, inclinato, in mano, agitato o in giochi non-RGB!
+  static bool wasApdsInhibited = false;
+  static unsigned long lastInhibitFlushMs = 0;
+  bool apdsInhibit = isPickedUp || pickupChillMode || isFallenSide || isTiltedNow || (handHoldSamples >= 1) ||
+                     ((long)(now - pickupCooldownUntil) < 0) || ((long)(now - apdsMotionLockUntil) < 0) || (gyroEnv > 18.0f) ||
+                     currentMood == MOOD_EIGHTBALL || currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_TUG_OF_WAR || currentMood == MOOD_SLAM;
   if (apdsInhibit) {
-    if (gActive || apdsInspectActive || apdsPureSampling) {
+    if (!wasApdsInhibited || gActive || apdsInspectActive || apdsPureSampling || (now - lastInhibitFlushMs >= 150UL)) {
+      bool wasInspect = (apdsInspectActive || apdsPureSampling);
       gActive = false;
       gCount = 0;
       gHighHoldStartMs = 0;
@@ -3794,12 +3809,25 @@ void updateApds9960(unsigned long now) {
       apdsInspectReacted = false;
       apdsPureSampling = false;
       apdsRetryColorAt = 0;
-      apdsWriteReg(0x8F, 0x09); // Ripristina AGAIN=4x standard
-      apdsWriteReg(0xAB, 0x04);
-      apdsWriteReg(0x80, 0x47);
-      apdsGainSettleUntil = now + 450UL;
+      apdsPrevProx = 0;
+      if (wasInspect) {
+        apdsWriteReg(0x8F, 0x09); // Ripristina AGAIN=4x standard
+        apdsWriteReg(0x80, 0x47);
+        apdsGainSettleUntil = now + 450UL;
+      }
+      apdsWriteReg(0xAB, 0x04); // Svuota sempre il FIFO hardware APDS così nessun gesto fantasma della mano resta in coda!
+      lastInhibitFlushMs = now;
     }
+    wasApdsInhibited = true;
     return;
+  }
+  if (wasApdsInhibited) {
+    wasApdsInhibited = false;
+    gActive = false;
+    gCount = 0;
+    gHighHoldStartMs = 0;
+    apdsPrevProx = 0;
+    apdsWriteReg(0xAB, 0x04); // Flush finale pulito prima di riaccettare gesture da scrivania
   }
 
   // Polling ultrarapido: 12 ms (~83 Hz) durante swipe, 20 ms a riposo
@@ -8421,9 +8449,10 @@ void checkSensors(unsigned long now) {
       (long)(now - touchCooldownUntil) >= 0) {
     bool rise1 = (touch1Now && !prevTouch1Raw);
     bool rise2 = (touch2Now && !lastTouch2State);
+    unsigned long swipeCooldownMs = (currentMood == MOOD_CLOCK) ? 380UL : 650UL;
     if (rise1) {
       touch1LastRiseMs = now;
-      if (touch2LastRiseMs > 0 && (now - touch2LastRiseMs) < 460UL && (now - lastDualSwipeMs) > 650UL) {
+      if (touch2LastRiseMs > 0 && (now - touch2LastRiseMs) < 460UL && (now - lastDualSwipeMs) > swipeCooldownMs) {
         lastDualSwipeMs = now;
         pendingTapCount = 0;
         pendingTapSide = 0;
@@ -8432,10 +8461,18 @@ void checkSensors(unsigned long now) {
         lastInteractionTime = now;
         if ((now - touch2LastRiseMs) < 55UL) {
           // Entrambi toccati insieme -> Super Coccole a 2 mani!
+          clockLauncherIdx = -1;
           petIsSick = false;
           petHappiness = min(100, petHappiness + 15);
           forceMood(MOOD_OVERJOYED);
           triggerSound(SND_VOICE_EXCITED, 620);
+        } else if (currentMood == MOOD_CLOCK) {
+          // Swipe DX -> SX su Orologio: scorre indietro il carosello giochi (Arcade / Simon / Magic 8-Ball)!
+          if (clockLauncherIdx < 0) clockLauncherIdx = 2;
+          else clockLauncherIdx = (clockLauncherIdx + 2) % 3;
+          stateStartTime = now;
+          stateDuration = 12000;
+          triggerSound(SND_PING, 95);
         } else {
           // Carezza da DESTRA verso SINISTRA (DX -> SX)!
           dualSwipeDir = -1;
@@ -8444,12 +8481,13 @@ void checkSensors(unsigned long now) {
           forceMood(MOOD_PURR);
           triggerSound(SND_PURR, 750);
         }
+        touch1LastRiseMs = 0;
         touch2LastRiseMs = 0;
       }
     }
     if (rise2) {
       touch2LastRiseMs = now;
-      if (touch1LastRiseMs > 0 && (now - touch1LastRiseMs) < 460UL && (now - lastDualSwipeMs) > 650UL) {
+      if (touch1LastRiseMs > 0 && (now - touch1LastRiseMs) < 460UL && (now - lastDualSwipeMs) > swipeCooldownMs) {
         lastDualSwipeMs = now;
         pendingTapCount = 0;
         pendingTapSide = 0;
@@ -8458,10 +8496,18 @@ void checkSensors(unsigned long now) {
         lastInteractionTime = now;
         if ((now - touch1LastRiseMs) < 55UL) {
           // Entrambi toccati insieme -> Super Coccole a 2 mani!
+          clockLauncherIdx = -1;
           petIsSick = false;
           petHappiness = min(100, petHappiness + 15);
           forceMood(MOOD_OVERJOYED);
           triggerSound(SND_VOICE_EXCITED, 620);
+        } else if (currentMood == MOOD_CLOCK) {
+          // Swipe SX -> DX su Orologio: scorre avanti il carosello giochi (Arcade / Simon / Magic 8-Ball)!
+          if (clockLauncherIdx < 0) clockLauncherIdx = 0;
+          else clockLauncherIdx = (clockLauncherIdx + 1) % 3;
+          stateStartTime = now;
+          stateDuration = 12000;
+          triggerSound(SND_PING, 95);
         } else {
           // Carezza da SINISTRA verso DESTRA (SX -> DX)!
           dualSwipeDir = 1;
@@ -8471,6 +8517,7 @@ void checkSensors(unsigned long now) {
           triggerSound(SND_VOICE_AFFECTION, 700);
         }
         touch1LastRiseMs = 0;
+        touch2LastRiseMs = 0;
       }
     }
   }
@@ -8601,6 +8648,15 @@ void checkSensors(unsigned long now) {
         }
         notifyAncsUid = 0;
         forceMood(MOOD_WINK);
+      } else if (currentMood == MOOD_CLOCK && clockLauncherIdx >= 0 && !notifyHoldHandled) {
+        // Pressione lunga nel menu giochi dell'Orologio -> torna all'Orologio!
+        notifyHoldHandled = true;
+        pendingTapCount = 0;
+        pendingTapSide = 0;
+        clockLauncherIdx = -1;
+        stateStartTime = now;
+        stateDuration = 8000;
+        triggerSound(SND_PING, 90);
       } else if (!notifyHoldHandled) {
         holdStage = 1;
         pendingTapCount = 0;
@@ -8727,7 +8783,12 @@ void checkSensors(unsigned long now) {
             weatherVariant = (weatherVariant + 1) % 2;
             forceMood(MOOD_WEATHER);
           } else {
-            if (currentMood == MOOD_CLOCK || currentMood == MOOD_POMODORO) {
+            if (currentMood == MOOD_CLOCK && clockLauncherIdx >= 0) {
+              clockLauncherIdx = -1;
+              stateStartTime = now;
+              stateDuration = 8000;
+              triggerSound(SND_PING, 90);
+            } else if (currentMood == MOOD_CLOCK || currentMood == MOOD_POMODORO) {
               if (!pomodoroActive) {
                 pomodoroActive = true;
                 pomodoroBreak = false;
@@ -8775,8 +8836,23 @@ void checkSensors(unsigned long now) {
     pendingTapCount = 0;
     pendingTapSide = 0;
 
-    // Tap singolo: su Sveglia -> Snooze 5 min; su Patata Bollente -> Lancia subito!; su Theremin -> Muto/Suona; su Jukebox -> Stop!
-    if (alarmRinging || currentMood == MOOD_ALARM) {
+    // Tap singolo: su Orologio con carosello giochi attivo -> SELEZIONA GIOCO (priorità assoluta sulla carezza!);
+    // su Sveglia -> Snooze 5 min; su Patata Bollente -> Lancia subito!; su Theremin -> Muto/Suona; su Jukebox -> Stop!
+    if (currentMood == MOOD_CLOCK && clockLauncherIdx >= 0) {
+      int8_t pick = clockLauncherIdx;
+      clockLauncherIdx = -1;
+      petStreak = 0;
+      lastInteractionTime = now;
+      if (pick == 0) {
+        startArcadeGame();
+      } else if (pick == 1) {
+        startSimonGame();
+      } else {
+        eightBallIdx = (uint8_t)(esp_random() % 20);
+        lastEightBallMs = now;
+        forceMoodInstant(MOOD_EIGHTBALL);
+      }
+    } else if (alarmRinging || currentMood == MOOD_ALARM) {
       petStreak = 0;
       snoozeAlarm();
     } else if (currentMood == MOOD_HOT_POTATO && bombIsHere && !bombExploded) {
@@ -8987,27 +9063,35 @@ void checkSensors(unsigned long now) {
       }
 
       // Rilevamento SCUOTIMENTO INTENZIONALE MULTI-DIREZIONE -> MAGIC 8-BALL (#6, al posto degli occhi a spirale!)
-      // Servono 4 vere inversioni di direzione energiche in 950ms (2 scosse complete avanti-indietro):
-      // così sollevandolo, ruotandolo o con un singolo colpo sul muro (MOOD_SLAM) NON parte mai per sbaglio!
+      // Servono 3 vere inversioni di direzione consecutive (es. SX -> DX -> SX, max 450ms tra un picco e l'altro):
+      // soglia equilibrata (5.0 m/s^2 / 160 dps, lockout breve 45ms per non perdere gli scuotimenti rapidi di polso),
+      // immune a sollevamenti normali e a singoli colpi sul muro (MOOD_SLAM)!
       float shakeDynMag = sqrt(dynX * dynX + dynY * dynY + dynZ * dynZ);
       static unsigned long shakeWinStartMs = 0;
       static unsigned long lastShakePeakMs = 0;
       static uint8_t shakePeakCount = 0;
       static int8_t lastShakeSign = 0;
+      // Appena il MacPlus si muove anche leggermente (sollevamento, mano davanti mentre lo afferri, inclinazione o scuotimento):
+      // blocca immediatamente l'APDS-9960 per 850 ms e ne svuota il FIFO!
+      if (gyroMag > 12.0f || shakeDynMag > 1.35f || deltaMag > 1.15f ||
+          isTiltedNow || isPickedUp || pickupChillMode || isFallenSide ||
+          handHoldSamples >= 1 || shakePeakCount > 0) {
+        apdsMotionLockUntil = now + 850UL;
+      }
       bool canShake8Ball = (currentMood != MOOD_EIGHTBALL && currentMood != MOOD_ARCADE_GAME &&
                             currentMood != MOOD_SIMON && currentMood != MOOD_TUG_OF_WAR &&
                             currentMood != MOOD_THEREMIN && currentMood != MOOD_ALARM &&
-                            (now - lastEightBallMs > 3000UL));
+                            (now - lastEightBallMs > 2800UL));
       if (canShake8Ball) {
-        if (shakeWinStartMs > 0 && (now - shakeWinStartMs > 950UL)) {
+        if (shakePeakCount > 0 && ((now - shakeWinStartMs > 1150UL) || (now - lastShakePeakMs > 450UL))) {
           shakePeakCount = 0;
           shakeWinStartMs = 0;
           lastShakeSign = 0;
         }
-        bool shakePulse = (shakeDynMag > 6.8f || deltaMag > 6.5f || gyroMag > 210.0f);
-        if (shakePulse && (now - lastShakePeakMs >= 90UL)) {
+        bool shakePulse = (shakeDynMag > 5.0f || deltaMag > 4.8f || gyroMag > 160.0f);
+        if (shakePulse && (now - lastShakePeakMs >= 45UL)) {
           int8_t curSign;
-          if (gyroMag > 210.0f && shakeDynMag <= 6.8f) {
+          if (gyroMag > 160.0f && shakeDynMag <= 5.0f) {
             curSign = (fabs(cGx) >= fabs(cGy) && fabs(cGx) >= fabs(cGz)) ? (cGx >= 0 ? 4 : -4)
                     : ((fabs(cGy) >= fabs(cGz)) ? (cGy >= 0 ? 5 : -5) : (cGz >= 0 ? 6 : -6));
           } else {
@@ -9025,7 +9109,7 @@ void checkSensors(unsigned long now) {
             lastShakePeakMs = now;
           }
         }
-        if (shakePeakCount >= 4 || deltaMag > 15.0f) {
+        if (shakePeakCount >= 3 || deltaMag > 14.0f) {
           shakePeakCount = 0;
           shakeWinStartMs = 0;
           lastEightBallMs = now;
@@ -10085,6 +10169,7 @@ void applyMoodTargets(enum Mood m) {
     diceOutcomeScheduled = false;
   }
   if (m != MOOD_HOLIDAY) forcedHoliday = 0;
+  if (m != MOOD_CLOCK) clockLauncherIdx = -1;
   stateStartTime = millis();
   targetLidClose = 0.0f;
   targetEyeW = 36;
@@ -10160,7 +10245,7 @@ void applyMoodTargets(enum Mood m) {
     case MOOD_HAPPY_MAC:  stateDuration = 3800; triggerSound(SND_MAC_CHIME, 1100); break;
     case MOOD_SAD_MAC:    stateDuration = 4200; triggerSound(SND_SAD_MAC, 1200); break;
     case MOOD_BOMB:       stateDuration = 4000; break;
-    case MOOD_CLOCK:      stateDuration = 8000; triggerSound(SND_MAC_CHIME, 450); break;
+    case MOOD_CLOCK:      clockLauncherIdx = -1; stateDuration = 8000; triggerSound(SND_MAC_CHIME, 450); break;
     case MOOD_POMODORO:
       stateDuration = 5500;
       if (activeSound != SND_POMODORO_DONE) triggerSound(SND_MAC_CHIME, 450);
@@ -12146,8 +12231,80 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       break;
     }
 
-    // --- OROLOGIO CLASSIC MAC OS (Doppio tap SX) ---
+    // --- OROLOGIO CLASSIC MAC OS (Doppio tap SX) + CAROSELLO GIOCHI CON SWIPE SX<->DX! ---
     case MOOD_CLOCK: {
+      if (clockLauncherIdx >= 0) {
+        // MINI-LAUNCHER GIOCHI CLASSIC MAC (y = 10..62): 0=Arcade A/B, 1=Simon Colori, 2=Magic 8-Ball
+        display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+        display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(6, 12);
+        display.print("GIOCHI");
+        struct tm lti;
+        if (getFastLocalTime(lti)) {
+          char lhh[8];
+          snprintf(lhh, sizeof(lhh), "%02d:%02d", lti.tm_hour, lti.tm_min);
+          display.setCursor(92, 12);
+          display.print(lhh);
+        }
+
+        // Frecce animate < > ai lati per indicare swipe SX <-> DX
+        int chv = ((now / 320) % 2 == 0) ? 0 : 1;
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(7 - chv, 31);
+        display.print("<");
+        display.setCursor(115 + chv, 31);
+        display.print(">");
+
+        // Icona + nome gioco centrati
+        if (clockLauncherIdx == 0) {
+          // Icona Arcade A/B (mini Mac che salta un floppy!)
+          int hop = ((now / 260) % 2 == 0) ? 0 : 2;
+          display.drawRoundRect(46, 23 - hop, 13, 14, 2, SSD1306_WHITE);
+          display.drawRect(49, 25 - hop, 7, 5, SSD1306_WHITE);
+          display.drawFastHLine(50, 34 - hop, 5, SSD1306_WHITE);
+          display.drawRect(71, 29, 9, 9, SSD1306_WHITE);
+          display.fillRect(73, 29, 5, 3, SSD1306_WHITE);
+          display.drawFastHLine(42, 38, 44, SSD1306_WHITE);
+          display.setCursor(34, 41);
+          display.print("ARCADE A/B");
+        } else if (clockLauncherIdx == 1) {
+          // Icona Simon 5 Colori (anello a 4 quadranti lampeggiante)
+          int q = (int)((now / 280) % 4);
+          display.drawCircle(64, 30, 8, SSD1306_WHITE);
+          display.drawFastHLine(56, 30, 17, SSD1306_WHITE);
+          display.drawFastVLine(64, 22, 17, SSD1306_WHITE);
+          if (q == 0)      display.fillRect(58, 24, 5, 5, SSD1306_WHITE);
+          else if (q == 1) display.fillRect(66, 24, 5, 5, SSD1306_WHITE);
+          else if (q == 2) display.fillRect(66, 32, 5, 5, SSD1306_WHITE);
+          else             display.fillRect(58, 32, 5, 5, SSD1306_WHITE);
+          display.setCursor(28, 41);
+          display.print("SIMON COLORI");
+        } else {
+          // Icona Magic 8-Ball
+          display.drawCircle(64, 30, 9, SSD1306_WHITE);
+          display.fillCircle(64, 30, 5, SSD1306_WHITE);
+          display.setTextColor(SSD1306_BLACK);
+          display.setCursor(62, 27);
+          display.print("8");
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(28, 41);
+          display.print("MAGIC 8-BALL");
+        }
+
+        // Barra inferiore con istruzione "1x TAP: GIOCA!" + 3 pallini pagina
+        display.drawFastHLine(4, 51, 120, SSD1306_WHITE);
+        display.setCursor(8, 53);
+        display.print("1x TAP: GIOCA!");
+        for (int p = 0; p < 3; p++) {
+          int px = 103 + p * 6;
+          if (p == clockLauncherIdx) display.fillCircle(px, 56, 2, SSD1306_WHITE);
+          else                       display.drawCircle(px, 56, 2, SSD1306_WHITE);
+        }
+        break;
+      }
+
       drawMacWindowFrame("OROLOGIO");
       struct tm ti;
       if (!getFastLocalTime(ti)) {
@@ -12182,11 +12339,15 @@ void renderFace(unsigned long now, unsigned long elapsed) {
           display.setCursor(82, 44);
           display.print(String(weatherTemp, 1) + "C");
         }
-        // Alterna in basso IP locale, stato Sveglia (se attiva) e hint Pomodoro
+        // Alterna in basso IP locale, hint Giochi (con Doppio Touch), stato Sveglia e Pomodoro
         display.setCursor(8, 54);
-        int rotSlot = (alarmEnabled || alarmSnoozeActive) ? ((now / 2200) % 3) : ((now / 2500) % 2);
+        int rotMax = (alarmEnabled || alarmSnoozeActive) ? 3 : 2;
+        if (dualTouchEnabled) rotMax++;
+        int rotSlot = (int)((now / 2200) % rotMax);
         if (rotSlot == 0 && WiFi.status() == WL_CONNECTED) {
           display.print(WiFi.localIP().toString());
+        } else if (dualTouchEnabled && rotSlot == (rotMax - 1)) {
+          display.print("SWIPE: GIOCHI!");
         } else if (rotSlot == 2 && (alarmEnabled || alarmSnoozeActive)) {
           if (alarmSnoozeActive) {
             display.print("SNOOZE 5m ATTIVO");
