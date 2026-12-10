@@ -65,7 +65,7 @@ int8_t dualSwipeDir = 0;       // +1 = SX->DX, -1 = DX->SX
 // --- Sensore Frontale APDS-9960 (Gesture UDLR + Prossimità + Luce Ambiente + RGB, 0x39 su I2C HW) ---
 bool apdsConnected = false;
 bool apdsEnabled = true;       // Salvato su Preferences ("apds_en")
-bool apdsDarkSleep = false;    // Salvato su Preferences ("apds_dark") - buio stanza -> sonno dolce
+bool apdsDarkSleep = true;    // Salvato su Preferences ("apds_dark2") - se diventa buio si mette a dormire!
 int apdsRot = 1;               // Rotazione montaggio APDS: 0=0°, 1=90° orario (default Big), 2=180°, 3=270° ("apds_rot")
 uint8_t apdsProx = 0;
 uint8_t apdsBaseProx = 25;     // Baseline riflesso PLA auto-calibrata a riposo
@@ -80,9 +80,7 @@ unsigned long apdsLastActionMs = 0;
 unsigned long apdsDarkSinceMs = 0;
 bool apdsSleepingByDark = false;
 uint8_t apdsPrevProx = 0;
-bool apdsPeekCovered = false;
-unsigned long apdsPeekStartMs = 0;
-bool apdsThereminMode = false; // Quando in MOOD_THEREMIN disattiva GEN per leggere PROX continuo a 55 Hz!
+bool apdsThereminMode = false; // Quando in MOOD_THEREMIN disattiva GEN per leggere PROX continuo a 62 Hz!
 
 // Apprendimento Colori RGB (cromaticità normalizzata r+g+b=1000, indipendente da distanza/luce!)
 // 0=Rosso, 1=Verde, 2=Blu, 3=Giallo, 4=Viola, 5=Mano/Neutro
@@ -101,8 +99,11 @@ static const int16_t DEFAULT_COL_PROTO[6][3] = {
   {435, 315, 250}  // 5: Mano / Neutro
 };
 ColorProto apdsColors[6];
+bool apdsResetInspectReq = false;
+unsigned long apdsGainSettleUntil = 0; // Ignora letture FLASH/amb finché l'ALS non finisce un ciclo pulito dopo il ritorno 16x->4x!
 void loadApdsColors();
 void learnApdsColor(int slot);
+void drawMacWindowFrame(const char *title);
 void resetApdsColors();
 bool initApds9960();
 void updateApds9960(unsigned long now);
@@ -174,7 +175,7 @@ Preferences preferences;
 WiFiManager wm;
 WebServer localServer(80);
 bool webServerRunning = false;
-WiFiManagerParameter custom_api_key("api_key", "OpenWeather API Key", "", 60);
+WiFiManagerParameter custom_api_key("api_key", "OpenWeather API Key (opz., vuoto=Open-Meteo Gratis)", "", 60);
 WiFiManagerParameter custom_city("city", "Citta (es. Roma, Milano)", "Roma", 40);
 WiFiManagerParameter custom_volume("volume", "Volume Audio (0-100)", "100", 4);
 WiFiManagerParameter custom_night("night_mode", "Modalita Notte (1=Si, 0=No)", "1", 2);
@@ -217,8 +218,13 @@ enum MacNetMsgType : uint8_t {
   MN_LASER_HIT   = 16,
   MN_BOMB_PASS   = 17,
   MN_BOMB_BOOM   = 18,
-  MN_COPYCAT     = 19,
-  MN_JUKEBOX_SYNC = 20
+  MN_COPYCAT      = 19,
+  MN_JUKEBOX_SYNC = 20,
+  MN_TUG_START    = 21,
+  MN_TUG_PULL     = 22,
+  MN_TUG_END      = 23,
+  MN_DARK_SYNC    = 24,
+  MN_HOLIDAY_SYNC = 25
 };
 
 struct __attribute__((packed)) MacNetPacket {
@@ -301,6 +307,63 @@ uint8_t copycatTargetMood = 0;
 unsigned long lastPartySyncTime = 0;
 unsigned long lastYawnSyncTime = 0;
 unsigned long lastSlamSyncTime = 0;
+unsigned long lastHolidaySyncTime = 0;
+
+// Stato Tiro alla Fune 2x MacNet (#10)
+int16_t tugPos = 0;             // -100 (vince Sinistra) .. +100 (vince Destra)
+unsigned long tugStartMs = 0;
+bool tugFinished = false;
+bool tugWon = false;
+
+// --- Tamagotchi / Statistiche & About This Macintosh (#5) ---
+uint32_t petXp = 0;             // Salvato su Preferences ("pet_xp") -> Livello = 1 + petXp/100
+uint32_t petTotalPets = 0;      // Salvato su Preferences ("pet_pets")
+uint16_t petDaysAlive = 1;      // Salvato su Preferences ("pet_days")
+int16_t  petLastYday = -1;      // Salvato su Preferences ("pet_yday")
+uint16_t arcadeHighScore = 0;   // Salvato su Preferences ("hi_arc")
+uint16_t simonHighScore = 0;    // Salvato su Preferences ("hi_sim")
+uint8_t  petStatsDirtyCnt = 0;
+bool     levelUpPending = false;
+uint32_t levelUpNewLv = 1;
+bool     bootAboutPending = false;
+
+// --- Magic 8-Ball Autentica 20 risposte (#6) ---
+uint8_t eightBallIdx = 0;
+unsigned long lastEightBallMs = 0;
+
+// --- Mini-Gioco Arcade "Flappy/Dino Mac" con tasti A/B (#7) ---
+float arcMacY = 46.0f;
+float arcMacVy = 0.0f;
+uint8_t arcJumpsLeft = 2;
+unsigned long arcDashUntil = 0;
+float arcObsX[2] = {130.0f, 205.0f};
+uint8_t arcObsType[2] = {0, 1}; // 0=Floppy terra, 1=Bomba terra, 2=Nuvola aria
+bool arcObsScored[2] = {false, false};
+uint16_t arcScore = 0;
+bool arcGameOver = false;
+unsigned long arcGameOverMs = 0;
+float arcSpeed = 2.15f;
+
+// --- Simon Says 5 Colori APDS-9960 (ESCLUSO Mano!) (#8) ---
+uint8_t simonSeq[12];
+uint8_t simonLen = 0;
+uint8_t simonStep = 0;
+uint8_t simonPhase = 0;         // 0=mostra sequenza, 1=aspetta card colore, 2=aspetta allontanamento card, 3=ok round, 4=game over
+unsigned long simonPhaseMs = 0;
+int8_t simonExpectedCol = -1;
+int8_t simonGotCol = -1;
+
+// --- Salvaschermo Classic Mac Flying Toasters / Starfield 3D (#9) ---
+uint8_t saverVariant = 0;
+float toastX[4], toastY[4];
+float starX[20], starY[20], starZ[20];
+
+void addPetXp(uint16_t pts, bool isPetAction = false);
+void savePetStatsNow();
+void startArcadeGame();
+void startSimonGame();
+void startTugOfWarAsInitiator();
+void handleTugPullLocal(unsigned long now);
 
 void setupMacNet();
 void macNetSend(uint8_t msgType, uint16_t targetId, int16_t arg1, int16_t arg2);
@@ -327,8 +390,19 @@ unsigned long lastWeatherFetch = 0;
 unsigned long lastWeatherCameoTime = 0;
 unsigned long nextWeatherAttempt = 0;
 bool wasWifiConnected = false;
+bool wifiHasSavedCreds = false;
+String savedWifiSsid = "";
+String savedWifiPass = "";
+unsigned long nextWifiReconnectMs = 0;
+unsigned long wifiReconnectingUntil = 0;
+uint8_t wifiRetryCount = 0;
 bool ntpConfigured = false;
 uint8_t weatherVariant = 0;
+uint8_t weatherSource = 0;     // 0=nessuna, 1=OpenWeatherMap, 2=Open-Meteo (Gratis)
+String geoCacheCity = "";
+float geoCacheLat = 41.8919f;
+float geoCacheLon = 12.5113f;
+bool geoCacheValid = false;
 
 // Struttura per fetch meteo asincrono (FreeRTOS non bloccante)
 struct WeatherSnapshot {
@@ -338,12 +412,13 @@ struct WeatherSnapshot {
   int hum;
   time_t sunrise;
   time_t sunset;
+  uint8_t source;
   char desc[24];
 };
 void fetchWeatherSync(struct WeatherSnapshot &out);
 volatile bool weatherFetchInProgress = false;
 volatile bool hasPendingWeather = false;
-WeatherSnapshot pendingWeather = {false, 800, 0.0f, 0, 0, 0, "ATTESA DATI"};
+WeatherSnapshot pendingWeather = {false, 800, 0.0f, 0, 0, 0, 0, "ATTESA DATI"};
 
 const unsigned long WEATHER_INTERVAL = 10UL * 60UL * 1000UL;   // Aggiornamento API ogni 10 minuti
 const unsigned long WEATHER_RETRY_INTERVAL = 20UL * 1000UL;    // Retry rapido ogni 20s se WiFi connesso ma meteo ancora in attesa
@@ -357,9 +432,11 @@ unsigned long lastPomodoroCameo = 0;
 const unsigned long POMODORO_WORK_MS  = 25UL * 60UL * 1000UL;
 const unsigned long POMODORO_BREAK_MS = 5UL * 60UL * 1000UL;
 
-// --- Easter Egg Festività (via data NTP) ---
+// --- Easter Egg Festività (Calendario NTP automatico + calcolo Pasqua/Carnevale!) ---
 unsigned long lastHolidayCameoTime = 0;
-const unsigned long HOLIDAY_CAMEO_INTERVAL = 90UL * 1000UL;
+int holidayCameoMins = 5;   // Salvato su Preferences ("hol_min"): 0=Spento, 1..180 min (default: ogni 5 minuti!)
+uint8_t holidayVariant = 0; // Cicla tra le animazioni della festività attiva
+uint8_t forcedHoliday = 0;  // 0 = automatico da calendario NTP, 1..9 = anteprima manuale da Dashboard
 
 // --- Motore Emotivo & Personalità stile EMO ---
 int petHappiness = 75;        // 0..100 (sale con carezze/giochi, scende se scosso o ignorato)
@@ -438,7 +515,14 @@ enum Mood {
   MOOD_THEREMIN,
   MOOD_ALARM,
   MOOD_LASER_DUEL,
-  MOOD_HOT_POTATO
+  MOOD_HOT_POTATO,
+  MOOD_ABOUT_MAC,
+  MOOD_EIGHTBALL,
+  MOOD_ARCADE_GAME,
+  MOOD_SIMON,
+  MOOD_SCREENSAVER,
+  MOOD_TUG_OF_WAR,
+  MOOD_LEVEL_UP
 };
 
 // --- Effetti Audio ---
@@ -500,7 +584,19 @@ enum SoundEffect {
   SND_KNOCK,
   SND_BTTF,
   SND_HOURLY_CHIME,
-  SND_SYNTH_NOTE
+  SND_SYNTH_NOTE,
+  SND_XMAS_JINGLE,
+  SND_XMAS_BELLS,
+  SND_XMAS_DECK,
+  SND_HOL_NEWYEAR,
+  SND_HOL_BEFANA,
+  SND_HOL_BDAY,
+  SND_HOL_VALENTINE,
+  SND_HOL_CARNIVAL,
+  SND_HOL_EASTER,
+  SND_HOL_SUMMER,
+  SND_HOL_HALLOWEEN,
+  SND_LEVEL_UP
 };
 
 // --- Stato Bluetooth BLE iPhone (Apple ANCS + AMS Musica + Presenza) & Display Notifiche ---
@@ -527,6 +623,7 @@ struct BleNotifyItem {
 
 bool bleEnabled = true;                // Salvato su Preferences ("ble_en")
 bool blePresenceAuto = true;           // Salvato su Preferences ("ble_pres") - risparmio OLED se lontano >3 min
+bool bleOnlySmsWa = true;              // Salvato su Preferences ("ble_sms_wa") - mostra notifiche SOLO SMS & WhatsApp!
 char bleVipContacts[64] = "";          // Salvato su Preferences ("ble_vip") - nomi separati da virgola
 bool oledAutoAway = false;             // OLED spento automaticamente per assenza iPhone
 bool bleEverConnected = false;
@@ -616,6 +713,7 @@ void startAsyncWeatherFetch();
 bool getFastLocalTime(struct tm &timeinfo);
 bool isNightHours();
 uint8_t getActiveHoliday();
+const char* getHolidayName(uint8_t hol);
 
 Mood currentMood = MOOD_HAPPY_MAC;
 Mood nextMood = MOOD_IDLE;
@@ -1061,7 +1159,85 @@ static const uint8_t JB7_D[64] = {
   1,0,3,2, 0,3,1,0, 3,2,0,3, 1,2,1,0
 };
 
-#define JUKEBOX_COUNT 8
+// 8. We Wish You a Merry Christmas 8-Bit (Do Maggiore, 64 step!)
+static const uint8_t JB8_L[64] = {
+  67,0, 72,0,72,74, 72,71, 69,0,69,0, 69,0, 74,0,
+  74,76, 74,72, 71,0,67,0, 67,0, 76,0,76,77, 76,74,
+  72,0,69,0, 67,67, 69,0,74,0, 71,0, 72,255,255,0,
+  67,0, 72,0,72,0, 72,0, 71,255,0,71, 72,255,255,0
+};
+static const uint8_t JB8_H[64] = {
+  64,0, 67,0,67,69, 67,67, 65,0,65,0, 65,0, 69,0,
+  69,72, 69,67, 67,0,62,0, 62,0, 72,0,72,72, 72,69,
+  67,0,65,0, 62,62, 65,0,69,0, 67,0, 67,255,255,0,
+  64,0, 67,0,67,0, 67,0, 67,255,0,67, 67,255,255,0
+};
+static const uint8_t JB8_B[64] = {
+  48,0, 48,0,0,0, 52,0, 53,0,53,0, 53,0, 50,0,
+  50,0, 54,0, 55,0,55,0, 55,0, 48,0,0,0, 52,0,
+  53,0,53,0, 55,0, 53,0,50,0, 55,0, 48,0,55,0,
+  48,0, 48,0,52,0, 55,0, 55,0,50,0, 48,0,55,0
+};
+static const uint8_t JB8_D[64] = {
+  3,0, 1,0,3,0, 2,0, 1,0,3,0, 3,0, 1,0,
+  3,0, 2,0, 1,0,3,0, 3,0, 1,0,3,0, 2,0,
+  1,0,3,0, 3,3, 1,0,2,0, 2,0, 1,3,3,0,
+  3,0, 1,0,3,0, 2,0, 1,0,3,2, 1,3,3,0
+};
+
+// 9. Astro del Ciel / Silent Night 8-Bit (Carillon dolce in Do Maggiore, 64 step!)
+static const uint8_t JB9_L[64] = {
+  67,255,255,69, 67,255,64,255, 255,255,0,0, 67,255,255,69,
+  67,255,64,255, 255,255,0,0, 74,255,255,0, 74,255,71,255,
+  255,255,0,0, 72,255,255,0, 72,255,67,255, 255,255,0,0,
+  69,255,69,0, 72,255,71,69, 67,255,69,67, 64,255,255,0
+};
+static const uint8_t JB9_H[64] = {
+  64,255,255,65, 64,255,60,255, 255,255,0,0, 64,255,255,65,
+  64,255,60,255, 255,255,0,0, 71,255,255,0, 71,255,67,255,
+  255,255,0,0, 67,255,255,0, 67,255,64,255, 255,255,0,0,
+  65,255,65,0, 69,255,67,65, 64,255,65,64, 60,255,255,0
+};
+static const uint8_t JB9_B[64] = {
+  48,0,0,52, 55,0,48,0, 0,0,0,0, 48,0,0,52,
+  55,0,48,0, 0,0,0,0, 55,0,0,0, 50,0,55,0,
+  0,0,0,0, 48,0,0,0, 52,0,48,0, 0,0,0,0,
+  53,0,57,0, 53,0,53,0, 48,0,52,0, 48,0,0,0
+};
+static const uint8_t JB9_D[64] = {
+  3,0,0,0, 0,0,3,0, 0,0,0,0, 3,0,0,0,
+  0,0,3,0, 0,0,0,0, 3,0,0,0, 0,0,3,0,
+  0,0,0,0, 3,0,0,0, 0,0,3,0, 0,0,0,0,
+  3,0,0,0, 3,0,0,0, 3,0,0,0, 3,0,0,0
+};
+
+// 10. Deck the Halls 8-Bit (Do Maggiore allegro fa-la-la-la-la, 64 step!)
+static const uint8_t JB10_L[64] = {
+  79,255,0,77, 76,0,74,0, 72,0,74,0, 76,0,72,0,
+  74,76,77,74, 76,255,0,74, 72,0,71,0, 72,255,0,0,
+  79,255,0,77, 76,0,74,0, 72,0,74,0, 76,0,72,0,
+  74,76,77,74, 76,255,0,74, 72,0,71,0, 72,255,255,0
+};
+static const uint8_t JB10_H[64] = {
+  76,255,0,74, 72,0,71,0, 67,0,71,0, 72,0,67,0,
+  71,72,74,71, 72,255,0,71, 67,0,67,0, 67,255,0,0,
+  76,255,0,74, 72,0,71,0, 67,0,71,0, 72,0,67,0,
+  71,72,74,71, 72,255,0,71, 67,0,67,0, 67,255,255,0
+};
+static const uint8_t JB10_B[64] = {
+  48,0,0,0, 52,0,55,0, 48,0,55,0, 48,0,52,0,
+  55,0,50,0, 48,0,55,0, 48,0,55,0, 48,0,55,0,
+  48,0,0,0, 52,0,55,0, 48,0,55,0, 48,0,52,0,
+  55,0,50,0, 48,0,55,0, 48,0,55,0, 48,0,55,0
+};
+static const uint8_t JB10_D[64] = {
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,3,2,3, 1,0,3,0, 2,0,3,0, 1,2,3,0,
+  1,0,3,0, 2,0,3,0, 1,0,3,0, 2,0,3,0,
+  1,3,2,3, 1,0,3,0, 2,0,3,0, 1,2,1,0
+};
+
+#define JUKEBOX_COUNT 11
 static const JukeboxTrack jukeboxTracks[JUKEBOX_COUNT] = {
   {"MARCIA IMPERIALE", 204, 64, 2, JB0_L, JB0_H, JB0_B, JB0_D},
   {"POPCORN 8-BIT",    284, 64, 3, JB1_L, JB1_H, JB1_B, JB1_D},
@@ -1069,8 +1245,11 @@ static const JukeboxTrack jukeboxTracks[JUKEBOX_COUNT] = {
   {"INDIANA JONES",    248, 64, 2, JB3_L, JB3_H, JB3_B, JB3_D},
   {"SUPER MARIO 8B",   196, 64, 2, JB4_L, JB4_H, JB4_B, JB4_D},
   {"TETRIS 8-BIT",     152, 64, 2, JB5_L, JB5_H, JB5_B, JB5_D},
-  {"JINGLE BELLS 8B",  236, 64, 2, JB6_L, JB6_H, JB6_B, JB6_D},
-  {"TANTI AUGURI 8B",  176, 64, 2, JB7_L, JB7_H, JB7_B, JB7_D}
+  {"JINGLE BELLS 8B",  236, 64, 3, JB6_L, JB6_H, JB6_B, JB6_D},
+  {"TANTI AUGURI 8B",  176, 64, 2, JB7_L, JB7_H, JB7_B, JB7_D},
+  {"WE WISH YOU XMAS", 216, 64, 3, JB8_L, JB8_H, JB8_B, JB8_D},
+  {"ASTRO DEL CIEL",   138, 64, 2, JB9_L, JB9_H, JB9_B, JB9_D},
+  {"DECK THE HALLS",   232, 64, 3, JB10_L, JB10_H, JB10_B, JB10_D}
 };
 
 volatile int8_t jukeboxPendingId = -1;
@@ -1123,16 +1302,22 @@ static inline float audioFastNoise(uint32_t &s) {
   return ((int32_t)(s & 0xFFFF) - 32768) * (1.0f / 32768.0f);
 }
 
+static inline bool isHolidayJingleActive() {
+  return (activeSound >= SND_XMAS_JINGLE && activeSound <= SND_HOL_HALLOWEEN);
+}
+
 void triggerSound(enum SoundEffect snd, uint16_t durationMs) {
   if (!audioReady || savedVolume <= 0) return;
   unsigned long now = millis();
   bool isInteractive = (now - lastInteractionTime <= 4500UL) || alarmRinging ||
                        (snd == SND_NOTIFY_PING || snd == SND_NOTIFY_RING ||
                         snd == SND_POMODORO_DONE || snd == SND_BONK ||
-                        snd == SND_HOURLY_CHIME || snd == SND_SYNTH_NOTE);
+                        snd == SND_HOURLY_CHIME || snd == SND_SYNTH_NOTE ||
+                        snd == SND_LEVEL_UP ||
+                        (snd >= SND_XMAS_JINGLE && snd <= SND_HOL_HALLOWEEN));
 
-  // Non interrompere Jukebox o Theremin con suoni autonomi di sottofondo
-  if (!isInteractive && (jukeboxPlaying || thereminActive)) {
+  // Non interrompere Jukebox, Theremin o Jingle Festività con suoni autonomi di sottofondo
+  if (!isInteractive && (jukeboxPlaying || thereminActive || isHolidayJingleActive())) {
     return;
   }
   if (thereminActive && snd != SND_SYNTH_NOTE) {
@@ -1197,6 +1382,10 @@ void startJukeboxSong(int8_t trackId) {
 
   unsigned long now = millis();
   lastInteractionTime = now;
+  lastGagTime = now;
+  storyLen = 0;
+  storyIdx = 0;
+  storyStepVoicePending = false;
   if (oledIsOff) setOledPower(true);
   const JukeboxTrack &tr = jukeboxTracks[trackId];
   unsigned long stepMs = 30000UL / max<uint16_t>(60, tr.bpm);
@@ -1217,6 +1406,10 @@ void startJukeboxSong(int8_t trackId) {
 void enterThereminMode() {
   unsigned long now = millis();
   lastInteractionTime = now;
+  lastGagTime = now;
+  storyLen = 0;
+  storyIdx = 0;
+  storyStepVoicePending = false;
   if (oledIsOff) setOledPower(true);
   portENTER_CRITICAL(&audioStudioMux);
   jukeboxPlaying = false;
@@ -1522,7 +1715,7 @@ void audioTask(void *pvParameters) {
       lpAlphaQ8 = 136; echoMixQ8 = 54; echoFbQ8 = 70;
     } else if (curMode == AMODE_THEREMIN) {
       lpAlphaQ8 = 60 + (int32_t)(thereminBright * 145.0f); echoMixQ8 = 66; echoFbQ8 = 84;
-    } else if (curSound == SND_HOURLY_CHIME || curSound == SND_MAC_CHIME || curSound == SND_SYNTH_NOTE || curSound == SND_BTTF || curSound == SND_STRANGER) {
+    } else if (curSound == SND_HOURLY_CHIME || curSound == SND_MAC_CHIME || curSound == SND_SYNTH_NOTE || curSound == SND_BTTF || curSound == SND_STRANGER || curSound == SND_LEVEL_UP || (curSound >= SND_XMAS_JINGLE && curSound <= SND_HOL_HALLOWEEN)) {
       lpAlphaQ8 = 152; echoMixQ8 = 64; echoFbQ8 = 82;
     } else if (curSound == SND_KNOCK || curSound == SND_GLASS_CRACK || curSound == SND_WHIP || curSound == SND_SNEEZE) {
       lpAlphaQ8 = 230; echoMixQ8 = 12; echoFbQ8 = 22;
@@ -2262,6 +2455,244 @@ void audioTask(void *pvParameters) {
           sample = (fastSinTurns(phase1 + fm * 0.12f) * 0.54f + fastSinTurns(phase2) * 0.22f + fastSinTurns(phase3) * 0.08f) * atk * dec;
           break;
         }
+        case SND_XMAS_JINGLE:
+        case SND_XMAS_BELLS:
+        case SND_XMAS_DECK:
+        case SND_HOL_NEWYEAR:
+        case SND_HOL_BEFANA:
+        case SND_HOL_BDAY:
+        case SND_HOL_VALENTINE:
+        case SND_HOL_CARNIVAL:
+        case SND_HOL_EASTER:
+        case SND_HOL_SUMMER:
+        case SND_HOL_HALLOWEEN: {
+          // Motore unificato Jingle Festività (~5,3–6,4 s) con sustain reale (-1.0f = tieni nota, 0.0f = pausa) e timbri dedicati!
+          static const float jbNotes[32] = {
+            // Natale 1: Jingle Bells completo
+            659.25f, 659.25f, 659.25f, -1.0f,   659.25f, 659.25f, 659.25f, -1.0f,
+            659.25f, 783.99f, 523.25f, 587.33f, 659.25f, -1.0f,   -1.0f,   0.0f,
+            698.46f, 698.46f, 698.46f, 698.46f, 698.46f, 659.25f, 659.25f, 659.25f,
+            783.99f, 783.99f, 698.46f, 587.33f, 523.25f, -1.0f,   -1.0f,   0.0f
+          };
+          static const float wwNotes[48] = {
+            // Natale 2: We Wish You a Merry Christmas (3/4 completo)
+            392.00f, -1.0f,
+            523.25f, -1.0f, 523.25f, 587.33f, 523.25f, 493.88f,
+            440.00f, -1.0f, 440.00f, -1.0f,   440.00f, -1.0f,
+            587.33f, -1.0f, 587.33f, 659.25f, 587.33f, 523.25f,
+            493.88f, -1.0f, 392.00f, -1.0f,   392.00f, -1.0f,
+            659.25f, -1.0f, 659.25f, 698.46f, 659.25f, 587.33f,
+            523.25f, -1.0f, 440.00f, -1.0f,   392.00f, 392.00f,
+            440.00f, -1.0f, 587.33f, -1.0f,   493.88f, -1.0f,
+            523.25f, -1.0f, -1.0f,   -1.0f
+          };
+          static const float dhNotes[32] = {
+            // Natale 3: Deck the Halls completo
+            783.99f, -1.0f, -1.0f,   698.46f, 659.25f, -1.0f,   587.33f, -1.0f,
+            523.25f, -1.0f, 587.33f, -1.0f,   659.25f, -1.0f,   523.25f, -1.0f,
+            587.33f, 659.25f, 698.46f, 587.33f, 659.25f, -1.0f, -1.0f,   587.33f,
+            523.25f, -1.0f, 493.88f, -1.0f,   523.25f, -1.0f,   -1.0f,   0.0f
+          };
+          static const float nyNotes[40] = {
+            // Capodanno: Auld Lang Syne (Valzer delle Candele) in Do Maggiore
+            392.00f, -1.0f, 523.25f, -1.0f, -1.0f, 523.25f, 523.25f, -1.0f,
+            659.25f, -1.0f, 587.33f, -1.0f, -1.0f, 523.25f, 587.33f, -1.0f,
+            659.25f, -1.0f, 523.25f, -1.0f, -1.0f, 523.25f, 659.25f, -1.0f,
+            783.99f, -1.0f, 880.00f, -1.0f, -1.0f, -1.0f,   -1.0f,   -1.0f,
+            783.99f, -1.0f, 659.25f, -1.0f, 587.33f, -1.0f, 523.25f, -1.0f
+          };
+          static const float bfNotes[40] = {
+            // Befana: Marcetta folk fiabesca ("La Befana vien di notte...")
+            659.25f, 659.25f, 880.00f, -1.0f,   783.99f, 698.46f, 659.25f, -1.0f,
+            587.33f, 659.25f, 698.46f, 587.33f, 659.25f, -1.0f,   523.25f, -1.0f,
+            659.25f, 659.25f, 880.00f, -1.0f,   987.77f, 880.00f, 783.99f, -1.0f,
+            698.46f, 659.25f, 587.33f, 493.88f, 523.25f, -1.0f,   659.25f, -1.0f,
+            783.99f, 698.46f, 659.25f, 587.33f, 523.25f, -1.0f,   -1.0f,   0.0f
+          };
+          static const float bdNotes[48] = {
+            // Compleanno Mac 1984: Tanti Auguri a Te completo (tutti e 4 i versi!)
+            392.00f, 392.00f, 440.00f, -1.0f, 392.00f, -1.0f, 523.25f, -1.0f, 493.88f, -1.0f, -1.0f, 0.0f,
+            392.00f, 392.00f, 440.00f, -1.0f, 392.00f, -1.0f, 587.33f, -1.0f, 523.25f, -1.0f, -1.0f, 0.0f,
+            392.00f, 392.00f, 783.99f, -1.0f, 659.25f, -1.0f, 523.25f, -1.0f, 493.88f, -1.0f, 440.00f, -1.0f,
+            698.46f, 698.46f, 659.25f, -1.0f, 523.25f, -1.0f, 587.33f, -1.0f, 523.25f, -1.0f, -1.0f, 0.0f
+          };
+          static const float vlNotes[36] = {
+            // San Valentino: Valzer romantico carillon dolce (3/4)
+            659.25f, -1.0f, 783.99f, 1046.50f, -1.0f, 987.77f, 880.00f, -1.0f, 783.99f, 659.25f, -1.0f, -1.0f,
+            698.46f, -1.0f, 880.00f, 783.99f,  -1.0f, 698.46f, 659.25f, -1.0f, 587.33f, 523.25f, -1.0f, -1.0f,
+            587.33f, -1.0f, 698.46f, 880.00f,  -1.0f, 783.99f, 698.46f, -1.0f, 659.25f, 587.33f, 659.25f, 523.25f
+          };
+          static const float cvNotes[40] = {
+            // Carnevale: Marcia allegra del Circo & Tarantella!
+            523.25f, 493.88f, 466.16f, 440.00f, 415.30f, 392.00f, 369.99f, 349.23f,
+            329.63f, 349.23f, 392.00f, 440.00f, 493.88f, 523.25f, 587.33f, -1.0f,
+            659.25f, 783.99f, 659.25f, 523.25f, 587.33f, 698.46f, 587.33f, 493.88f,
+            523.25f, 659.25f, 783.99f, 880.00f, 783.99f, 698.46f, 659.25f, 587.33f,
+            523.25f, 659.25f, 783.99f, 1046.50f, 1046.50f, -1.0f, -1.0f,   0.0f
+          };
+          static const float eaNotes[40] = {
+            // Pasqua: Campane di Primavera / Inno alla Gioia festoso!
+            659.25f, -1.0f, 659.25f, -1.0f, 698.46f, -1.0f, 783.99f, -1.0f,
+            783.99f, -1.0f, 698.46f, -1.0f, 659.25f, -1.0f, 587.33f, -1.0f,
+            523.25f, -1.0f, 523.25f, -1.0f, 587.33f, -1.0f, 659.25f, -1.0f,
+            659.25f, -1.0f, -1.0f,   587.33f, 587.33f, -1.0f, -1.0f, 0.0f,
+            659.25f, 698.46f, 783.99f, 659.25f, 587.33f, 659.25f, 523.25f, -1.0f
+          };
+          static const float smNotes[36] = {
+            // Ferragosto / Estate: Calypso & Marimba soleggiata!
+            783.99f, 659.25f, 523.25f, -1.0f, 659.25f, 783.99f, 880.00f, -1.0f,
+            783.99f, 659.25f, 587.33f, 659.25f, 523.25f, -1.0f, 0.0f,    0.0f,
+            880.00f, 783.99f, 659.25f, -1.0f, 698.46f, 659.25f, 587.33f, -1.0f,
+            659.25f, 783.99f, 1046.50f, 880.00f, 783.99f, -1.0f, 659.25f, -1.0f,
+            783.99f, 880.00f, 1046.50f, -1.0f
+          };
+          static const float hwNotes[40] = {
+            // Halloween: Toccata in Re minore (Bach) + cadenza organo gotico!
+            880.00f, 783.99f, 880.00f, -1.0f, -1.0f, -1.0f, 783.99f, 698.46f,
+            659.25f, 587.33f, 554.37f, -1.0f, 587.33f, -1.0f, -1.0f, -1.0f,
+            440.00f, 392.00f, 440.00f, -1.0f, 329.63f, 349.23f, 277.18f, 293.66f,
+            293.66f, -1.0f,   0.0f,    0.0f,  587.33f, 698.46f, 880.00f, 932.33f,
+            880.00f, 698.46f, 659.25f, 554.37f, 587.33f, -1.0f, -1.0f,   -1.0f
+          };
+
+          static float xmasCurFreq = 0.0f;
+          static int xmasLastIdx = -1;
+          static float xmasNoteAge = 0.0f;
+          static float xmasEnv = 0.0f;
+          if (soundSampleIndex == 0) {
+            xmasCurFreq = 0.0f;
+            xmasLastIdx = -1;
+            xmasNoteAge = 0.0f;
+            xmasEnv = 0.0f;
+          }
+          const float *mel = jbNotes;
+          int melLen = 32;
+          if (curSound == SND_XMAS_BELLS)        { mel = wwNotes; melLen = 48; }
+          else if (curSound == SND_XMAS_DECK)    { mel = dhNotes; melLen = 32; }
+          else if (curSound == SND_HOL_NEWYEAR)  { mel = nyNotes; melLen = 40; }
+          else if (curSound == SND_HOL_BEFANA)   { mel = bfNotes; melLen = 40; }
+          else if (curSound == SND_HOL_BDAY)     { mel = bdNotes; melLen = 48; }
+          else if (curSound == SND_HOL_VALENTINE){ mel = vlNotes; melLen = 36; }
+          else if (curSound == SND_HOL_CARNIVAL) { mel = cvNotes; melLen = 40; }
+          else if (curSound == SND_HOL_EASTER)   { mel = eaNotes; melLen = 40; }
+          else if (curSound == SND_HOL_SUMMER)   { mel = smNotes; melLen = 36; }
+          else if (curSound == SND_HOL_HALLOWEEN){ mel = hwNotes; melLen = 40; }
+
+          float pos = progress * (float)melLen;
+          int idx = (int)pos;
+          if (idx >= melLen) idx = melLen - 1;
+          float inN = pos - (float)idx;
+          if (idx != xmasLastIdx) {
+            xmasLastIdx = idx;
+            float nf = mel[idx];
+            if (nf > 10.0f) {
+              xmasCurFreq = nf;
+              xmasNoteAge = 0.0f;
+              xmasEnv = 1.0f;
+            } else if (nf == 0.0f) {
+              xmasCurFreq = 0.0f;
+              xmasEnv = 0.0f;
+            }
+          }
+          xmasNoteAge += INV_SR;
+          if (xmasCurFreq > 10.0f) {
+            if (curSound == SND_HOL_HALLOWEEN) {
+              // Timbro Organo Gotico da cattedrale con leggero vibrato spettrale!
+              float vib = 1.0f + fastSinTurns(t * 5.2f) * 0.008f;
+              float f = xmasCurFreq * vib;
+              phase1 += f * INV_SR;
+              phase2 += (f * 2.0f) * INV_SR;
+              phase3 += (f * 3.0f) * INV_SR;
+              phase4 += (f * 0.5f) * INV_SR;
+              xmasEnv *= 0.99990f; // Sustain lungo da canne d'organo
+              float atk = (xmasNoteAge < 0.015f) ? (xmasNoteAge * 66.6f) : 1.0f;
+              sample = (fastSinTurns(phase1) * 0.36f + fastSinTurns(phase2) * 0.20f +
+                        fastSinTurns(phase3) * 0.16f + fastSinTurns(phase4) * 0.22f) * (atk * xmasEnv);
+            } else if (curSound == SND_HOL_VALENTINE) {
+              // Carillon romantico morbido / flauto caldo
+              phase1 += xmasCurFreq * INV_SR;
+              phase2 += (xmasCurFreq * 2.0f) * INV_SR;
+              xmasEnv *= 0.99982f;
+              float atk = (xmasNoteAge < 0.018f) ? (xmasNoteAge * 55.5f) : 1.0f;
+              sample = (fastSinTurns(phase1) * 0.56f + fastSinTurns(phase2) * 0.18f) * (atk * xmasEnv);
+            } else if (curSound == SND_HOL_CARNIVAL || curSound == SND_HOL_SUMMER) {
+              // Marimba / Xilofono brillante e saltellante
+              phase1 += xmasCurFreq * INV_SR;
+              phase2 += (xmasCurFreq * 4.0f) * INV_SR;
+              xmasEnv *= 0.99968f;
+              float atk = (xmasNoteAge < 0.004f) ? (xmasNoteAge * 250.0f) : 1.0f;
+              sample = (fastSinTurns(phase1) * 0.58f + fastSinTurns(phase2) * 0.18f) * (atk * xmasEnv);
+            } else {
+              // Carillon cristallino / Glockenspiel festoso (Natale, Capodanno, Befana, Pasqua, Compleanno)
+              phase1 += xmasCurFreq * INV_SR;
+              phase2 += (xmasCurFreq * 2.0f) * INV_SR;
+              phase3 += (xmasCurFreq * 3.0f) * INV_SR;
+              xmasEnv *= 0.9997875f;
+              float atk = (xmasNoteAge < 0.008f) ? (xmasNoteAge * 125.0f) : 1.0f;
+              sample = (fastSinTurns(phase1) * 0.46f + fastSinTurns(phase2) * 0.24f + fastSinTurns(phase3) * 0.10f) * (atk * xmasEnv);
+            }
+          }
+          // Campanellini da slitta / festa sugli accenti (non su Halloween né San Valentino!)
+          if (curSound != SND_HOL_HALLOWEEN && curSound != SND_HOL_VALENTINE) {
+            int bellDiv = (curSound == SND_XMAS_BELLS) ? 6 : 4;
+            if ((idx % bellDiv == 0) && inN < 0.26f) {
+              float bellNoise = audioFastNoise(rngState);
+              phase4 += 3150.0f * INV_SR;
+              sample += (fastSinTurns(phase4) * 0.06f + bellNoise * 0.035f) * (1.0f - inN * 3.8f);
+            }
+          }
+          break;
+        }
+        case SND_LEVEL_UP: {
+          // Fanfara 8-bit RPG / Arcade Level-Up ascendente con accordo finale scintillante (~2.5s)
+          static const float lvNotes[16] = {
+            523.25f, 659.25f, 783.99f, 1046.50f,  -1.0f,   0.0f, 783.99f,  880.00f,
+            987.77f, 1046.50f, 1318.51f, 1567.98f, 1046.50f, -1.0f, -1.0f, -1.0f
+          };
+          static float lvFreq = 0.0f;
+          static int lvLastIdx = -1;
+          static float lvAge = 0.0f;
+          static float lvEnv = 0.0f;
+          if (soundSampleIndex == 0) {
+            lvFreq = 0.0f; lvLastIdx = -1; lvAge = 0.0f; lvEnv = 0.0f;
+          }
+          float pos = progress * 16.0f;
+          int idx = (int)pos;
+          if (idx > 15) idx = 15;
+          if (idx != lvLastIdx) {
+            lvLastIdx = idx;
+            float nf = lvNotes[idx];
+            if (nf > 10.0f) {
+              lvFreq = nf;
+              lvAge = 0.0f;
+              lvEnv = 1.0f;
+            } else if (nf == 0.0f) {
+              lvFreq = 0.0f;
+              lvEnv = 0.0f;
+            }
+          }
+          lvAge += INV_SR;
+          if (lvFreq > 10.0f) {
+            float vib = (idx >= 12) ? (1.0f + fastSinTurns(t * 7.5f) * 0.007f) : 1.0f;
+            float f = lvFreq * vib;
+            phase1 += f * INV_SR;
+            phase2 += (f * 2.0f) * INV_SR;
+            float atk = (lvAge < 0.006f) ? (lvAge * 166.6f) : 1.0f;
+            lvEnv *= (idx >= 12) ? 0.99988f : 0.99974f;
+            float lead = fastSinTurns(phase1) * 0.48f + fastSinTurns(phase2) * 0.24f;
+            if (idx >= 12) {
+              // Accordo trionfale finale (DO6 + MI6 + SOL5) con brillio 8-bit!
+              phase3 += (1318.51f * vib) * INV_SR;
+              phase4 += (783.99f * vib) * INV_SR;
+              lead += fastSinTurns(phase3) * 0.22f + fastSinTurns(phase4) * 0.20f;
+            } else {
+              phase3 += (f * 0.5f) * INV_SR;
+              lead += fastSinTurns(phase3) * 0.16f;
+            }
+            sample = lead * (atk * lvEnv);
+          }
+          break;
+        }
         default: break;
       }
       if (sample > 1.2f) sample = 1.2f;
@@ -2422,6 +2853,100 @@ void configModeCallback(WiFiManager *myWiFiManager) {
   flushOledDisplay();
 }
 
+static int mapWmoToOwmCode(int wmo) {
+  if (wmo == 0) return 800;                                      // Sereno
+  if (wmo == 1 || wmo == 2) return 801;                          // Poco nuvoloso
+  if (wmo == 3) return 804;                                      // Nuvoloso
+  if (wmo == 45 || wmo == 48) return 741;                        // Nebbia
+  if (wmo >= 51 && wmo <= 57) return 300;                        // Pioggerella
+  if ((wmo >= 61 && wmo <= 67) || (wmo >= 80 && wmo <= 82)) return 500; // Pioggia
+  if ((wmo >= 71 && wmo <= 77) || wmo == 85 || wmo == 86) return 600;   // Neve
+  if (wmo >= 95 && wmo <= 99) return 200;                        // Temporale
+  return 800;
+}
+
+static bool fetchOpenMeteo(struct WeatherSnapshot &out) {
+  String rawCity = String(savedCity);
+  rawCity.trim();
+  if (rawCity.length() == 0) rawCity = "Roma";
+
+  // 1. Risolve la città in (lat, lon) via Geocoding gratuito Open-Meteo (cache in RAM finché la città non cambia!)
+  if (!geoCacheValid || !geoCacheCity.equalsIgnoreCase(rawCity)) {
+    String cityOnly = rawCity;
+    String countryCode = "";
+    int comma = rawCity.indexOf(',');
+    if (comma > 0) {
+      cityOnly = rawCity.substring(0, comma);
+      cityOnly.trim();
+      countryCode = rawCity.substring(comma + 1);
+      countryCode.trim();
+      countryCode.toUpperCase();
+    }
+    String geoUrl = "http://geocoding-api.open-meteo.com/v1/search?name=" +
+                    urlEncode(cityOnly) + "&count=1&language=it&format=json";
+    if (countryCode.length() == 2) {
+      geoUrl += "&countryCode=" + countryCode;
+    }
+
+    HTTPClient httpGeo;
+    httpGeo.begin(geoUrl);
+    httpGeo.setTimeout(3500);
+    int gCode = httpGeo.GET();
+    bool gotCoords = false;
+    if (gCode == HTTP_CODE_OK) {
+      String gPayload = httpGeo.getString();
+      JsonDocument gDoc;
+      if (!deserializeJson(gDoc, gPayload) && gDoc["results"].size() > 0) {
+        geoCacheLat = gDoc["results"][0]["latitude"].as<float>();
+        geoCacheLon = gDoc["results"][0]["longitude"].as<float>();
+        geoCacheCity = rawCity;
+        geoCacheValid = true;
+        gotCoords = true;
+      }
+    }
+    httpGeo.end();
+    if (!gotCoords) {
+      strncpy(out.desc, "CITTA NON TROVATA", sizeof(out.desc) - 1);
+      out.desc[sizeof(out.desc) - 1] = '\0';
+      return false;
+    }
+  }
+
+  // 2. Scarica meteo attuale + alba/tramonto (unixtime) da Open-Meteo (0 API Key, gratuito!)
+  char mUrl[240];
+  snprintf(mUrl, sizeof(mUrl),
+           "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+           "&current=temperature_2m,relative_humidity_2m,weather_code"
+           "&daily=sunrise,sunset&timeformat=unixtime&forecast_days=1",
+           geoCacheLat, geoCacheLon);
+
+  HTTPClient httpM;
+  httpM.begin(mUrl);
+  httpM.setTimeout(3500);
+  int mCode = httpM.GET();
+  bool ok = false;
+  if (mCode == HTTP_CODE_OK) {
+    String mPayload = httpM.getString();
+    JsonDocument mDoc;
+    if (!deserializeJson(mDoc, mPayload) && !mDoc["current"]["temperature_2m"].isNull()) {
+      int wmo = mDoc["current"]["weather_code"].as<int>();
+      out.code = mapWmoToOwmCode(wmo);
+      String d = getWeatherDescIT(out.code);
+      strncpy(out.desc, d.c_str(), sizeof(out.desc) - 1);
+      out.desc[sizeof(out.desc) - 1] = '\0';
+      out.temp = mDoc["current"]["temperature_2m"].as<float>();
+      out.hum  = mDoc["current"]["relative_humidity_2m"].as<int>();
+      if (mDoc["daily"]["sunrise"].size() > 0) out.sunrise = mDoc["daily"]["sunrise"][0].as<long>();
+      if (mDoc["daily"]["sunset"].size() > 0)  out.sunset  = mDoc["daily"]["sunset"][0].as<long>();
+      out.source = 2; // Open-Meteo (Gratis)
+      out.valid = true;
+      ok = true;
+    }
+  }
+  httpM.end();
+  return ok;
+}
+
 void fetchWeatherSync(struct WeatherSnapshot &out) {
   out.valid = weatherValid;
   out.code = weatherCode;
@@ -2429,45 +2954,50 @@ void fetchWeatherSync(struct WeatherSnapshot &out) {
   out.hum = weatherHum;
   out.sunrise = sunriseTime;
   out.sunset = sunsetTime;
+  out.source = weatherSource;
   strncpy(out.desc, weatherDesc.c_str(), sizeof(out.desc) - 1);
   out.desc[sizeof(out.desc) - 1] = '\0';
 
-  if (WiFi.status() != WL_CONNECTED || savedApiKey.length() == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
 
-  HTTPClient http;
-  String cityQuery = String(savedCity);
-  if (cityQuery.equalsIgnoreCase("Roma")) cityQuery = "Rome";
-  if (cityQuery.indexOf(',') == -1) cityQuery += ",IT";
+  // Se l'utente ha inserito una OpenWeatherMap API Key -> usa OpenWeatherMap (con fallback automatico su Open-Meteo!)
+  if (savedApiKey.length() > 0) {
+    HTTPClient http;
+    String cityQuery = String(savedCity);
+    if (cityQuery.equalsIgnoreCase("Roma")) cityQuery = "Rome";
+    if (cityQuery.indexOf(',') == -1) cityQuery += ",IT";
 
-  String url = "http://api.openweathermap.org/data/2.5/weather?q=" +
-               urlEncode(cityQuery) + "&units=metric&appid=" + savedApiKey + "&lang=it";
+    String url = "http://api.openweathermap.org/data/2.5/weather?q=" +
+                 urlEncode(cityQuery) + "&units=metric&appid=" + savedApiKey + "&lang=it";
 
-  http.begin(url);
-  http.setTimeout(3000);
-  int httpCode = http.GET();
+    http.begin(url);
+    http.setTimeout(3000);
+    int httpCode = http.GET();
 
-  if (httpCode == HTTP_CODE_OK) {
-    String payload = http.getString();
-    JsonDocument doc;
-    if (!deserializeJson(doc, payload)) {
-      out.code = doc["weather"][0]["id"].as<int>();
-      String d = getWeatherDescIT(out.code);
-      strncpy(out.desc, d.c_str(), sizeof(out.desc) - 1);
-      out.desc[sizeof(out.desc) - 1] = '\0';
-      out.temp = doc["main"]["temp"].as<float>();
-      out.hum  = doc["main"]["humidity"].as<int>();
-      out.sunrise = doc["sys"]["sunrise"].as<long>();
-      out.sunset  = doc["sys"]["sunset"].as<long>();
-      out.valid = true;
+    if (httpCode == HTTP_CODE_OK) {
+      String payload = http.getString();
+      JsonDocument doc;
+      if (!deserializeJson(doc, payload)) {
+        out.code = doc["weather"][0]["id"].as<int>();
+        String d = getWeatherDescIT(out.code);
+        strncpy(out.desc, d.c_str(), sizeof(out.desc) - 1);
+        out.desc[sizeof(out.desc) - 1] = '\0';
+        out.temp = doc["main"]["temp"].as<float>();
+        out.hum  = doc["main"]["humidity"].as<int>();
+        out.sunrise = doc["sys"]["sunrise"].as<long>();
+        out.sunset  = doc["sys"]["sunset"].as<long>();
+        out.source = 1; // OpenWeatherMap
+        out.valid = true;
+        http.end();
+        return;
+      }
     }
-  } else if (httpCode == 401) {
-    strncpy(out.desc, "API KEY ERRATA", sizeof(out.desc) - 1);
-    out.desc[sizeof(out.desc) - 1] = '\0';
-  } else if (httpCode == 404) {
-    strncpy(out.desc, "CITTA NON TROVATA", sizeof(out.desc) - 1);
-    out.desc[sizeof(out.desc) - 1] = '\0';
+    http.end();
+    // Fallback automatico gratuito su Open-Meteo se OpenWeatherMap non risponde o la chiave non è valida!
   }
-  http.end();
+
+  // Sorgente gratuita predefinita: Open-Meteo (zero API Key!)
+  fetchOpenMeteo(out);
 }
 
 void weatherFetchTask(void *pvParameters) {
@@ -2480,7 +3010,7 @@ void weatherFetchTask(void *pvParameters) {
 }
 
 void startAsyncWeatherFetch() {
-  if (weatherFetchInProgress || WiFi.status() != WL_CONNECTED || savedApiKey.length() == 0) return;
+  if (weatherFetchInProgress || WiFi.status() != WL_CONNECTED) return;
   weatherFetchInProgress = true;
   if (xTaskCreate(weatherFetchTask, "weatherTask", 6144, NULL, 1, NULL) != pdPASS) {
     weatherFetchInProgress = false;
@@ -2490,13 +3020,14 @@ void startAsyncWeatherFetch() {
 void applyPendingWeatherIfReady() {
   if (!hasPendingWeather) return;
   hasPendingWeather = false;
-  weatherValid = pendingWeather.valid;
-  weatherCode  = pendingWeather.code;
-  weatherTemp  = pendingWeather.temp;
-  weatherHum   = pendingWeather.hum;
-  sunriseTime  = pendingWeather.sunrise;
-  sunsetTime   = pendingWeather.sunset;
-  weatherDesc  = String(pendingWeather.desc);
+  weatherValid  = pendingWeather.valid;
+  weatherCode   = pendingWeather.code;
+  weatherTemp   = pendingWeather.temp;
+  weatherHum    = pendingWeather.hum;
+  sunriseTime   = pendingWeather.sunrise;
+  sunsetTime    = pendingWeather.sunset;
+  weatherSource = pendingWeather.source;
+  weatherDesc   = String(pendingWeather.desc);
 }
 
 // Lettura ora locale istantanea e non bloccante (nessun delay se NTP non sincronizzato)
@@ -2721,7 +3252,7 @@ bool initApds9960() {
   apdsConnected = true;
   apdsThereminMode = false;
   Wire.setClock(400000);    // 400 kHz Fast-Mode I2C (ufficiale APDS-9960 & SH1106 -> 60 FPS fluidissimi!)
-  Serial.printf("OK: APDS-9960 Pro rilevato su 0x39 (ID=0x%02X) — Gesture 83Hz / Air-Theremin / 5-RGB / Cucu attivi!\n", id);
+  Serial.printf("OK: APDS-9960 Pro rilevato su 0x39 (ID=0x%02X) — Gesture DX/SX / Air-Theremin / 5-RGB / Buio->Sonno attivi!\n", id);
   return true;
 }
 
@@ -2780,23 +3311,47 @@ void resetApdsColors() {
 
 void learnApdsColor(int slot) {
   if (!apdsConnected || slot < 0 || slot >= 6) return;
-  static const char* const SLOT_NAMES[6] = {"IMP.ROSSO", "IMP.VERDE", "IMP.BLU", "IMP.GIALLO", "IMP.VIOLA", "IMP.MANO"};
-  // Spegne LED IR (0x03 = solo AEN | PON), porta AGAIN a 16x (0x0A) per 4x più segnale, scarta 1 ciclo sporco da IR e fa 3 letture pure!
+  static const char* const SLOT_NAMES[6]  = {"IMP.ROSSO", "IMP.VERDE", "IMP.BLU", "IMP.GIALLO", "IMP.VIOLA", "IMP.MANO"};
+  static const char* const SLOT_TITLES[6] = {"ROSSO", "VERDE", "BLU", "GIALLO", "VIOLA", "MANO"};
+
+  if (oledIsOff) setOledPower(true);
+  display.invertDisplay(false);
+
+  // 1. Mostra subito su OLED il countdown da 1,2s così hai il tempo di tenere ben ferma la card davanti al floppy!
+  for (int step = 0; step < 12; step++) {
+    display.clearDisplay();
+    drawMacWindowFrame("IMPARA COLORE");
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(10, 18);
+    display.print("MOSTRA: ");
+    display.print(SLOT_TITLES[slot]);
+    display.setCursor(10, 31);
+    display.print("TIENI FERMO 2-4 CM");
+    display.drawRect(10, 45, 108, 10, SSD1306_WHITE);
+    int fillW = ((step + 1) * 104) / 12;
+    display.fillRect(12, 47, fillW, 6, SSD1306_WHITE);
+    flushOledDisplay();
+    delay(100);
+  }
+
+  // 2. Spegne LED IR (0x03 = solo AEN | PON), porta AGAIN a 16x (0x0A), scarta 1 ciclo sporco da IR e fa 4 letture pure!
   apdsWriteReg(0x80, 0x03);
-  apdsWriteReg(0x8F, 0x0A); // LDRIVE=100mA, PGAIN=4x, AGAIN=16x (4x risoluzione cromatica!)
+  apdsWriteReg(0x8F, 0x0A); // LDRIVE=100mA, PGAIN=4x, AGAIN=16x
   apdsWriteReg(0xAB, 0x04);
-  delay(135); // Scarta il 1° ciclo ALS che poteva avere ancora luce IR residua
-  uint32_t sumR = 0, sumG = 0, sumB = 0;
+  delay(145); // Scarta il 1° ciclo ALS che poteva avere ancora luce IR residua
+  uint32_t sumC = 0, sumR = 0, sumG = 0, sumB = 0;
   int valid = 0;
-  for (int s = 0; s < 3; s++) {
+  for (int s = 0; s < 4; s++) {
     delay(115);
     uint8_t rgb[8];
     if (apdsReadBlock(0x94, rgb, 8) == 8) {
+      uint16_t cc = (uint16_t)rgb[0] | ((uint16_t)rgb[1] << 8);
       uint16_t rr = (uint16_t)rgb[2] | ((uint16_t)rgb[3] << 8);
       uint16_t gg = (uint16_t)rgb[4] | ((uint16_t)rgb[5] << 8);
       uint16_t bb = (uint16_t)rgb[6] | ((uint16_t)rgb[7] << 8);
-      if ((uint32_t)rr + gg + bb >= 60) {
-        sumR += rr; sumG += gg; sumB += bb;
+      if ((uint32_t)rr + gg + bb >= 20) {
+        sumC += cc; sumR += rr; sumG += gg; sumB += bb;
         valid++;
       }
     }
@@ -2804,17 +3359,31 @@ void learnApdsColor(int slot) {
   apdsWriteReg(0x8F, 0x09); // Ripristina AGAIN=4x standard
   apdsWriteReg(0xAB, 0x04);
   apdsWriteReg(0x80, 0x47); // Riattiva subito Gesture + Prox + RGB!
+  apdsResetInspectReq = true;
+  apdsGainSettleUntil = millis() + 450UL;
 
   if (valid == 0 || (sumR + sumG + sumB) == 0) {
     strncpy(apdsLastGesture, "TROPP.BUIO", sizeof(apdsLastGesture) - 1);
-    forceMoodInstant(MOOD_SURPRISED);
+    display.clearDisplay();
+    drawMacWindowFrame("IMPARA COLORE");
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(18, 24);
+    display.print("TROPPO BUIO!");
+    display.setCursor(10, 40);
+    display.print("ALLONTANA UN PO'");
+    flushOledDisplay();
     triggerSound(SND_HMM, 350);
+    delay(1400);
+    forceMoodInstant(MOOD_IDLE);
     return;
   }
+
   uint32_t tot = sumR + sumG + sumB;
   int16_t nr = (int16_t)((sumR * 1000UL) / tot);
   int16_t ng = (int16_t)((sumG * 1000UL) / tot);
   int16_t nb = (int16_t)max<int>(0, 1000 - nr - ng);
+  uint16_t avgClr = (uint16_t)(sumC / valid);
   apdsColors[slot] = {nr, ng, nb, true};
 
   uint32_t packed = (((uint32_t)nr & 0x3FF) << 20) | (((uint32_t)ng & 0x3FF) << 10) | ((uint32_t)nb & 0x3FF);
@@ -2826,37 +3395,119 @@ void learnApdsColor(int slot) {
 
   strncpy(apdsLastGesture, SLOT_NAMES[slot], sizeof(apdsLastGesture) - 1);
   apdsLastGesture[sizeof(apdsLastGesture) - 1] = '\0';
-  Serial.printf("OK: Colore [%d] %s memorizzato -> chroma=(%d, %d, %d)\n", slot, SLOT_NAMES[slot], (int)nr, (int)ng, (int)nb);
-  forceMoodInstant(MOOD_HAPPY);
+  Serial.printf("OK: Colore [%d] %s memorizzato -> chroma=(%d,%d,%d) rawAvgClr=%u\n",
+                slot, SLOT_NAMES[slot], (int)nr, (int)ng, (int)nb, (unsigned)avgClr);
+
+  // 3. Mostra conferma esplicita sull'OLED con i valori RGB appena letti!
+  display.clearDisplay();
+  drawMacWindowFrame("SALVATO!");
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(10, 18);
+  display.print(SLOT_TITLES[slot]);
+  display.print(" OK!");
+  display.setCursor(10, 32);
+  display.printf("R:%d G:%d B:%d", (int)nr, (int)ng, (int)nb);
+  display.setCursor(10, 46);
+  display.printf("LUCE: %u", (unsigned)avgClr);
+  flushOledDisplay();
   triggerSound(SND_HAPPY_TRILL, 520);
+  delay(1500);
+  forceMoodInstant(MOOD_HAPPY);
 }
 
-static int classifyApdsChroma(int16_t r, int16_t g, int16_t b, int16_t ambCr, int16_t ambCg, int16_t ambCb) {
+// Ritorna: 0..4 = Rosso/Verde/Blu/Giallo/Viola, -2 = Mano riconosciuta, -1 = Neutro/Sconosciuto
+static int classifyApdsChroma(int16_t r, int16_t g, int16_t b, int16_t ambCr, int16_t ambCg, int16_t ambCb, uint32_t totRgb) {
   auto distSq = [](int16_t r1, int16_t g1, int16_t b1, int16_t r2, int16_t g2, int16_t b2) -> long {
     long dr = r1 - r2, dg = g1 - g2, db = b1 - b2;
     return dr * dr + dg * dg + db * db;
   };
+  if (ambCr + ambCg + ambCb < 100) { ambCr = 333; ambCg = 333; ambCb = 334; }
+
   long dAmb = distSq(r, g, b, ambCr, ambCg, ambCb);
   long dHand = distSq(r, g, b, apdsColors[5].r, apdsColors[5].g, apdsColors[5].b);
-  long dNeutral = min(dAmb, dHand);
 
-  int bestIdx = -1;
+  // In ombra/poca luce (es. mano che copre il sensore) serve saturazione un po' più netta per evitare rumore cromatico
+  float minSat = (totRgb < 180UL) ? 38.0f : 26.0f;
+
+  // 1. Classificazione a CONI DI TONALITÀ (Hue 360° centrato sul bianco neutro della stanza)
+  float vx = (float)(r - ambCr);
+  float vy = (float)(g - ambCg);
+  float vz = (float)(b - ambCb);
+  float vMag = sqrtf(vx * vx + vy * vy + vz * vz);
+
+  int bestHueIdx = -1;
+  float bestCos = -2.0f;
+  int bestDistIdx = -1;
   long bestD = 9999999L;
+
   for (int i = 0; i < 5; i++) {
     long d = distSq(r, g, b, apdsColors[i].r, apdsColors[i].g, apdsColors[i].b);
     if (d < bestD) {
       bestD = d;
-      bestIdx = i;
+      bestDistIdx = i;
+    }
+    if (vMag >= minSat) {
+      float px = (float)(apdsColors[i].r - ambCr);
+      float py = (float)(apdsColors[i].g - ambCg);
+      float pz = (float)(apdsColors[i].b - ambCb);
+      float pMag = sqrtf(px * px + py * py + pz * pz);
+      if (pMag >= 14.0f) {
+        float cosSim = (vx * px + vy * py + vz * pz) / (vMag * pMag);
+        if (cosSim > bestCos) {
+          bestCos = cosSim;
+          bestHueIdx = i;
+        }
+      }
     }
   }
-  long maxAllowed = apdsColors[bestIdx].custom ? (165L * 165L) : (130L * 130L);
-  long neutRatio  = apdsColors[bestIdx].custom ? 78L : 68L;
-  Serial.printf("APDS CHROMA (%d,%d,%d) best=%d d=%.0f dNeut=%.0f\n",
-                (int)r, (int)g, (int)b, bestIdx, sqrtf((float)bestD), sqrtf((float)dNeutral));
-  // Deve essere vicino al prototipo colore E chiaramente più vicino del Neutro/Mano!
-  if (bestIdx >= 0 && bestD <= maxAllowed && bestD * 100L < dNeutral * neutRatio) {
-    return bestIdx;
+
+  // 2. Competitore di prima classe "MANO" [5] (se addestrata):
+  //    La pelle ha quasi lo stesso angolo Hue del Rosso ma saturazione molto più bassa e spesso sta in ombra!
+  bool looksLikeHand = false;
+  if (apdsColors[5].custom) {
+    // A) Più vicino alla Mano che a qualsiasi colore (con margine 18% per ombra/luce variabile della pelle)
+    if (dHand <= (95L * 95L) && dHand * 100L <= bestD * 118L) {
+      looksLikeHand = true;
+    }
+    // B) Se il colore vincitore per angolo Hue condivide la stessa direzione della Mano (es. Rosso/Giallo),
+    //    pretende che l'oggetto sia chiaramente più vicino al colore (più saturo) che alla Mano!
+    if (!looksLikeHand && bestHueIdx >= 0) {
+      float hx = (float)(apdsColors[5].r - ambCr);
+      float hy = (float)(apdsColors[5].g - ambCg);
+      float hz = (float)(apdsColors[5].b - ambCb);
+      float hMag = sqrtf(hx * hx + hy * hy + hz * hz);
+      float px = (float)(apdsColors[bestHueIdx].r - ambCr);
+      float py = (float)(apdsColors[bestHueIdx].g - ambCg);
+      float pz = (float)(apdsColors[bestHueIdx].b - ambCb);
+      float pMag = sqrtf(px * px + py * py + pz * pz);
+      float protoHandCos = (hMag >= 12.0f && pMag >= 12.0f) ? ((hx * px + hy * py + hz * pz) / (hMag * pMag)) : 0.0f;
+      if (protoHandCos > 0.85f) {
+        long dBestHue = distSq(r, g, b, apdsColors[bestHueIdx].r, apdsColors[bestHueIdx].g, apdsColors[bestHueIdx].b);
+        if (dHand <= (110L * 110L) && dBestHue * 100L >= dHand * 85L) {
+          looksLikeHand = true;
+        }
+      }
+    }
   }
+
+  // Tolleranza angolare ampia (±35° -> cos >= 0.82 sui colori imparati, ±30° -> cos >= 0.865 sui default)
+  float minCos = (bestHueIdx >= 0 && apdsColors[bestHueIdx].custom) ? 0.82f : 0.865f;
+  bool hueMatch = (!looksLikeHand && bestHueIdx >= 0 && vMag >= minSat && bestCos >= minCos);
+
+  // 3. Fallback classico a distanza euclidea (garantisce 100% compatibilità con le card esatte)
+  long dNeutral = (bestDistIdx >= 0 && apdsColors[bestDistIdx].custom && !apdsColors[5].custom) ? dAmb : min(dAmb, dHand);
+  long maxAllowed = (bestDistIdx >= 0 && apdsColors[bestDistIdx].custom) ? (190L * 190L) : (145L * 145L);
+  long neutRatio  = (bestDistIdx >= 0 && apdsColors[bestDistIdx].custom) ? 88L : 74L;
+  bool distMatch  = (!looksLikeHand && bestDistIdx >= 0 && bestD <= maxAllowed && bestD * 100L < dNeutral * neutRatio);
+
+  Serial.printf("APDS CHROMA (%d,%d,%d) tot=%lu vMag=%.0f hue=%d(cos=%.2f) dist=%d(d=%.0f,dH=%.0f,dA=%.0f) hand=%d\n",
+                (int)r, (int)g, (int)b, (unsigned long)totRgb, vMag, bestHueIdx, bestCos,
+                bestDistIdx, sqrtf((float)bestD), sqrtf((float)dHand), sqrtf((float)dAmb), looksLikeHand ? 1 : 0);
+
+  if (looksLikeHand) return -2;
+  if (hueMatch)      return bestHueIdx;
+  if (distMatch)     return bestDistIdx;
   return -1;
 }
 
@@ -3041,21 +3692,31 @@ void updateApds9960(unsigned long now) {
   static float ambClr = 200.0f, ambR = 80.0f, ambG = 70.0f, ambB = 65.0f;
   static bool ambInit = false;
 
-  // INIBIZIONE TOTALE APDS-9960 (RGB, Gesture, Cucù, Flash) quando il MacPlus è sollevato (anche in Chill Mode!), inclinato, in mano o caduto di lato!
-  if (isPickedUp || pickupChillMode || isFallenSide || isTiltedNow || (handHoldSamples >= 4) || ((long)(now - pickupCooldownUntil) < 0)) {
-    if (gActive || apdsInspectActive || apdsPureSampling || apdsPeekCovered) {
+  if (apdsResetInspectReq) {
+    apdsResetInspectReq = false;
+    gActive = false; gCount = 0; gHighHoldStartMs = 0;
+    apdsInspectActive = false; apdsInspectReacted = false;
+    apdsPureSampling = false;
+    apdsRetryColorAt = 0;
+  }
+
+  // INIBIZIONE TOTALE APDS-9960 (RGB, Gesture, Flash) quando il MacPlus è sollevato, inclinato, in mano, agitato o in giochi non-RGB!
+  bool apdsInhibit = isPickedUp || pickupChillMode || isFallenSide || isTiltedNow || (handHoldSamples >= 4) ||
+                     ((long)(now - pickupCooldownUntil) < 0) || (gyroEnv > 30.0f) ||
+                     currentMood == MOOD_EIGHTBALL || currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_TUG_OF_WAR;
+  if (apdsInhibit) {
+    if (gActive || apdsInspectActive || apdsPureSampling) {
       gActive = false;
       gCount = 0;
       gHighHoldStartMs = 0;
       apdsInspectActive = false;
       apdsInspectReacted = false;
       apdsPureSampling = false;
-      apdsPeekCovered = false;
-      apdsPeekStartMs = 0;
       apdsRetryColorAt = 0;
       apdsWriteReg(0x8F, 0x09); // Ripristina AGAIN=4x standard
       apdsWriteReg(0xAB, 0x04);
       apdsWriteReg(0x80, 0x47);
+      apdsGainSettleUntil = now + 450UL;
     }
     return;
   }
@@ -3099,11 +3760,12 @@ void updateApds9960(unsigned long now) {
           gLastFifoMs = now;
         }
       }
-      // AVVICINAMENTO IMPROVVISO VELOCE ("BUU!"): solo vero scatto rapidissimo da lontano (<95) fino a <2 cm (>=230) in <130ms!
+      // AVVICINAMENTO IMPROVVISO VELOCE ("BUU!"): solo vero scatto rapidissimo da lontano (<95) fino a <2 cm (>=230) in <130ms (MAI in Simon/Giochi!)
       if (gActive && gHighHoldStartMs > 0 && (now - gHighHoldStartMs >= 55UL) && (now - gStartMs < 130UL) &&
           gStartAvg < 95 && gPeakAvg >= 230 && !oledIsOff && !alarmRinging && !isPickedUp && !pickupChillMode && !isFallenSide &&
           (long)(now - lastFlashLockUntil) >= 0 && (now - apdsLastActionMs >= 3500UL) &&
-          currentMood != MOOD_THEREMIN && currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY && currentMood != MOOD_COOL) {
+          currentMood != MOOD_THEREMIN && currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY && currentMood != MOOD_COOL &&
+          currentMood != MOOD_SIMON && currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_EIGHTBALL) {
         gActive = false;
         gCount = 0;
         gPeakAvg = 0;
@@ -3199,8 +3861,9 @@ void updateApds9960(unsigned long now) {
             case 2: worldH = -effLR; worldV = -effUD; break; // 180°
             case 3: worldH =  effUD; worldV = -effLR; break; // 270°
           }
-          // Solo gesti orizzontali DX / SX (SU e GIU rimossi -> massima precisione anche con passaggi leggermente diagonali!)
-          if (abs(worldH) >= 18 && abs(worldH) * 10 >= abs(worldV) * 6) {
+          // Solo gesti orizzontali DX / SX (inibiti durante Simon Says e Arcade!)
+          if (currentMood != MOOD_SIMON && currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_TUG_OF_WAR &&
+              abs(worldH) >= 18 && abs(worldH) * 10 >= abs(worldV) * 6) {
             if (worldH > 0) handleApdsGesture("DESTRA", 1, now);
             else            handleApdsGesture("SINISTRA", 2, now);
           }
@@ -3213,10 +3876,10 @@ void updateApds9960(unsigned long now) {
     }
   }
 
-  // 2. CAMPIONAMENTO MULTIPLO PURO (3 letture con LED IR spento mentre guarda la porta floppy!)
+  // 2. CAMPIONAMENTO MULTIPLO PURO (3 letture con LED IR spento a 16x mentre guarda la porta floppy!)
   if (apdsInspectActive && apdsPureSampling) {
     // Mantiene lo sguardo fisso verso la porta del floppy mentre esamina l'oggetto!
-    if (!oledIsOff && !apdsPeekCovered && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+    if (!oledIsOff && !apdsSleepingByDark && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
       targetX = 7.0f; targetY = 10.0f; targetEyeW = 38; targetEyeH = 44;
     }
     if ((long)(now - apdsNextSampleMs) < 0) return;
@@ -3226,12 +3889,13 @@ void updateApds9960(unsigned long now) {
       uint16_t rr  = (uint16_t)rgb[2] | ((uint16_t)rgb[3] << 8);
       uint16_t gg  = (uint16_t)rgb[4] | ((uint16_t)rgb[5] << 8);
       uint16_t bb  = (uint16_t)rgb[6] | ((uint16_t)rgb[7] << 8);
-      uint16_t clr4x = clr / 4; // Riportato in scala 4x per confronti coerenti con ambClr / Cucù
+      uint16_t clr4x = clr / 3; // Su clone 0x9E 16x = ~3x di 4x
       apdsClear = clr4x; apdsR = rr; apdsG = gg; apdsB = bb;
 
-      // Se improvvisamente è una TORCIA / FLASH -> Occhiali da sole subito!
+      // Solo se è una VERA TORCIA accecante (non una card chiara e MAI durante Simon Says/Giochi!) -> Occhiali da sole!
       if (!oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
-          ambInit && clr4x > (uint16_t)(ambClr + 420.0f) && clr4x > (uint16_t)(ambClr * 1.65f)) {
+          currentMood != MOOD_SIMON && currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_EIGHTBALL &&
+          ambInit && clr4x > (uint16_t)(ambClr + 950.0f) && clr4x > (uint16_t)(ambClr * 2.25f)) {
         apdsPureSampling = false;
         apdsInspectReacted = true;
         apdsLastActionMs = now;
@@ -3239,18 +3903,10 @@ void updateApds9960(unsigned long now) {
         strncpy(apdsLastGesture, "FLASH!", sizeof(apdsLastGesture) - 1);
         apdsWriteReg(0x8F, 0x09); // Ripristina AGAIN=4x
         apdsWriteReg(0x80, 0x07); // Riattiva PEN per accorgersi quando ti allontani
+        apdsGainSettleUntil = now + 450UL;
         forceMoodInstant(MOOD_COOL);
         stateDuration = 4500;
         triggerSound(SND_VOICE_WHISTLE, 650);
-        return;
-      }
-
-      // Se è BUIO coperto (<45 in scala 4x) -> passa subito a controllo Cucù!
-      if (clr4x < 45) {
-        apdsPureSampling = false;
-        apdsWriteReg(0x8F, 0x09); // Ripristina AGAIN=4x
-        apdsWriteReg(0x80, 0x07); // Riattiva PEN per verificare distanza Cucù
-        lastAlsReadMs = 0;
         return;
       }
 
@@ -3262,9 +3918,10 @@ void updateApds9960(unsigned long now) {
         apdsPureSampling = false;
         apdsWriteReg(0x8F, 0x09); // Ripristina AGAIN=4x standard
         apdsWriteReg(0x80, 0x07); // Riattiva PEN (mantiene GEN spento finché non ti allontani!)
+        apdsGainSettleUntil = now + 450UL; // Attende cicli 4x puliti prima di leggere FLASH/ambClr!
         lastAlsReadMs = now;
         uint32_t tot = apdsRgbSumR + apdsRgbSumG + apdsRgbSumB;
-        if (tot >= 200 && !apdsInspectReacted && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
+        if (tot >= 75 && !apdsInspectReacted && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
             (long)(now - lastFlashLockUntil) >= 0 && currentMood != MOOD_NOTIFY && currentMood != MOOD_THEREMIN) {
           int16_t cr = (int16_t)((apdsRgbSumR * 1000UL) / tot);
           int16_t cg = (int16_t)((apdsRgbSumG * 1000UL) / tot);
@@ -3274,15 +3931,29 @@ void updateApds9960(unsigned long now) {
           int16_t acg = (int16_t)(ambG * 1000.0f / aTot);
           int16_t acb = (int16_t)max<int>(0, 1000 - acr - acg);
 
-          int col = classifyApdsChroma(cr, cg, cb, acr, acg, acb);
-          if (col >= 0) {
+          int col = classifyApdsChroma(cr, cg, cb, acr, acg, acb, tot);
+          if (currentMood == MOOD_SIMON) {
+            // In SIMON SAYS accetta SOLO i 5 colori (0..4: Rosso/Verde/Blu/Giallo/Viola) — IGNORA COMPLETAMENTE Mano (-2)!
+            if (simonPhase == 1 && col >= 0 && col < 5) {
+              apdsInspectReacted = true;
+              simonGotCol = (int8_t)col;
+            } else if (simonPhase == 1 && apdsRgbAttempts < 4) {
+              apdsRgbAttempts++;
+              apdsRetryColorAt = now + 450UL;
+            }
+          } else if (col >= 0) {
             apdsInspectReacted = true;
             apdsLastActionMs = now;
             static const char* const COL_LABELS[5] = {"ROSSO!", "VERDE!", "BLU!", "GIALLO!", "VIOLA!"};
             static const Mood COL_MOODS[5] = {MOOD_LOVE, MOOD_MATRIX, MOOD_SHIVER, MOOD_STARSTRUCK, MOOD_MAGIC};
             strncpy(apdsLastGesture, COL_LABELS[col], sizeof(apdsLastGesture) - 1);
             if (col == 0 || col == 3) petHappiness = min(100, petHappiness + 6);
+            addPetXp(5, false);
             forceMoodInstant(COL_MOODS[col]);
+          } else if (col == -2) {
+            // Mano riconosciuta: niente falso colore (es. Rosso/Giallo) e resta tranquillo!
+            apdsInspectReacted = true;
+            strncpy(apdsLastGesture, "MANO", sizeof(apdsLastGesture) - 1);
           } else if (apdsRgbAttempts < 2) {
             // Non ancora riconosciuto (magari stavi posizionando l'oggetto): ritenta tra 550 ms!
             apdsRgbAttempts++;
@@ -3319,8 +3990,9 @@ void updateApds9960(unsigned long now) {
       relP = max(0, (int)p - (int)apdsBaseProx);
     }
 
-    // Aggiorna riferimento luce/bianco stanza SOLO a riposo lontano
-    if (gotRgb && !apdsInspectActive && (!gotP || relP < 20) && newClr >= 35 && newClr < 1800) {
+    // Aggiorna riferimento luce/bianco stanza SOLO a riposo lontano e dopo assestamento 4x
+    bool gainSettled = ((long)(now - apdsGainSettleUntil) >= 0);
+    if (gotRgb && gainSettled && !apdsInspectActive && (!gotP || relP < 20) && newClr >= 35 && newClr < 2500) {
       if (!ambInit) {
         ambClr = (float)newClr; ambR = (float)max<uint16_t>(10, apdsR);
         ambG = (float)max<uint16_t>(10, apdsG); ambB = (float)max<uint16_t>(10, apdsB);
@@ -3333,10 +4005,11 @@ void updateApds9960(unsigned long now) {
       }
     }
 
-    // A) FLASH / TORCIA IMPROVVISA -> Occhiali da sole protetti 4,4s!
-    if (gotRgb && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
-        currentMood != MOOD_NOTIFY && currentMood != MOOD_COOL && ambInit &&
-        newClr > (uint16_t)(ambClr + 420.0f) && newClr > (uint16_t)(ambClr * 1.65f) &&
+    // A) FLASH / TORCIA IMPROVVISA -> Occhiali da sole protetti 4,4s (MAI durante residuo 16x->4x o Simon Says/Giochi!)
+    if (gotRgb && gainSettled && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide && !jukeboxPlaying &&
+        currentMood != MOOD_NOTIFY && currentMood != MOOD_COOL && currentMood != MOOD_SIMON &&
+        currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_EIGHTBALL && ambInit &&
+        newClr > (uint16_t)(ambClr + 950.0f) && newClr > (uint16_t)(ambClr * 2.25f) &&
         (now - apdsLastActionMs >= 3200UL)) {
       apdsLastActionMs = now;
       lastFlashLockUntil = now + 4400UL;
@@ -3348,10 +4021,11 @@ void updateApds9960(unsigned long now) {
     }
 
     if (gotP) {
-      // B) AVVICINAMENTO IMPROVVISO VELOCE ("BUU!") -> Solo scatto molto brusco fino a <2 cm!
-      if (!apdsInspectActive && !apdsPeekCovered && !oledIsOff && !alarmRinging && !isPickedUp && !pickupChillMode && !isFallenSide &&
+      // B) AVVICINAMENTO IMPROVVISO VELOCE ("BUU!") -> Solo scatto molto brusco fino a <2 cm (MAI durante Simon Says/Giochi!)
+      if (!apdsInspectActive && !oledIsOff && !alarmRinging && !isPickedUp && !pickupChillMode && !isFallenSide &&
           (long)(now - lastFlashLockUntil) >= 0 &&
           currentMood != MOOD_THEREMIN && currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY && currentMood != MOOD_COOL &&
+          currentMood != MOOD_SIMON && currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_EIGHTBALL &&
           p >= 235 && (int)p - (int)apdsPrevProx >= 130 && (now - apdsLastActionMs >= 3500UL)) {
         apdsLastActionMs = now;
         strncpy(apdsLastGesture, "SPAVENTO!", sizeof(apdsLastGesture) - 1);
@@ -3367,7 +4041,7 @@ void updateApds9960(unsigned long now) {
         apdsWriteReg(0xAB, 0x04);
       }
 
-      // C) INGRESSO / MANTENIMENTO / USCITA ISPEZIONE FLOPPY
+      // C) INGRESSO / MANTENIMENTO / USCITA ISPEZIONE FLOPPY (Cucù rimosso del tutto -> solo lettura colori pura!)
       if (!apdsInspectActive && relP >= 42) {
         // Qualcosa avvicinato lentamente davanti al floppy -> guarda giù verso il floppy e fa 3 letture RGB pure a 16x!
         apdsInspectActive = true;
@@ -3381,62 +4055,30 @@ void updateApds9960(unsigned long now) {
         apdsWriteReg(0x8F, 0x0A); // AGAIN=16x per 4x risoluzione cromatica!
         apdsWriteReg(0xAB, 0x04);
       } else if (apdsInspectActive) {
-        if (relP < 25 && !apdsPeekCovered) {
-          // Ti sei ALLONTANATO -> rialza lo sguardo e torna subito pronto alle Gesture UDLR!
+        if (relP < 25) {
+          // Ti sei ALLONTANATO -> rialza lo sguardo e torna subito pronto alle Gesture DX/SX!
           apdsInspectActive = false;
           apdsInspectReacted = false;
           apdsPureSampling = false;
-          apdsPeekStartMs = 0;
           apdsRetryColorAt = 0;
           apdsWriteReg(0xAB, 0x04);
           apdsWriteReg(0x80, 0x47); // Riattiva GEN | PEN | AEN | PON!
-          if (!oledIsOff && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+          if (!oledIsOff && !apdsSleepingByDark && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
             targetX = 0.0f; targetY = 0.0f; targetEyeW = 36; targetEyeH = 42;
           }
         } else {
-          // Resta vicino al floppy: guarda giù verso il floppy!
-          if (!oledIsOff && !apdsPeekCovered && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+          // Resta vicino al floppy: guarda giù verso il floppy e ritenta lettura colore se non ancora riconosciuto!
+          if (!oledIsOff && !apdsSleepingByDark && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
             targetX = 7.0f; targetY = 10.0f; targetEyeW = 38; targetEyeH = 44;
           }
-          // Se buio coperto (p >= 165 E luce < 45) -> GIOCO CUCÙ!
-          if ((long)(now - lastFlashLockUntil) >= 0 && !oledIsOff && !alarmRinging && !isPickedUp && !isFallenSide &&
-              currentMood != MOOD_SLAM && currentMood != MOOD_NOTIFY && currentMood != MOOD_HOT_POTATO) {
-            bool isDarkCovered = (p >= 165) && (newClr < 45);
-            if (isDarkCovered) {
-              if (apdsPeekStartMs == 0) apdsPeekStartMs = now;
-              if (!apdsPeekCovered && (now - apdsPeekStartMs >= 550UL)) {
-                apdsPeekCovered = true;
-                apdsInspectReacted = true;
-                strncpy(apdsLastGesture, "CUCU...", sizeof(apdsLastGesture) - 1);
-                forceMoodInstant(MOOD_SHY);
-                triggerSound(SND_SHY, 400);
-              }
-            } else if (apdsPeekCovered && (relP < 40 || newClr > 80)) {
-              // Mano tolta dopo Cucù -> RIDE e torna pronto alle Gesture!
-              apdsPeekCovered = false;
-              apdsPeekStartMs = 0;
-              apdsInspectActive = false;
-              apdsInspectReacted = false;
-              apdsLastActionMs = now;
-              strncpy(apdsLastGesture, "CUCU!!", sizeof(apdsLastGesture) - 1);
-              petHappiness = min(100, petHappiness + 8);
-              apdsWriteReg(0xAB, 0x04);
-              apdsWriteReg(0x80, 0x47);
-              forceMoodInstant(MOOD_OVERJOYED);
-              triggerSound(SND_GIGGLE, 750);
-            } else if (!isDarkCovered) {
-              apdsPeekStartMs = 0;
-              // Eventuale nuovo tentativo lettura colore mentre l'oggetto è davanti con luce presente!
-              if (!apdsInspectReacted && newClr >= 55 && apdsRetryColorAt > 0 && (long)(now - apdsRetryColorAt) >= 0) {
-                apdsRetryColorAt = 0;
-                apdsPureSampling = true;
-                apdsRgbSamples = 0;
-                apdsRgbSumR = apdsRgbSumG = apdsRgbSumB = 0;
-                apdsNextSampleMs = now + 240UL; // Scarta 1° ciclo sporco da IR + 1° ciclo puro a 16x
-                apdsWriteReg(0x80, 0x03);
-                apdsWriteReg(0x8F, 0x0A); // AGAIN=16x!
-              }
-            }
+          if (!apdsInspectReacted && newClr >= 12 && apdsRetryColorAt > 0 && (long)(now - apdsRetryColorAt) >= 0) {
+            apdsRetryColorAt = 0;
+            apdsPureSampling = true;
+            apdsRgbSamples = 0;
+            apdsRgbSumR = apdsRgbSumG = apdsRgbSumB = 0;
+            apdsNextSampleMs = now + 240UL; // Scarta 1° ciclo sporco da IR + 1° ciclo puro a 16x
+            apdsWriteReg(0x80, 0x03);
+            apdsWriteReg(0x8F, 0x0A); // AGAIN=16x!
           }
         }
       }
@@ -3444,7 +4086,7 @@ void updateApds9960(unsigned long now) {
       apdsProx = p;
     }
 
-    if (gotRgb) {
+    if (gotRgb && gainSettled) {
       apdsPrevClear = newClr;
       apdsClear = newClr;
 
@@ -3458,19 +4100,29 @@ void updateApds9960(unsigned long now) {
         }
       }
 
-      // E) Opzionale: Buio nella stanza -> Sonno dolce (e risveglio quando riaccendi la luce!)
-      if (apdsDarkSleep && !alarmRinging && !jukeboxPlaying && !thereminActive && !pomodoroActive) {
-        if (apdsClear < 16) {
+      // E) SE DIVENTA BUIO SI METTE A DORMIRE! (MAI durante Simon Says / Giochi!)
+      if (apdsDarkSleep && !alarmRinging && !jukeboxPlaying && !thereminActive && !pomodoroActive &&
+          !isPickedUp && !isFallenSide &&
+          currentMood != MOOD_SIMON && currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_EIGHTBALL) {
+        if (apdsClear < 22) {
           if (apdsDarkSinceMs == 0) apdsDarkSinceMs = now;
-          if (!apdsSleepingByDark && (now - apdsDarkSinceMs >= 25000UL) &&
-              (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
-            apdsSleepingByDark = true;
-            forceMood(MOOD_ASLEEP);
+          unsigned long darkDur = now - apdsDarkSinceMs;
+          if (!apdsSleepingByDark) {
+            if (darkDur >= 5500UL) {
+              apdsSleepingByDark = true;
+              strncpy(apdsLastGesture, "BUIO->Zzz", sizeof(apdsLastGesture) - 1);
+              if (isSocialPeerReady()) macNetSend(MN_DARK_SYNC, 0, 1, 0); // #11: Addormenta insieme anche l'amico Piccolo!
+              forceMoodInstant(MOOD_ASLEEP);
+            } else if (darkDur >= 2500UL && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
+              forceMood(MOOD_SLEEPY);
+            }
           }
         } else if (apdsClear > 45) {
           apdsDarkSinceMs = 0;
           if (apdsSleepingByDark) {
             apdsSleepingByDark = false;
+            strncpy(apdsLastGesture, "LUCE!", sizeof(apdsLastGesture) - 1);
+            if (isSocialPeerReady()) macNetSend(MN_DARK_SYNC, 0, 0, 0); // #11: Sveglia insieme anche l'amico Piccolo!
             if (oledIsOff) setOledPower(true);
             lastInteractionTime = now;
             forceMood(MOOD_HAPPY);
@@ -3515,8 +4167,9 @@ void setupMacNet() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false); // Disattiva modem sleep: fondamentale per non perdere pacchetti broadcast ESP-NOW!
-  // Se non connesso a nessun router, prepara STA su canale 1 (poi updateMacNet scansiona 1..13 finché trova un amico!)
-  if (WiFi.status() != WL_CONNECTED) {
+  // Se non ha alcun WiFi salvato, prepara STA offline su canale 1 per ESP-NOW.
+  // Se invece ha credenziali WiFi salvate, NON chiamare WiFi.disconnect() così la riconnessione STA resta sempre attiva!
+  if (WiFi.status() != WL_CONNECTED && !wifiHasSavedCreds) {
     WiFi.disconnect();
     esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
   }
@@ -3731,8 +4384,13 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
   if (socialProximityOnly && ((int)round(peerRssiSmooth) < socialRssiMin)) return;
   if (pkt.targetId != 0 && pkt.targetId != myNodeId) return;
 
-  // Non disturbare durante sonno notturno con OLED spento
-  if (oledIsOff) return;
+  // Non disturbare durante sonno notturno con OLED spento (eccetto MN_DARK_SYNC luce!)
+  if (oledIsOff && pkt.msgType != MN_DARK_SYNC) return;
+  // Non interrompere mai un jingle di festività o un brano Jukebox con giochi social autonomi!
+  if (pkt.msgType != MN_HEARTBEAT && pkt.msgType != MN_JUKEBOX_SYNC && pkt.msgType != MN_DARK_SYNC &&
+      (currentMood == MOOD_HOLIDAY || jukeboxPlaying || isHolidayJingleActive())) {
+    return;
+  }
 
   int8_t mySide = getEffectiveSide();
   float lookTowardPeerX = (mySide == 1) ? 13.0f : -13.0f; // Se sono a Sinistra guardo a Destra (+13), e viceversa!
@@ -4028,6 +4686,78 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
       }
       break;
 
+    case MN_TUG_START:
+      // Sfida 2x Tiro alla Fune avviata dall'amico!
+      if (!alarmRinging && holdStage == 0 && currentMood != MOOD_SLAM) {
+        tugPos = 0;
+        tugStartMs = now;
+        tugFinished = false;
+        tugWon = false;
+        display.invertDisplay(false);
+        currentMood = MOOD_TUG_OF_WAR;
+        nextMood = MOOD_TUG_OF_WAR;
+        isTransitioning = false;
+        lidClose = 0.0f; targetLidClose = 0.0f;
+        stateStartTime = now; stateDuration = 16000UL;
+        lastInteractionTime = now;
+        triggerSound(SND_ARCADE, 650);
+      }
+      break;
+
+    case MN_TUG_PULL:
+      if (currentMood == MOOD_TUG_OF_WAR && !tugFinished) {
+        tugPos = constrain((int16_t)(tugPos + pkt.arg1), (int16_t)-100, (int16_t)100);
+        triggerSound(SND_PONG, 50);
+      }
+      break;
+
+    case MN_TUG_END:
+      if (currentMood == MOOD_TUG_OF_WAR && !tugFinished) {
+        tugFinished = true;
+        int8_t winnerSide = (int8_t)pkt.arg1;
+        bool iWin = (winnerSide == getEffectiveSide());
+        if (iWin) {
+          petHappiness = min(100, petHappiness + 12);
+          addPetXp(20, false);
+          forceMood(MOOD_OVERJOYED);
+        } else {
+          forceMood(MOOD_DIZZY);
+        }
+      }
+      break;
+
+    case MN_DARK_SYNC:
+      // #11: Sincronizzazione Buio -> Sonno & Risveglio dal MacPlus Big con APDS-9960!
+      if (!alarmRinging && !pomodoroActive && !jukeboxPlaying && !thereminActive && !isPickedUp && !isFallenSide) {
+        if (pkt.arg1 == 1) {
+          if (!apdsSleepingByDark) {
+            apdsSleepingByDark = true;
+            forceMoodInstant(MOOD_ASLEEP);
+          }
+        } else if (pkt.arg1 == 0) {
+          if (apdsSleepingByDark) {
+            apdsSleepingByDark = false;
+            if (oledIsOff) setOledPower(true);
+            lastInteractionTime = now;
+            forceMood(MOOD_HAPPY);
+            triggerSound(SND_VOICE_GREET, 540);
+          }
+        }
+      }
+      break;
+
+    case MN_HOLIDAY_SYNC:
+      // #11: Sincronizzazione Festività 2x (Natale, Befana, Pasqua, Halloween, ecc. insieme!)
+      if (!alarmRinging && holdStage == 0 && (now - lastHolidaySyncTime > 10000UL) &&
+          currentMood != MOOD_HOLIDAY && currentMood != MOOD_SLAM) {
+        lastHolidaySyncTime = now;
+        forcedHoliday = (uint8_t)constrain(pkt.arg1, 1, 9);
+        holidayVariant = (uint8_t)pkt.arg2;
+        if (holidayVariant > 0) holidayVariant--; // Compensato dal ++ in applyMoodTargets!
+        forceMood(MOOD_HOLIDAY);
+      }
+      break;
+
     default: break;
   }
 }
@@ -4048,10 +4778,11 @@ void updateMacNet(unsigned long now) {
     greetedCurrentPeer = false;
   }
 
-  // 3. Auto-scansione canali 1..13 se offline senza amico (così trova subito un Mac connesso a qualsiasi router!)
+  // 3. Auto-scansione canali 1..13 se offline senza amico (SOLO fuori dalla finestra di riconnessione WiFi, altrimenti interrompe il STA!)
   static uint8_t scanCh = 1;
   static unsigned long lastScanStepMs = 0;
-  if (socialEnabled && !peerOnline && WiFi.status() != WL_CONNECTED && (now - lastScanStepMs >= 1100UL)) {
+  bool wifiBusyReconn = (wifiHasSavedCreds && (long)(now - wifiReconnectingUntil) < 0);
+  if (socialEnabled && !peerOnline && WiFi.status() != WL_CONNECTED && !wifiBusyReconn && (now - lastScanStepMs >= 1100UL)) {
     lastScanStepMs = now;
     scanCh = (scanCh % 13) + 1;
     esp_wifi_set_channel(scanCh, WIFI_SECOND_CHAN_NONE);
@@ -4070,8 +4801,8 @@ void updateMacNet(unsigned long now) {
       (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) &&
       (myNodeId < peerNodeId) && (now - lastSocialChatter >= 85000UL)) {
     lastSocialChatter = now;
-    static const uint8_t SOCIAL_BAG_LEN = 8;
-    static uint8_t socialBag[SOCIAL_BAG_LEN] = {0, 1, 2, 3, 4, 5, 6, 7};
+    static const uint8_t SOCIAL_BAG_LEN = 9;
+    static uint8_t socialBag[SOCIAL_BAG_LEN] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
     static uint8_t socialBagIdx = SOCIAL_BAG_LEN;
     static uint8_t lastSocialPick = 255;
 
@@ -4113,6 +4844,8 @@ void updateMacNet(unsigned long now) {
       startRpsBattleAsInitiator();
     } else if (pick == 6) {
       startCopycatAsInitiator();
+    } else if (pick == 7) {
+      startTugOfWarAsInitiator();
     } else {
       lastPartySyncTime = now;
       macNetSend(MN_PARTY, peerNodeId, 0, 0);
@@ -4127,7 +4860,7 @@ void updateMacNet(unsigned long now) {
     int16_t a2 = pendingSocialArg2;
     pendingSocialAction = 0;
 
-    if (oledIsOff || holdStage > 0 || alarmRinging) return;
+    if (oledIsOff || holdStage > 0 || alarmRinging || currentMood == MOOD_HOLIDAY || jukeboxPlaying || isHolidayJingleActive()) return;
 
     if (act == 1) {
       // Risposta vocale al saluto dell'amico!
@@ -4418,8 +5151,30 @@ static bool isEmailAppId(const char *appId) {
           a.indexOf("edison") >= 0);
 }
 
+static bool isSmsOrWhatsappAppId(const char *appId) {
+  if (!appId || appId[0] == '\0') return false;
+  String a(appId);
+  a.toLowerCase();
+  return (a.indexOf("mobilesms") >= 0 || a.indexOf("whatsapp") >= 0 ||
+          a.indexOf(".sms") >= 0 || a.indexOf(".mms") >= 0);
+}
+
 static void ancsDispatchParsed(uint32_t uid, uint8_t catId, uint8_t flags, const char *appId, const char *title, const char *msg) {
-  // Filtra completamente tutte le notifiche Email (categoria ANCS 6 + app Mail/Gmail/Outlook/Spark/ecc.)
+  // Modalità "Solo SMS & WhatsApp" (attiva di default!): filtra TUTTE le altre app e il badge non lette!
+  if (bleOnlySmsWa) {
+    if (!isSmsOrWhatsappAppId(appId)) {
+      ancsUnreadRemove(uid);
+      Serial.printf("ANCS SKIP (solo SMS/WA): app=%s cat=%u\n", appId ? appId : "", catId);
+      return;
+    }
+    ancsUnreadAdd(uid);
+    const char *useTitle = (title && title[0] != '\0') ? title : "MESSAGGIO";
+    const char *useMsg   = (msg && msg[0] != '\0') ? msg : useTitle;
+    enqueueBleNotify(NICON_MSG, useTitle, useMsg, 0UL, uid, flags, 4);
+    return;
+  }
+
+  // Modalità completa (se disattivata da Dashboard): filtra comunque le Email
   if (catId == 6 || isEmailAppId(appId)) {
     ancsUnreadRemove(uid);
     return;
@@ -4453,9 +5208,10 @@ static void ancsHandleNotificationSource(const uint8_t *pData, size_t len) {
   }
   if (eventId != 0) return;          // Solo nuove notifiche
   if (eventFlags & 0x04) return;     // Ignora notifiche vecchie già presenti su iPhone
-  if (catId == 6) return;            // Ignora completamente le notifiche Email (categoria ANCS 6)
+  if (catId == 6) return;            // Ignora sempre le notifiche Email (categoria ANCS 6)
+  if (bleOnlySmsWa && catId != 4 && catId != 0) return; // Solo SMS/WhatsApp (cat 4 Social, più 0 come fallback -> verificato su AppID!)
 
-  if (catId == 2 || catId == 4) {
+  if (!bleOnlySmsWa && (catId == 2 || catId == 4)) {
     ancsUnreadAdd(uid);
   }
   bleAncsRxCount++;
@@ -5055,7 +5811,7 @@ static void ancsTask(void *param) {
         authRetries = 0;
         bleAndroidMode = false;
         unsigned long now = millis();
-        if (bleLastWelcomeTime == 0 || (now - bleLastWelcomeTime > 30000UL)) {
+        if (bleLastWelcomeTime == 0 || (now - bleLastWelcomeTime > 180000UL)) {
           bleLastWelcomeTime = now;
           enqueueBleNotify(NICON_HOME, "IPHONE OK!", "BENTORNATO!", 4500UL);
         }
@@ -5066,7 +5822,7 @@ static void ancsTask(void *param) {
           bleAndroidMode = true;
           sendChronosInfo();
           unsigned long now = millis();
-          if (bleLastWelcomeTime == 0 || (now - bleLastWelcomeTime > 30000UL)) {
+          if (bleLastWelcomeTime == 0 || (now - bleLastWelcomeTime > 180000UL)) {
             bleLastWelcomeTime = now;
             enqueueBleNotify(NICON_HOME, "ANDROID OK!", "BENTORNATO!", 4500UL);
           }
@@ -5158,6 +5914,7 @@ class MacAnsWriteCallbacks : public BLECharacteristicCallbacks {
     bleIphoneConnected = true;
     uint8_t ansCat = raw[0];
     if (ansCat == 1) return; // Ignora Email su Bluetooth SIG ANS (0x1811)
+    if (bleOnlySmsWa && ansCat != 5 && ansCat != 9) return; // Solo SMS (5) & Messaggi Istantanei/WhatsApp (9)
     // Mappa categorie standard Bluetooth SIG Alert Notification Service (0x1811)
     uint8_t icon = NICON_BELL;
     uint8_t catId = 0;
@@ -5240,6 +5997,7 @@ static void handleChronosPacket(const uint8_t *d, uint16_t len) {
       message.trim();
 
       if (icon == 0x01) {
+        if (bleOnlySmsWa) break; // Solo SMS & WhatsApp!
         // Chiamata in arrivo!
         bleAncsRxCount++;
         enqueueBleNotify(NICON_CALL, "CHIAMATA!", message.length() ? message.c_str() : "IN ARRIVO...", 11000UL, 0, 0, 1);
@@ -5248,6 +6006,7 @@ static void handleChronosPacket(const uint8_t *d, uint16_t len) {
         bleDismissCurrentNotify = true;
       } else if (state == 0x02 && message.length() > 0) {
         if (icon == 0x04) break; // Ignora notifiche Email da Chronos Android
+        if (bleOnlySmsWa && icon != 0x03 && icon != 0x0A) break; // Solo SMS (0x03) & WhatsApp (0x0A)!
         String title = chronosAppLabel(icon);
         String body = message;
         int colon = message.indexOf(':');
@@ -5413,8 +6172,9 @@ class MacNusRxCallbacks : public BLECharacteristicCallbacks {
       return;
     }
 
-    // Notifiche: MSG|Titolo|Testo, CALL|Chiama|Nome, CAL|..., ALARM|..., NOTIFY|... (MAIL ignorata)
+    // Notifiche: MSG|Titolo|Testo, SMS|..., WA|..., CALL|..., CAL|..., ALARM|..., NOTIFY|... (MAIL ignorata)
     if (kind == "MAIL" || kind == "EMAIL") return;
+    if (bleOnlySmsWa && kind != "MSG" && kind != "SMS" && kind != "WA" && kind != "WHATSAPP") return;
     int p2 = rest.indexOf('|');
     String title = (p2 < 0) ? kind : rest.substring(0, p2);
     String msg   = (p2 < 0) ? rest : rest.substring(p2 + 1);
@@ -5700,6 +6460,14 @@ void processPendingBleNotify(unsigned long now) {
   }
   portEXIT_CRITICAL(&bleNotifyMux);
   if (hasItem) {
+    // Non interrompere mai un gioco attivo, Magic 8-Ball, Theremin o jingle festivo col banner "BENTORNATO!"!
+    bool inActiveGame = (currentMood == MOOD_SIMON || currentMood == MOOD_ARCADE_GAME ||
+                         currentMood == MOOD_TUG_OF_WAR || currentMood == MOOD_EIGHTBALL ||
+                         currentMood == MOOD_THEREMIN || currentMood == MOOD_HOLIDAY ||
+                         currentMood == MOOD_LEVEL_UP || jukeboxPlaying);
+    if (it.icon == NICON_HOME && inActiveGame) {
+      return;
+    }
     triggerBleNotify(it.icon, it.title, it.msg, it.durMs, it.uid, it.flags, it.catId);
     return;
   }
@@ -5825,6 +6593,13 @@ const char* getMoodLabel(enum Mood m) {
     case MOOD_ALARM: return "SVEGLIA! STA SUONANDO!";
     case MOOD_LASER_DUEL: return "Battaglia Laser 2x!";
     case MOOD_HOT_POTATO: return "Patata Bollente 2x!";
+    case MOOD_ABOUT_MAC: return "About This Macintosh";
+    case MOOD_EIGHTBALL: return "Magic 8-Ball!";
+    case MOOD_ARCADE_GAME: return "Flappy Mac Arcade!";
+    case MOOD_SIMON: return "Simon Says Colori!";
+    case MOOD_SCREENSAVER: return "Salvaschermo Mac!";
+    case MOOD_TUG_OF_WAR: return "Tiro alla Fune 2x!";
+    case MOOD_LEVEL_UP: return "LEVEL UP!";
     default: return "Animazione";
   }
 }
@@ -5858,8 +6633,9 @@ void handleWebRoot() {
     nowStr = String(tbuf);
   }
 
+  String wSrc = (weatherSource == 1) ? " &bull; OpenWeatherMap" : ((weatherSource == 2) ? " &bull; Open-Meteo" : "");
   String weatherStr = weatherValid
-      ? (String(savedCity) + ": " + String(weatherTemp, 1) + "&deg;C, " + weatherDesc + " (" + String(weatherHum) + "%)")
+      ? (String(savedCity) + ": " + String(weatherTemp, 1) + "&deg;C, " + weatherDesc + " (" + String(weatherHum) + "%)" + wSrc)
       : (String(savedCity) + ": " + weatherDesc);
 
   String pomoStr = "Spento";
@@ -5930,12 +6706,12 @@ void handleWebRoot() {
   html += F("<div class='card'><h3>Stato &amp; Emozioni</h3>");
   html += "<div class='kv'><span>Ora locale</span><b>" + nowStr + "</b></div>";
   html += "<div class='kv'><span>Stato Pet</span><b>" + String(getMoodLabel(currentMood)) + "</b></div>";
-  html += "<div class='kv'><span>Salute</span><b>" + String(petIsSick ? "RAFFREDDATO!" : "In forma") + "</b></div>";
   html += "<div class='kv'><span>Umore</span><b>" + String(petHappiness) + "%</b></div>"
           "<div class='meter'><div style='width:" + String(petHappiness) + "%'></div></div>";
   html += "<div class='kv'><span>Energia</span><b>" + String(petEnergy) + "%</b></div>"
           "<div class='meter'><div style='width:" + String(petEnergy) + "%'></div></div>";
   html += "<div class='kv'><span>Meteo</span><b>" + weatherStr + "</b></div>";
+  html += "<div class='kv'><span>Festivit&agrave; (Auto)</span><b>" + String(getHolidayName(getActiveHoliday())) + "</b></div>";
   html += "<div class='kv'><span>Pomodoro</span><b>" + pomoStr + "</b></div>";
   String alarmStr = "Spenta";
   if (alarmRinging) {
@@ -5966,10 +6742,27 @@ void handleWebRoot() {
     html += "<div class='kv'><span>In riproduzione</span><b>" + htmlEscape(String(amsNowPlayingDisp)) + "</b></div>";
   }
   html += "<div class='kv'><span>WiFi / IP</span><b>" + WiFi.localIP().toString() + " (" + String(WiFi.RSSI()) + " dBm)</b></div>";
-  if (petIsSick) {
-    html += F("<a class='btn btn-primary' href='/act?cmd=cure'>Cura il Raffreddore!</a>");
-  }
   html += F("</div>");
+
+  // Card 1A: Menu Dedicato Tamagotchi & Crescita (Livello, XP, Cura Raffreddore, About Mac, Caffè/Snack)
+  uint32_t curLv = 1 + (petXp / 100UL);
+  uint32_t xpInLv = petXp % 100UL;
+  html += F("<div class='card'><h3>Tamagotchi &amp; Crescita</h3>");
+  html += "<div class='kv'><span>Livello &amp; Grado</span><b>LV." + String(curLv) + " &bull; " + String(getPetRankTitle(curLv)) + "</b></div>";
+  html += "<div class='kv'><span>Esperienza</span><b>" + String(petXp) + " XP (" + String(100UL - xpInLv) + " XP al LV." + String(curLv + 1) + ")</b></div>"
+          "<div class='meter'><div style='width:" + String(xpInLv) + "%'></div></div>";
+  html += "<div class='kv'><span>Salute</span><b>" + String(petIsSick ? "RAFFREDDATO!" : "In forma") + "</b></div>";
+  html += "<div class='kv'><span>Vita &amp; Coccole</span><b>" + String(petDaysAlive) + " gg &bull; " + String(petTotalPets) + " coccole</b></div>";
+  html += "<div class='kv'><span>Record Giochi</span><b>Arcade: " + String(arcadeHighScore) + " &bull; Simon: " + String(simonHighScore) + "</b></div>";
+  html += F("<div class='grid' style='margin-top:8px;grid-template-columns:repeat(3,1fr)'>"
+            "<a class='btn' href='/act?cmd=about'>About Mac</a>"
+            "<a class='btn' href='/act?cmd=eat'>Dai Caff&egrave;/Snack</a>");
+  if (petIsSick) {
+    html += F("<a class='btn' href='/act?cmd=cure' style='background:#000;color:#fff'>Cura Raffreddore!</a>");
+  } else {
+    html += F("<a class='btn' href='/act?cmd=cure'>Cura Raffreddore</a>");
+  }
+  html += F("</div></div>");
 
   // Card 1B: Amici Vicini (MacNet ESP-NOW + Prossimità RSSI)
   char myIdHex[8];
@@ -5997,6 +6790,7 @@ void handleWebRoot() {
             "<a class='btn' href='/act?cmd=soc_rps'>Morra 2x</a>"
             "<a class='btn' href='/act?cmd=soc_dice'>Dadi 2x</a>"
             "<a class='btn' href='/act?cmd=soc_copycat'>Scimmieggia</a>"
+            "<a class='btn' href='/act?cmd=soc_tug'>Tiro Fune 2x</a>"
             "<a class='btn' href='/act?cmd=soc_party'>DJ Party 2x</a>"
             "<a class='btn' href='/act?cmd=soc_jukebox'>Concerto 2x</a>"
             "</div></div>");
@@ -6011,7 +6805,10 @@ void handleWebRoot() {
             "<a class='btn' href='/act?cmd=music'>DJ / Musica</a>"
             "<a class='btn' href='/act?cmd=magic'>Magia</a>"
             "<a class='btn' href='/act?cmd=gaming'>Gaming</a>"
-            "<a class='btn' href='/act?cmd=eat'>Caffe/Snack</a>"
+            "<a class='btn' href='/act?cmd=arcade'>Arcade A/B</a>"
+            "<a class='btn' href='/act?cmd=simon'>Simon Colori</a>"
+            "<a class='btn' href='/act?cmd=8ball'>Magic 8-Ball</a>"
+            "<a class='btn' href='/act?cmd=saver'>Salvaschermo</a>"
             "<a class='btn' href='/act?cmd=rps'>Sasso-Carta</a>"
             "<a class='btn' href='/act?cmd=dice'>Lancia Dado</a>"
             "<a class='btn' href='/act?cmd=mac'>Happy Mac</a>"
@@ -6031,6 +6828,24 @@ void handleWebRoot() {
   html += oledIsOff ? F("Accendi OLED") : F("Spegni OLED");
   html += F("</a></div></div>");
 
+  // Card 2A: Festività Automatiche (Calendario NTP + Pasqua/Carnevale auto-calcolati + Anteprima)
+  html += F("<div class='card'><h3>Festivit&agrave; Automatiche &amp; Anteprima</h3>");
+  html += "<div class='kv'><span>Periodo Rilevato</span><b>" + String(getHolidayName(getActiveHoliday())) + "</b></div>";
+  html += "<div class='kv'><span>Frequenza Jingle</span><b>" +
+          (holidayCameoMins > 0 ? ("Ogni " + String(holidayCameoMins) + " min") : String("Spento (solo manuale)")) +
+          "</b></div>";
+  html += F("<div class='grid' style='margin-top:6px;grid-template-columns:repeat(3,1fr)'>"
+            "<a class='btn' href='/act?cmd=hol_1'>Capodanno</a>"
+            "<a class='btn' href='/act?cmd=hol_2'>Befana</a>"
+            "<a class='btn' href='/act?cmd=hol_3'>Mac 1984</a>"
+            "<a class='btn' href='/act?cmd=hol_4'>S.Valentino</a>"
+            "<a class='btn' href='/act?cmd=hol_5'>Carnevale</a>"
+            "<a class='btn' href='/act?cmd=hol_6'>Pasqua</a>"
+            "<a class='btn' href='/act?cmd=hol_7'>Estate</a>"
+            "<a class='btn' href='/act?cmd=hol_8'>Halloween</a>"
+            "<a class='btn' href='/act?cmd=hol_9'>Natale!</a>"
+            "</div></div>");
+
   // Card 2B: Audio Studio (Jukebox Chiptune 4 Voci + Theremin 6-DOF + Mini Tastiera)
   html += F("<div class='card'><h3>Audio Studio (MAX98357A)</h3>");
   html += "<div class='kv'><span>Jukebox Automatico</span><b>" +
@@ -6045,6 +6860,9 @@ void handleWebRoot() {
             "<a class='btn' href='/act?cmd=jb4'>Super Mario</a>"
             "<a class='btn' href='/act?cmd=jb5'>Tetris 8-Bit</a>"
             "<a class='btn' href='/act?cmd=jb6'>Jingle Bells</a>"
+            "<a class='btn' href='/act?cmd=jb8'>We Wish Xmas</a>"
+            "<a class='btn' href='/act?cmd=jb9'>Astro del Ciel</a>"
+            "<a class='btn' href='/act?cmd=jb10'>Deck the Halls</a>"
             "<a class='btn' href='/act?cmd=jb7'>Tanti Auguri</a>"
             "<a class='btn' href='/act?cmd=stop_audio' style='background:#000;color:#fff'>Stop Audio</a>"
             "</div>");
@@ -6174,13 +6992,19 @@ void handleWebRoot() {
   if (apdsDarkSleep) html += " checked";
   html += F("> APDS-9960: Buio stanza = Modalit&agrave; Sonno automatica</label>");
   if (apdsConnected) {
-    html += F("<label style='margin-top:8px'>Apprendimento Colori RGB (metti il colore davanti al floppy e premi)</label>"
+    html += F("<label style='margin-top:8px'>Apprendimento Colori RGB (tieni la card a 2-4 cm dal floppy e premi: attendi 1,2s)</label>"
               "<div class='grid' style='grid-template-columns:repeat(3,1fr)'>");
     const char* cNames[6] = {"Rosso", "Verde", "Blu", "Giallo", "Viola", "Mano"};
     for (int i = 0; i < 6; i++) {
       html += "<a class='btn' href='/act?cmd=cal_c" + String(i) + "'>" + String(cNames[i]) + (apdsColors[i].custom ? " *" : "") + "</a>";
     }
-    html += F("</div><div style='margin-top:6px'><a class='btn' href='/act?cmd=cal_reset' style='width:100%'>Reset Colori Default</a></div>");
+    html += F("</div><p style='font-size:11px;margin:6px 0;color:#222'>");
+    for (int i = 0; i < 6; i++) {
+      html += String(cNames[i]) + ": <b>" + String(apdsColors[i].r) + "," + String(apdsColors[i].g) + "," + String(apdsColors[i].b) +
+              "</b>" + (apdsColors[i].custom ? " (salvato)" : " (def)") + (i == 2 ? "<br>" : (i < 5 ? " &bull; " : ""));
+    }
+    html += "<br>Ultimo evento APDS: <b>" + htmlEscape(String(apdsLastGesture)) + "</b> (Luce:" + String(apdsClear) + ")</p>";
+    html += F("<div style='margin-top:4px'><a class='btn' href='/act?cmd=cal_reset' style='width:100%'>Reset Colori Default</a></div>");
   }
   html += F("</div>");
 
@@ -6213,6 +7037,9 @@ void handleWebRoot() {
   html += "<label class='chk'><input type='checkbox' name='ble_pres' value='1'";
   if (blePresenceAuto) html += " checked";
   html += F("> Presenza Automatica (spegni OLED se lontano &gt;3 min)</label>");
+  html += "<label class='chk'><input type='checkbox' name='ble_sms_wa' value='1'";
+  if (bleOnlySmsWa) html += " checked";
+  html += F("> Notifiche solo SMS &amp; WhatsApp (ignora tutte le altre app)</label>");
   html += "<label>Contatti VIP (cuoricini, separati da virgola)</label>"
           "<input type='text' name='ble_vip' maxlength='63' placeholder='es. Maria, Mamma, Luca' value='" + htmlEscape(String(bleVipContacts)) + "'>";
   html += F("<p style='font-size:12px;margin:6px 0 8px;color:#333'><b>iPhone:</b> abbina &quot;MacPlus-Pet&quot; (ANCS+Musica nativi). <b>Android:</b> usa l'app gratuita <b>Chronos</b> (Play Store, plug-and-play per notifiche, chiamate, ora e musica DJ!) oppure MacroDroid/Gadgetbridge (ANS <code>0x1811</code> / UART <code>6E400002</code>) o HTTP <code>/notify</code>.<br>Chiamata: <b>1x</b> Rifiuta &bull; <b>Hold</b> Rispondi. Musica DJ: <b>1x</b> Play/Pausa &bull; <b>2x</b> Succ.</p>"
@@ -6235,6 +7062,8 @@ void handleWebRoot() {
   html += F("> Jukebox automatico (suona 1 brano a rotazione di giorno)</label>");
   html += "<label>Intervallo Jukebox Automatico (minuti, 1-180)</label>"
           "<input type='number' name='jb_auto_min' min='1' max='180' value='" + String(jukeboxAutoMins) + "'>";
+  html += "<label>Intervallo Jingle Festivit&agrave; (minuti, 0=Spento, 1-180)</label>"
+          "<input type='number' name='hol_min' min='0' max='180' value='" + String(holidayCameoMins) + "'>";
   html += F("<label>Personalit&agrave; &amp; Ritmo Gag (Attesa tra una gag sonora e l'altra)</label>"
             "<select name='talk_lvl' style='width:100%;padding:8px;border:1.5px solid #000;background:#fff;font-size:14px'>"
             "<option value='0'");
@@ -6252,10 +7081,13 @@ void handleWebRoot() {
   html += "<label>Citt&agrave; Meteo (es. Roma, Milano, London,GB)</label>"
           "<input type='text' name='city' maxlength='39' value='" + htmlEscape(String(savedCity)) + "'>";
 
-  html += F("<label>OpenWeather API Key (lascia vuoto per mantenere l'attuale)</label>"
+  html += F("<label>OpenWeather API Key (opzionale &mdash; se vuota usa Open-Meteo Gratis!)</label>"
             "<input type='password' name='api_key' maxlength='59' placeholder='");
-  html += (savedApiKey.length() > 0) ? F("API Key gia salvata") : F("Inserisci API Key");
+  html += (savedApiKey.length() > 0) ? F("API Key salvata (lascia vuoto per mantenerla)") : F("Opzionale: vuoto = Open-Meteo Gratis!");
   html += F("'>");
+  if (savedApiKey.length() > 0) {
+    html += F("<label class='chk'><input type='checkbox' name='clear_api' value='1'> Rimuovi API Key e usa Open-Meteo Gratis</label>");
+  }
 
   html += F("<button class='btn btn-primary' type='submit'>Salva Impostazioni</button></div></form>");
 
@@ -6279,13 +7111,20 @@ void handleWebSave() {
     if (c.length() > 0 && !c.equals(String(savedCity))) {
       strncpy(savedCity, c.c_str(), sizeof(savedCity) - 1);
       savedCity[sizeof(savedCity) - 1] = '\0';
+      geoCacheValid = false; // Forza nuovo geocoding Open-Meteo per la nuova città!
       weatherChanged = true;
     }
   }
-  if (localServer.hasArg("api_key")) {
+  if (localServer.hasArg("clear_api")) {
+    savedApiKey = "";
+    weatherChanged = true;
+  } else if (localServer.hasArg("api_key")) {
     String k = localServer.arg("api_key");
     k.trim();
-    if (k.length() > 0 && k != savedApiKey) {
+    if (k == "-") {
+      savedApiKey = "";
+      weatherChanged = true;
+    } else if (k.length() > 0 && k != savedApiKey) {
       savedApiKey = k;
       weatherChanged = true;
     }
@@ -6312,6 +7151,7 @@ void handleWebSave() {
   socialProximityOnly = localServer.hasArg("soc_prox");
   bleEnabled = localServer.hasArg("ble_en");
   blePresenceAuto = localServer.hasArg("ble_pres");
+  bleOnlySmsWa = localServer.hasArg("ble_sms_wa");
   if (localServer.hasArg("ble_vip")) {
     String v = localServer.arg("ble_vip");
     v.trim();
@@ -6346,6 +7186,13 @@ void handleWebSave() {
   }
   if (jukeboxAutoEnabled != prevJbAuto || jukeboxAutoMins != prevJbMins) {
     lastAutoJukeboxTime = millis();
+  }
+  int prevHolMins = holidayCameoMins;
+  if (localServer.hasArg("hol_min")) {
+    holidayCameoMins = constrain(localServer.arg("hol_min").toInt(), 0, 180);
+  }
+  if (holidayCameoMins != prevHolMins) {
+    lastHolidayCameoTime = millis();
   }
   alarmEnabled = localServer.hasArg("alarm_en");
   alarmRepeatDaily = localServer.hasArg("alarm_rep");
@@ -6396,12 +7243,14 @@ void handleWebSave() {
   preferences.putBool("soc_prox", socialProximityOnly);
   preferences.putBool("ble_en", bleEnabled);
   preferences.putBool("ble_pres", blePresenceAuto);
+  preferences.putBool("ble_sms_wa", bleOnlySmsWa);
   preferences.putString("ble_vip", bleVipContacts);
   preferences.putInt("soc_rssi", socialRssiMin);
   preferences.putInt("desk_pos", myDeskPos);
   preferences.putBool("chime_en", hourlyChimeEnabled);
   preferences.putBool("jb_auto_en", jukeboxAutoEnabled);
   preferences.putInt("jb_auto_min", jukeboxAutoMins);
+  preferences.putInt("hol_min", holidayCameoMins);
   preferences.putBool("alarm_en", alarmEnabled);
   preferences.putInt("alarm_min", alarmTimeMin);
   preferences.putInt("alarm_snd", alarmSoundMode);
@@ -6409,10 +7258,11 @@ void handleWebSave() {
   preferences.putInt("oled_type", oledType);
   preferences.putBool("dual_touch", dualTouchEnabled);
   preferences.putBool("apds_en", apdsEnabled);
-  preferences.putBool("apds_dark", apdsDarkSleep);
+  preferences.putBool("apds_dark2", apdsDarkSleep);
   preferences.putInt("apds_rot", apdsRot);
   preferences.putString("city", savedCity);
   if (savedApiKey.length() > 0) preferences.putString("api_key", savedApiKey);
+  else                          preferences.remove("api_key");
   preferences.end();
 
   if (oledType != prevOledType && !oledIsOff) {
@@ -6471,8 +7321,8 @@ void handleWebAction() {
     else if (cmd == "story")      { petHappiness = min(100, petHappiness + 5); startRandomMiniStory(now); }
     else if (cmd == "knock")      { forceMood(MOOD_KNOCK); }
     else if (cmd == "bttf")       { forceMood(MOOD_BTTF); }
-    else if (cmd == "pet")        { petHappiness = min(100, petHappiness + 8); forceMood(MOOD_LOVE); }
-    else if (cmd == "cure")       { petIsSick = false; petHappiness = min(100, petHappiness + 18); forceMood(MOOD_OVERJOYED); redir = "/?cured=1"; }
+    else if (cmd == "pet")        { petHappiness = min(100, petHappiness + 8); addPetXp(5, true); forceMood(MOOD_LOVE); }
+    else if (cmd == "cure")       { petIsSick = false; petHappiness = min(100, petHappiness + 18); addPetXp(12, false); forceMood(MOOD_OVERJOYED); redir = "/?cured=1"; }
     else if (cmd == "music")      {
       petHappiness = min(100, petHappiness + 6);
       if (isSocialPeerReady()) { lastPartySyncTime = now; macNetSend(MN_PARTY, peerNodeId, 0, 0); }
@@ -6480,7 +7330,13 @@ void handleWebAction() {
     }
     else if (cmd == "magic")      { petHappiness = min(100, petHappiness + 6); forceMood(MOOD_MAGIC); }
     else if (cmd == "gaming")     { petHappiness = min(100, petHappiness + 5); forceMood(MOOD_GAMING); }
-    else if (cmd == "eat")        { petEnergy = min(100, petEnergy + 12); forceMood(MOOD_EAT); }
+    else if (cmd == "arcade")     startArcadeGame();
+    else if (cmd == "simon")      startSimonGame();
+    else if (cmd == "8ball")      { eightBallIdx = (uint8_t)(esp_random() % 20); lastEightBallMs = now; forceMood(MOOD_EIGHTBALL); }
+    else if (cmd == "about")      forceMood(MOOD_ABOUT_MAC);
+    else if (cmd == "saver")      forceMood(MOOD_SCREENSAVER);
+    else if (cmd == "soc_tug")    startTugOfWarAsInitiator();
+    else if (cmd == "eat")        { petEnergy = min(100, petEnergy + 12); addPetXp(6, false); forceMood(MOOD_EAT); }
     else if (cmd == "rps")        {
       petHappiness = min(100, petHappiness + 6);
       if (isSocialPeerReady()) startRpsBattleAsInitiator();
@@ -6544,6 +7400,11 @@ void handleWebAction() {
     else if (cmd == "starwars")   forceMood(MOOD_STARWARS);
     else if (cmd == "stranger")   forceMood(MOOD_STRANGER);
     else if (cmd == "matrix")     forceMood(MOOD_MATRIX);
+    else if (cmd == "xmas")       { forcedHoliday = 9; forceMood(MOOD_HOLIDAY); }
+    else if (cmd.startsWith("hol_")) {
+      int hId = cmd.substring(4).toInt();
+      if (hId >= 1 && hId <= 9) { forcedHoliday = (uint8_t)hId; forceMood(MOOD_HOLIDAY); }
+    }
     else if (cmd == "cool")       forceMood(MOOD_COOL);
     else if (cmd == "pingpong")   forceMood(MOOD_PINGPONG);
     else if (cmd == "sound")      triggerSound(SND_MAC_CHIME, 900);
@@ -6556,6 +7417,9 @@ void handleWebAction() {
     else if (cmd == "jb5")        startJukeboxSong(5);
     else if (cmd == "jb6")        startJukeboxSong(6);
     else if (cmd == "jb7")        startJukeboxSong(7);
+    else if (cmd == "jb8")        startJukeboxSong(8);
+    else if (cmd == "jb9")        startJukeboxSong(9);
+    else if (cmd == "jb10")       startJukeboxSong(10);
     else if (cmd == "chime_test") {
       triggerSound(SND_HOURLY_CHIME, 1250);
       forceMood(MOOD_CLOCK);
@@ -6681,6 +7545,10 @@ void handleWebNotify() {
     localServer.send(200, "text/plain", "IGNORED_MAIL");
     return;
   }
+  if (bleOnlySmsWa && type != "msg" && type != "sms" && type != "wa" && type != "whatsapp") {
+    localServer.send(200, "text/plain", "IGNORED_FILTER");
+    return;
+  }
   uint8_t icon = NICON_MSG;
   uint8_t catId = 4;
   if (type == "call")       { icon = NICON_CALL;  catId = 1; }
@@ -6738,18 +7606,75 @@ void setupLocalWebServer() {
   Serial.println(WiFi.localIP());
 }
 
-// 0=nessuna, 1=Capodanno, 2=Compleanno Mac 1984 (24 Gen), 3=San Valentino, 4=Halloween, 5=Natale
+// Algoritmo Gregoriano di Meeus/Jones/Butcher: calcola la data esatta di Pasqua per QUALSIASI anno!
+static void calcGregorianEaster(int year, int &outMonth, int &outDay) {
+  int a = year % 19;
+  int b = year / 100;
+  int c = year % 100;
+  int d = b / 4;
+  int e = b % 4;
+  int f = (b + 8) / 25;
+  int g = (b - f + 1) / 3;
+  int h = (19 * a + b - d - g + 15) % 30;
+  int i = c / 4;
+  int k = c % 4;
+  int l = (32 + 2 * e + 2 * i - h - k) % 7;
+  int m = (a + 11 * h + 22 * l) / 451;
+  outMonth = (h + l - 7 * m + 114) / 31;
+  outDay   = ((h + l - 7 * m + 114) % 31) + 1;
+}
+
+static int dateToDayOfYear(int year, int month, int day) {
+  static const int cumDays[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  bool leap = ((year % 4 == 0) && (year % 100 != 0 || year % 400 == 0));
+  int doy = cumDays[constrain(month, 1, 12) - 1] + day;
+  if (leap && month > 2) doy++;
+  return doy;
+}
+
+// Calendario Festività Automatico (via NTP + Pasqua/Carnevale calcolati da soli ogni anno!):
+// 0=Nessuna, 1=Capodanno (1-3 Gen), 2=Befana (4-6 Gen), 3=Compleanno Mac 1984 (24 Gen),
+// 4=San Valentino (12-15 Feb), 5=Carnevale (Pasqua -52..-47 gg), 6=Pasqua & Pasquetta (Pasqua -5..+1 gg),
+// 7=Ferragosto/Estate (10-16 Ago), 8=Halloween (25-31 Ott), 9=Natale (1-31 Dic)
 uint8_t getActiveHoliday() {
   struct tm ti;
   if (!getFastLocalTime(ti)) return 0;
+  int y = ti.tm_year + 1900;
   int m = ti.tm_mon + 1;
   int d = ti.tm_mday;
-  if (m == 1 && d == 1)  return 1;
-  if (m == 1 && d == 24) return 2;
-  if (m == 2 && d == 14) return 3;
-  if (m == 10 && d == 31) return 4;
-  if (m == 12 && d >= 24 && d <= 26) return 5;
+  if (m == 1 && d >= 1 && d <= 3)   return 1; // Capodanno
+  if (m == 1 && d >= 4 && d <= 6)   return 2; // Befana / Epifania
+  if (m == 1 && d == 24)            return 3; // Compleanno Macintosh 1984
+  if (m == 2 && d == 14)            return 4; // San Valentino (priorità il 14 Feb!)
+
+  // Calcolo automatico festività mobili (Carnevale & Pasqua)
+  int eM = 4, eD = 1;
+  calcGregorianEaster(y, eM, eD);
+  int doy = dateToDayOfYear(y, m, d);
+  int easterDoy = dateToDayOfYear(y, eM, eD);
+  if (doy >= (easterDoy - 52) && doy <= (easterDoy - 47)) return 5; // Carnevale (Giovedì -> Martedì Grasso)
+  if (m == 2 && d >= 12 && d <= 15)                       return 4; // San Valentino
+  if (doy >= (easterDoy - 5)  && doy <= (easterDoy + 1))  return 6; // Settimana di Pasqua & Pasquetta
+
+  if (m == 8  && d >= 10 && d <= 16) return 7; // Ferragosto / Estate
+  if (m == 10 && d >= 25 && d <= 31) return 8; // Settimana di Halloween
+  if (m == 12 && d >= 1  && d <= 31) return 9; // Tutto Dicembre = Natale!
   return 0;
+}
+
+const char* getHolidayName(uint8_t hol) {
+  switch (hol) {
+    case 1: return "Capodanno (1-3 Gen)";
+    case 2: return "Befana / Epifania (4-6 Gen)";
+    case 3: return "Compleanno Mac 1984 (24 Gen)";
+    case 4: return "San Valentino (12-15 Feb)";
+    case 5: return "Carnevale (Auto)";
+    case 6: return "Pasqua & Pasquetta (Auto)";
+    case 7: return "Ferragosto / Estate (10-16 Ago)";
+    case 8: return "Halloween (25-31 Ott)";
+    case 9: return "Natale (Dicembre)";
+    default: return "Nessuna (Calendario Auto)";
+  }
 }
 
 bool isWeatherDaytime() {
@@ -6790,6 +7715,150 @@ static void recoverI2cBus(int sdaPin, int sclPin) {
   delayMicroseconds(10);
   pinMode(sdaPin, INPUT_PULLUP);
   pinMode(sclPin, INPUT_PULLUP);
+}
+
+// =========================================================================
+// STATISTICHE TAMAGOTCHI (#5), MAGIC 8-BALL (#6), ARCADE (#7), SIMON (#8), TUG (#10)
+// =========================================================================
+const char* getPetRankTitle(uint32_t lv) {
+  if (lv >= 20) return "LEGGENDA 84";
+  if (lv >= 12) return "MAC PRO";
+  if (lv >= 7)  return "MAC SE/30";
+  if (lv >= 4)  return "MAC PLUS";
+  if (lv >= 2)  return "MAC 512K";
+  return "MAC 128K";
+}
+
+void savePetStatsNow() {
+  petStatsDirtyCnt = 0;
+  preferences.begin("mac-pet", false);
+  preferences.putUInt("pet_xp", petXp);
+  preferences.putUInt("pet_pets", petTotalPets);
+  preferences.putUShort("pet_days", petDaysAlive);
+  preferences.putShort("pet_yday", petLastYday);
+  preferences.putUShort("hi_arc", arcadeHighScore);
+  preferences.putUShort("hi_sim", simonHighScore);
+  preferences.end();
+}
+
+void addPetXp(uint16_t pts, bool isPetAction) {
+  uint32_t oldLv = 1 + (petXp / 100UL);
+  petXp += pts;
+  if (isPetAction) petTotalPets++;
+  uint32_t newLv = 1 + (petXp / 100UL);
+  petStatsDirtyCnt++;
+  if (newLv > oldLv) {
+    levelUpPending = true;
+    levelUpNewLv = newLv;
+    savePetStatsNow();
+  } else if (petStatsDirtyCnt >= 6) {
+    savePetStatsNow();
+  }
+}
+
+void startArcadeGame() {
+  unsigned long now = millis();
+  if (oledIsOff) setOledPower(true);
+  stopAudioStudio();
+  isPickedUp = false;
+  pickupChillMode = false;
+  isFallenSide = false;
+  arcMacY = 46.0f;
+  arcMacVy = 0.0f;
+  arcJumpsLeft = 2;
+  arcDashUntil = 0;
+  arcObsX[0] = 132.0f; arcObsType[0] = 0; arcObsScored[0] = false;
+  arcObsX[1] = 205.0f; arcObsType[1] = 1; arcObsScored[1] = false;
+  arcScore = 0;
+  arcGameOver = false;
+  arcGameOverMs = 0;
+  arcSpeed = 2.15f;
+  display.invertDisplay(false);
+  currentMood = MOOD_ARCADE_GAME;
+  nextMood = MOOD_ARCADE_GAME;
+  isTransitioning = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = 120000UL;
+  lastInteractionTime = now;
+  lastGagTime = now;
+  storyLen = 0; storyIdx = 0;
+  triggerSound(SND_ARCADE, 900);
+}
+
+void startSimonGame() {
+  unsigned long now = millis();
+  if (oledIsOff) setOledPower(true);
+  stopAudioStudio();
+  isPickedUp = false;
+  pickupChillMode = false;
+  isFallenSide = false;
+  simonLen = 1;
+  simonStep = 0;
+  simonSeq[0] = (uint8_t)(esp_random() % 5); // SOLO i 5 colori (0..4: Rosso/Verde/Blu/Giallo/Viola), MAI Mano!
+  simonPhase = apdsConnected ? 0 : 4;
+  simonPhaseMs = now;
+  simonExpectedCol = (int8_t)simonSeq[0];
+  simonGotCol = -1;
+  apdsResetInspectReq = true;
+  display.invertDisplay(false);
+  currentMood = MOOD_SIMON;
+  nextMood = MOOD_SIMON;
+  isTransitioning = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = apdsConnected ? 120000UL : 3200UL;
+  lastInteractionTime = now;
+  lastGagTime = now;
+  storyLen = 0; storyIdx = 0;
+  if (apdsConnected) triggerSound(SND_MAC_CHIME, 500);
+  else               triggerSound(SND_HMM, 450);
+}
+
+void startTugOfWarAsInitiator() {
+  unsigned long now = millis();
+  if (oledIsOff) setOledPower(true);
+  tugPos = 0;
+  tugStartMs = now;
+  tugFinished = false;
+  tugWon = false;
+  display.invertDisplay(false);
+  currentMood = MOOD_TUG_OF_WAR;
+  nextMood = MOOD_TUG_OF_WAR;
+  isTransitioning = false;
+  lidClose = 0.0f;
+  targetLidClose = 0.0f;
+  stateStartTime = now;
+  stateDuration = 16000UL;
+  lastInteractionTime = now;
+  lastGagTime = now;
+  storyLen = 0; storyIdx = 0;
+  if (isSocialPeerReady()) {
+    macNetSend(MN_TUG_START, peerNodeId, 0, 0);
+  }
+  triggerSound(SND_ARCADE, 650);
+}
+
+void handleTugPullLocal(unsigned long now) {
+  if (currentMood != MOOD_TUG_OF_WAR || tugFinished) return;
+  int8_t mySide = getEffectiveSide();
+  int16_t delta = (mySide == 1) ? -14 : 14; // Sinistra tira verso -100, Destra tira verso +100
+  tugPos = constrain((int16_t)(tugPos + delta), (int16_t)-100, (int16_t)100);
+  lastInteractionTime = now;
+  triggerSound(SND_PING, 65);
+  if (isSocialPeerReady()) {
+    macNetSend(MN_TUG_PULL, peerNodeId, delta, tugPos);
+  }
+  if ((mySide == 1 && tugPos <= -100) || (mySide == 2 && tugPos >= 100)) {
+    tugFinished = true;
+    tugWon = true;
+    if (isSocialPeerReady()) macNetSend(MN_TUG_END, peerNodeId, mySide, 0);
+    petHappiness = min(100, petHappiness + 12);
+    addPetXp(20, false);
+    forceMood(MOOD_OVERJOYED);
+  }
 }
 
 void setup() {
@@ -6836,22 +7905,72 @@ void setup() {
 
   bool forcePortal = false;
 
-  // Reset WiFi forzato se il touch è tenuto premuto all'accensione
-  if (digitalRead(TOUCH_PIN) == HIGH) {
-    forcePortal = true;
+  // Finestra di avvio (3,2 s) per Reset WiFi: dopo il boot i TTP223 si sono già autocalibrati,
+  // quindi basta toccare UNO qualsiasi dei due tasti (SX o DX) oppure ENTRAMBI durante il countdown!
+  {
+    const unsigned long WIFI_RESET_WIN_MS = 3200;
+    unsigned long winStart = millis();
+    uint8_t touchHoldTicks = 0;
+    unsigned long lastUiDraw = 0;
+
+    while ((millis() - winStart) < WIFI_RESET_WIN_MS) {
+      unsigned long nowW = millis();
+      bool t1 = (digitalRead(TOUCH_PIN) == HIGH);
+      bool t2 = (digitalRead(TOUCH2_PIN) == HIGH);
+
+      if (t1 || t2) {
+        if (touchHoldTicks < 10) touchHoldTicks++;
+        if (touchHoldTicks >= 3) { // ~60 ms di debounce anti-disturbo
+          forcePortal = true;
+          break;
+        }
+      } else {
+        touchHoldTicks = 0;
+      }
+
+      if (nowW - lastUiDraw >= 60) {
+        lastUiDraw = nowW;
+        unsigned long remMs = WIFI_RESET_WIN_MS - (nowW - winStart);
+        int barW = (int)((remMs * 104UL) / WIFI_RESET_WIN_MS);
+
+        display.clearDisplay();
+        display.drawRect(3, 10, 122, 51, SSD1306_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(17, 16);
+        display.print("AVVIO MACPLUS...");
+        display.setCursor(11, 30);
+        display.print("TOCCA = RESET WIFI");
+        display.drawRect(10, 46, 108, 7, SSD1306_WHITE);
+        if (barW > 0) display.fillRect(12, 48, barW, 3, SSD1306_WHITE);
+        flushOledDisplay();
+      }
+      delay(20);
+    }
+  }
+
+  if (forcePortal) {
     display.clearDisplay();
+    display.drawRect(3, 10, 122, 51, SSD1306_WHITE);
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
-    display.setCursor(18, 16);
-    display.print("RESET WIFI...");
-    display.setCursor(10, 32);
-    display.print("Connetti a:");
-    display.setCursor(10, 44);
-    display.print("MacPlus-Pet");
+    display.setCursor(25, 16);
+    display.print("RESET WIFI!");
+    display.setCursor(12, 30);
+    display.print("AP: MacPlus-Pet");
+    display.setCursor(12, 43);
+    display.print("IP: 192.168.4.1");
     flushOledDisplay();
 
+    // Avvia WIFI_STA prima di resettare così ESP32 cancella sempre le credenziali salvate in NVS!
+    WiFi.mode(WIFI_STA);
+    delay(80);
     wm.resetSettings();
     WiFi.disconnect(true, true);
+    preferences.begin("mac-pet", false);
+    preferences.remove("wifi_ssid");
+    preferences.remove("wifi_pass");
+    preferences.end();
     delay(1500);
   }
 
@@ -6878,6 +7997,7 @@ void setup() {
   socialProximityOnly = preferences.getBool("soc_prox", false);
   bleEnabled = preferences.getBool("ble_en", true);
   blePresenceAuto = preferences.getBool("ble_pres", true);
+  bleOnlySmsWa = preferences.getBool("ble_sms_wa", true);
   String vipStr = preferences.getString("ble_vip", "");
   strncpy(bleVipContacts, vipStr.c_str(), sizeof(bleVipContacts) - 1);
   bleVipContacts[sizeof(bleVipContacts) - 1] = '\0';
@@ -6886,6 +8006,7 @@ void setup() {
   hourlyChimeEnabled = preferences.getBool("chime_en", true);
   jukeboxAutoEnabled = preferences.getBool("jb_auto_en", true);
   jukeboxAutoMins = constrain(preferences.getInt("jb_auto_min", 20), 1, 180);
+  holidayCameoMins = constrain(preferences.getInt("hol_min", 5), 0, 180);
   alarmEnabled = preferences.getBool("alarm_en", false);
   alarmTimeMin = constrain(preferences.getInt("alarm_min", 7 * 60 + 30), 0, 1439);
   alarmSoundMode = constrain(preferences.getInt("alarm_snd", 0), 0, 5);
@@ -6893,8 +8014,16 @@ void setup() {
   oledType = constrain(preferences.getInt("oled_type", 0), 0, 1);
   dualTouchEnabled = preferences.getBool("dual_touch", false);
   apdsEnabled = preferences.getBool("apds_en", true);
-  apdsDarkSleep = preferences.getBool("apds_dark", false);
+  apdsDarkSleep = preferences.getBool("apds_dark2", true);
   apdsRot = constrain(preferences.getInt("apds_rot", 1), 0, 3);
+  savedWifiSsid = preferences.getString("wifi_ssid", "");
+  savedWifiPass = preferences.getString("wifi_pass", "");
+  petXp = preferences.getUInt("pet_xp", 0);
+  petTotalPets = preferences.getUInt("pet_pets", 0);
+  petDaysAlive = max<uint16_t>(1, preferences.getUShort("pet_days", 1));
+  petLastYday = preferences.getShort("pet_yday", -1);
+  arcadeHighScore = preferences.getUShort("hi_arc", 0);
+  simonHighScore = preferences.getUShort("hi_sim", 0);
   preferences.end();
   loadApdsColors();
 
@@ -6928,7 +8057,7 @@ void setup() {
   WiFi.setAutoReconnect(true);
   WiFi.persistent(true);
 
-  wm.setConnectTimeout(6);
+  wm.setConnectTimeout(10);
   wm.setConfigPortalTimeout(forcePortal ? 120 : 60);
   wm.setSaveParamsCallback(saveWiFiParamsCallback);
   wm.setAPCallback(configModeCallback);
@@ -6951,13 +8080,40 @@ void setup() {
   } else if (wm.getWiFiIsSaved()) {
     wm.setEnableConfigPortal(false);
     wifiOk = wm.autoConnect("MacPlus-Pet");
+  } else if (savedWifiSsid.length() > 0) {
+    // Ripristino automatico dal backup Preferences se NVS WiFi si è azzerata!
+    Serial.printf("WiFi: ripristino credenziali da backup Preferences (%s)...\n", savedWifiSsid.c_str());
+    WiFi.begin(savedWifiSsid.c_str(), savedWifiPass.c_str());
+    unsigned long t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 10000UL) {
+      delay(100);
+    }
+    wifiOk = (WiFi.status() == WL_CONNECTED);
   } else {
     // Prima accensione (nessun WiFi salvato): apre AP MacPlus-Pet per 60s (192.168.4.1), poi parte comunque offline + ESP-NOW!
     wm.setEnableConfigPortal(true);
     wifiOk = wm.startConfigPortal("MacPlus-Pet");
   }
 
+  wifi_config_t staConf = {};
+  bool nvsHasSsid = (esp_wifi_get_config(WIFI_IF_STA, &staConf) == ESP_OK && staConf.sta.ssid[0] != 0);
+  if (nvsHasSsid && savedWifiSsid.length() == 0) {
+    savedWifiSsid = String((const char*)staConf.sta.ssid);
+    savedWifiPass = String((const char*)staConf.sta.password);
+  }
+  wifiHasSavedCreds = wifiOk || wm.getWiFiIsSaved() || nvsHasSsid || (savedWifiSsid.length() > 0);
+
   if (wifiOk) {
+    String curSsid = WiFi.SSID();
+    String curPass = WiFi.psk();
+    if (curSsid.length() > 0 && (curSsid != savedWifiSsid || curPass != savedWifiPass)) {
+      savedWifiSsid = curSsid;
+      savedWifiPass = curPass;
+      preferences.begin("mac-pet", false);
+      preferences.putString("wifi_ssid", savedWifiSsid);
+      preferences.putString("wifi_pass", savedWifiPass);
+      preferences.end();
+    }
     configTime(0, 0, "pool.ntp.org", "time.google.com");
     setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
     tzset();
@@ -6967,6 +8123,11 @@ void setup() {
     startAsyncWeatherFetch();
     lastWeatherFetch = millis();
     nextWeatherAttempt = lastWeatherFetch + WEATHER_RETRY_INTERVAL;
+  } else if (wifiHasSavedCreds) {
+    // Avviato con router/hotspot momentaneamente assente: programma subito il watchdog di riconnessione automatica!
+    unsigned long bootNow = millis();
+    nextWifiReconnectMs = bootNow + 4000UL;
+    wifiReconnectingUntil = bootNow + 12000UL;
   }
   setupMacNet();  // Avvia ESP-NOW sia con WiFi connesso (stesso canale router) sia offline (canale 1)
   setupI2S();     // Avvia I2S + audioTask DOPO OLED e WiFi così l'avvio è sempre istantaneo e pulito
@@ -6977,6 +8138,7 @@ void setup() {
   lastAutoJukeboxTime = millis();
   nextStoryTime = millis() + (unsigned long)random(300000, 600000); // Prima mini-storia dopo 5-10 min
   triggerSound(SND_MAC_CHIME, 1000);
+  bootAboutPending = true;
   lastEmotionTick = millis();
   stateStartTime = millis();
   if (mpuConnected) {
@@ -7074,6 +8236,63 @@ void checkSensors(unsigned long now) {
   bool touch1Now = (digitalRead(TOUCH_PIN) == HIGH);
   bool touch2Now = dualTouchEnabled && (digitalRead(TOUCH2_PIN) == HIGH);
   static bool prevTouch1Raw = false;
+
+  // === CONTROLLI DIRETTI A ZERO LATENZA PER MINI-GIOCHI INTERATTIVI (#7 Arcade A/B, #8 Simon, #10 Tiro alla Fune) ===
+  if (currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_SIMON || currentMood == MOOD_TUG_OF_WAR) {
+    bool r1 = (touch1Now && !prevTouch1Raw);
+    bool r2 = (touch2Now && !lastTouch2State);
+    static unsigned long gameHoldStart = 0;
+    bool anyT = (touch1Now || touch2Now);
+    if (anyT) {
+      if (gameHoldStart == 0) gameHoldStart = now;
+    } else {
+      gameHoldStart = 0;
+    }
+
+    if (currentMood == MOOD_ARCADE_GAME) {
+      // Tasto SX (TOUCH_PIN) = Pulsante A (Salta / Doppio Salto) | Tasto DX (TOUCH2_PIN) = Pulsante B (Salto Alto + Dash!)
+      if (gameHoldStart > 0 && (now - gameHoldStart >= 750UL)) {
+        gameHoldStart = 0;
+        touchWaitRelease = true;
+        forceMood(MOOD_HAPPY);
+      } else if (r1) {
+        lastInteractionTime = now;
+        if (arcGameOver) {
+          if (now - arcGameOverMs >= 450UL) startArcadeGame();
+        } else if (arcJumpsLeft > 0) {
+          arcMacVy = -4.25f;
+          arcJumpsLeft--;
+          triggerSound(SND_PING, 65);
+        }
+      } else if (r2) {
+        lastInteractionTime = now;
+        if (arcGameOver) {
+          if (now - arcGameOverMs >= 450UL) startArcadeGame();
+        } else {
+          arcMacVy = -5.15f;
+          arcDashUntil = now + 380UL;
+          if (arcJumpsLeft > 0) arcJumpsLeft--;
+          triggerSound(SND_BOING, 130);
+        }
+      }
+    } else if (currentMood == MOOD_TUG_OF_WAR) {
+      // Ogni tap su SX o DX tira subito la corda verso di te!
+      if (r1 || r2) {
+        handleTugPullLocal(now);
+      }
+    } else if (currentMood == MOOD_SIMON) {
+      // Un tap qualsiasi esce da Simon Says in qualsiasi momento!
+      if ((r1 || r2) && (now - stateStartTime > 500UL)) {
+        touchWaitRelease = true;
+        forceMood(MOOD_IDLE);
+      }
+    }
+    prevTouch1Raw = touch1Now;
+    lastTouch2State = touch2Now;
+    lastTouchState = anyT;
+    pendingTapCount = 0;
+    return;
+  }
 
   // Rilevamento direzione carezza SX <-> DX e Super Coccole a 2 mani (solo se Doppio Touch attivo!)
   if (dualTouchEnabled && !isPickedUp && !pickupChillMode && !isFallenSide && !isTiltedNow && !alarmRinging && !thereminActive &&
@@ -7464,11 +8683,14 @@ void checkSensors(unsigned long now) {
       forceMood(MOOD_WINK);
     } else if (currentMood == MOOD_ASLEEP || currentMood == MOOD_SLEEPY) {
       petStreak = 0;
+      apdsSleepingByDark = false;
+      apdsDarkSinceMs = now;
       forceMood(MOOD_SURPRISED);
     } else {
       petStreak++;
       lastPetTime = now;
       petHappiness = min(100, petHappiness + 5);
+      addPetXp(4, true);
 
       if (petStreak >= 5) {
         petHappiness = max(20, petHappiness - 6);
@@ -7496,13 +8718,22 @@ void checkSensors(unsigned long now) {
     float ax, ay, az, gx, gy, gz;
     if (mpuReadAccelGyro(ax, ay, az, gx, gy, gz)) {
       float totalMag = sqrt(ax * ax + ay * ay + az * az);
+      // Varianza campione-campione (100 Hz): immune a drift di base/gyro! Su scrivania ~0.04, in mano >0.4/2.5!
+      static float prevRawAx = 0.0f, prevRawAy = 0.0f, prevRawAz = 0.0f;
+      static float prevRawGx = 0.0f, prevRawGy = 0.0f, prevRawGz = 0.0f;
+      static bool hasPrevRaw = false;
+      float accJitter  = hasPrevRaw ? (fabs(ax - prevRawAx) + fabs(ay - prevRawAy) + fabs(az - prevRawAz)) : 0.0f;
+      float gyroJitter = hasPrevRaw ? (fabs(gx - prevRawGx) + fabs(gy - prevRawGy) + fabs(gz - prevRawGz)) : 0.0f;
+      prevRawAx = ax; prevRawAy = ay; prevRawAz = az;
+      prevRawGx = gx; prevRawGy = gy; prevRawGz = gz;
+      hasPrevRaw = true;
 
-      // Calibrazione intelligente ritardata: attende MPU_BOOT_CALIB_DELAY_MS e poi che il Mac sia fermo
+      // Calibrazione intelligente ritardata: attende MPU_BOOT_CALIB_DELAY_MS e che sia davvero fermo (accel + gyro!)
       if (!mpuCalibrated) {
         if ((long)(now - mpuCalibAllowTime) >= 0) {
           if (calibHasPrev) {
             float diff = fabs(ax - calibPrevX) + fabs(ay - calibPrevY) + fabs(az - calibPrevZ);
-            if (diff < 0.75f && totalMag > 6.5f && totalMag < 13.5f) {
+            if (diff < 0.45f && gyroJitter < 3.0f && totalMag > 6.5f && totalMag < 13.5f) {
               calibSumX += ax; calibSumY += ay; calibSumZ += az;
               calibSumGx += gx; calibSumGy += gy; calibSumGz += gz;
               calibCount++;
@@ -7633,6 +8864,69 @@ void checkSensors(unsigned long now) {
         return;
       }
 
+      // Rilevamento SCUOTIMENTO INTENZIONALE MULTI-DIREZIONE -> MAGIC 8-BALL (#6, al posto degli occhi a spirale!)
+      // Servono 4 vere inversioni di direzione energiche in 950ms (2 scosse complete avanti-indietro):
+      // così sollevandolo, ruotandolo o con un singolo colpo sul muro (MOOD_SLAM) NON parte mai per sbaglio!
+      float shakeDynMag = sqrt(dynX * dynX + dynY * dynY + dynZ * dynZ);
+      static unsigned long shakeWinStartMs = 0;
+      static unsigned long lastShakePeakMs = 0;
+      static uint8_t shakePeakCount = 0;
+      static int8_t lastShakeSign = 0;
+      bool canShake8Ball = (currentMood != MOOD_EIGHTBALL && currentMood != MOOD_ARCADE_GAME &&
+                            currentMood != MOOD_SIMON && currentMood != MOOD_TUG_OF_WAR &&
+                            currentMood != MOOD_THEREMIN && currentMood != MOOD_ALARM &&
+                            (now - lastEightBallMs > 3000UL));
+      if (canShake8Ball) {
+        if (shakeWinStartMs > 0 && (now - shakeWinStartMs > 950UL)) {
+          shakePeakCount = 0;
+          shakeWinStartMs = 0;
+          lastShakeSign = 0;
+        }
+        bool shakePulse = (shakeDynMag > 6.8f || deltaMag > 6.5f || gyroMag > 210.0f);
+        if (shakePulse && (now - lastShakePeakMs >= 90UL)) {
+          int8_t curSign;
+          if (gyroMag > 210.0f && shakeDynMag <= 6.8f) {
+            curSign = (fabs(cGx) >= fabs(cGy) && fabs(cGx) >= fabs(cGz)) ? (cGx >= 0 ? 4 : -4)
+                    : ((fabs(cGy) >= fabs(cGz)) ? (cGy >= 0 ? 5 : -5) : (cGz >= 0 ? 6 : -6));
+          } else {
+            curSign = (fabs(dynX) >= fabs(dynY) && fabs(dynX) >= fabs(dynZ)) ? (dynX >= 0 ? 1 : -1)
+                    : ((fabs(dynY) >= fabs(dynZ)) ? (dynY >= 0 ? 2 : -2) : (dynZ >= 0 ? 3 : -3));
+          }
+          if (shakePeakCount == 0) {
+            shakeWinStartMs = now;
+            shakePeakCount = 1;
+            lastShakeSign = curSign;
+            lastShakePeakMs = now;
+          } else if (curSign != lastShakeSign) {
+            shakePeakCount++;
+            lastShakeSign = curSign;
+            lastShakePeakMs = now;
+          }
+        }
+        if (shakePeakCount >= 4 || deltaMag > 15.0f) {
+          shakePeakCount = 0;
+          shakeWinStartMs = 0;
+          lastEightBallMs = now;
+          apdsResetInspectReq = true;
+          if (oledIsOff) setOledPower(true);
+          isPickedUp = false;
+          pickupChillMode = false;
+          isFallenSide = false;
+          handHoldSamples = 0;
+          deskRestSamples = 0;
+          pickupCooldownUntil = now + 3500UL;
+          eightBallIdx = (uint8_t)(esp_random() % 20);
+          addPetXp(6, false);
+          forceMoodInstant(MOOD_EIGHTBALL);
+          return;
+        }
+      }
+
+      // Inibisce SLAM/SOLLEVAMENTO/CADUTA/INCLINAZIONE durante giochi interattivi e lettura risposta Magic 8-Ball!
+      if (currentMood == MOOD_ARCADE_GAME || currentMood == MOOD_SIMON || currentMood == MOOD_TUG_OF_WAR || currentMood == MOOD_EIGHTBALL) {
+        return;
+      }
+
       static unsigned long lastUpsideDownDropTime = 0;
       if (dotGravity < -0.65f) {
         if (currentMood != MOOD_SAD_MAC) {
@@ -7654,13 +8948,6 @@ void checkSensors(unsigned long now) {
           petHappiness = max(5, petHappiness - 3);
         }
       }
-      else if (!isPickedUp && deltaMag > 12.5f && currentMood != MOOD_DIZZY) {
-        if (oledIsOff) setOledPower(true);
-        isPickedUp = false;
-        pickupChillMode = false;
-        petHappiness = max(5, petHappiness - 20);
-        forceMood(MOOD_DIZZY);
-      }
       else if (!isPickedUp && gyroMag < 300.0f && (accel2D > slamThreshold)) {
         // Priorità assoluta: scatta subito anche se il polso ruota leggermente!
         unsigned long sinceSlam = now - lastSlamTriggerTime;
@@ -7676,7 +8963,8 @@ void checkSensors(unsigned long now) {
           triggerEyeSlam(dir, accel2D);
         }
       }
-      else if (!isPickedUp && deltaMag > 1.4f && accel2D <= slamThreshold && (now - lastInteractionTime > 1800)) {
+      else if (!isPickedUp && deltaMag > 1.4f && accel2D <= slamThreshold && (now - lastInteractionTime > 1800) &&
+               currentMood != MOOD_HOLIDAY && !jukeboxPlaying && !isHolidayJingleActive()) {
         // Colpetto sulla scrivania o movimento leggero
         if (oledIsOff || currentMood == MOOD_ASLEEP || currentMood == MOOD_SLEEPY) {
           if (oledIsOff) setOledPower(true);
@@ -7781,36 +9069,72 @@ void checkSensors(unsigned long now) {
         }
       }
 
+      // Rilevamento "fermo immobile su scrivania solida" (basato sul jitter, immune a bias gyro o calibrazione storta!)
+      bool solidDeskStill = (dotGravity > 0.78f && totalMag > 8.2f && totalMag < 11.6f) &&
+                            ((activeSound == SND_NONE)
+                               ? (accJitter < 0.30f && gyroJitter < 1.6f)
+                               : (accJitter < 0.90f && gyroJitter < 3.2f));
+      static uint16_t solidStillSamples = 0;
+
       // Rilevamento SOLLEVATO DA TERRA: in base all'Umore (petHappiness) può restare tranquillo (occhi inclinabili)
       // oppure entrare nell'escalation a 3 fasi (Sorpreso -> Si altera -> Furibondo)!
       if (isFallenSide) {
+        solidStillSamples = 0;
         // Sospende rilevamento sollevamento finché è sdraiato su un fianco
       } else if (!isPickedUp) {
         if (pickupChillMode) {
           // Modalità tranquilla in mano: occhi stabili che seguono l'inclinazione 2D finché non torna sul tavolo!
-          if (dotGravity > 0.972f && gyroMag < 2.2f && dynMag < 0.35f) {
+          if (dotGravity > 0.955f && gyroMag < 2.8f && dynMag < 0.35f) {
             chillDeskSamples++;
-            if (chillDeskSamples >= 35) { // Tornato fermo sul tavolo (~0,35s): pronto per una nuova scelta al prossimo sollevamento
-              pickupChillMode = false;
-              chillDeskSamples = 0;
-              handHoldSamples = 0;
-              liftImpulseTime = 0;
-              touchWaitRelease = (digitalRead(TOUCH_PIN) == HIGH) || (dualTouchEnabled && digitalRead(TOUCH2_PIN) == HIGH);
-              touchCooldownUntil = now + 500UL;
-              pickupCooldownUntil = now + 800UL;
-            }
           } else if (chillDeskSamples > 0) {
             chillDeskSamples--;
           }
+          if (solidDeskStill) {
+            if (solidStillSamples < 200) solidStillSamples++;
+          } else {
+            solidStillSamples = (solidStillSamples > 3) ? (solidStillSamples - 3) : 0;
+          }
+          if (chillDeskSamples >= 35 || solidStillSamples >= 65) {
+            if (solidStillSamples >= 65 && (dotGravity < 0.96f || gyroMag > 2.5f)) {
+              // Auto-riallineamento silenzioso dello zero se era calibrato storto o con drift gyro!
+              baseAx = ax; baseAy = ay; baseAz = az;
+              baseGx = gx; baseGy = gy; baseGz = gz;
+              gravX = ax; gravY = ay; gravZ = az;
+            }
+            pickupChillMode = false;
+            chillDeskSamples = 0;
+            solidStillSamples = 0;
+            handHoldSamples = 0;
+            liftImpulseTime = 0;
+            touchWaitRelease = (digitalRead(TOUCH_PIN) == HIGH) || (dualTouchEnabled && digitalRead(TOUCH2_PIN) == HIGH);
+            touchCooldownUntil = now + 500UL;
+            pickupCooldownUntil = now + 800UL;
+          }
         } else if ((long)(now - pickupCooldownUntil) >= 0 &&
             currentMood != MOOD_SLAM && currentMood != MOOD_SAD_MAC && currentMood != MOOD_DIZZY) {
+          if (solidDeskStill && dotGravity > 0.85f) {
+            if (solidStillSamples < 300) solidStillSamples++;
+            if (solidStillSamples >= 120) {
+              // Auto-correzione continua di eventuale bias giroscopio / base storta quando fermo sulla scrivania!
+              baseGx = baseGx * 0.98f + gx * 0.02f;
+              baseGy = baseGy * 0.98f + gy * 0.02f;
+              baseGz = baseGz * 0.98f + gz * 0.02f;
+              if (dotGravity < 0.97f) {
+                baseAx = baseAx * 0.985f + ax * 0.015f;
+                baseAy = baseAy * 0.985f + ay * 0.015f;
+                baseAz = baseAz * 0.985f + az * 0.015f;
+              }
+            }
+          } else {
+            solidStillSamples = 0;
+          }
           // 1. Impulso di sollevamento (anche dolce o diagonale!)
           if (rawDynY > 0.85f && fabs(rawDynY) > fabs(rawDynX) * 0.50f) {
             liftImpulseTime = now;
           }
           bool recentLift = (liftImpulseTime > 0 && (now - liftImpulseTime) > 80UL && (now - liftImpulseTime) < 1800UL);
           bool inHandMotion = (gyroMag > 3.0f || dynMag > 0.30f || tiltMag > 0.55f);
-          bool sustainedHold = (dotGravity > -0.65f) &&
+          bool sustainedHold = !solidDeskStill && (dotGravity > -0.65f) &&
                                (tiltMag > 1.25f ||
                                 (tiltMag > 0.70f && (gyroMag > 2.5f || dynMag > 0.25f)) ||
                                 gyroMag > 7.5f);
@@ -7822,7 +9146,7 @@ void checkSensors(unsigned long now) {
           } else if (sustainedHold) {
             handHoldSamples++;
             if (handHoldSamples >= 35) triggeredPickup = true; // ~0.35s tenuto sollevato/inclinato in mano
-          } else if (dotGravity > 0.968f && gyroMag < 2.2f && dynMag < 0.30f) {
+          } else if (solidDeskStill || (dotGravity > 0.968f && gyroMag < 2.2f && dynMag < 0.30f)) {
             if (handHoldSamples > 0) handHoldSamples--;
             if (liftImpulseTime > 0 && (now - liftImpulseTime) > 1800UL) liftImpulseTime = 0;
             // Lento tracking anti-drift termico del bias giroscopio SOLO quando è fermo immobile sul tavolo
@@ -7832,6 +9156,7 @@ void checkSensors(unsigned long now) {
           }
 
           if (triggeredPickup) {
+            solidStillSamples = 0;
             // Probabilità di entrare nei 3 stati guidata dall'Umore:
             // Umore basso (<45): 85% | Umore medio (45..74): 50% | Umore alto (>=75, coccolato): 25%
             int rageChance = (petHappiness < 45) ? 85 : ((petHappiness < 75) ? 50 : 25);
@@ -7858,30 +9183,38 @@ void checkSensors(unsigned long now) {
         lastInteractionTime = now;
         stateStartTime = now;
         stateDuration = 5000;
-        // Rileva eventuale discesa/urto di appoggio sulla scrivania per uscita rapida (~0,35s)
+        // Rileva eventuale discesa/urto di appoggio sulla scrivania per uscita rapida (~0,30s)
         if (rawDynY < -0.75f || deltaMag > 1.1f) {
           setDownImpulseTime = now;
         }
         bool recentSetDown = (setDownImpulseTime > 0 && (now - setDownImpulseTime) < 1500UL);
-        // Distinzione netta tra mano ferma a mezz'aria (micro-rotazioni >2 deg/s) e scrivania solida!
+        // 1) Appoggio normale rapido (~0,25–0,45s) se base & gyro sono allineati
         bool flatAndStillOnDesk;
         if (activeSound == SND_NONE) {
-          flatAndStillOnDesk = (dotGravity > 0.972f && gyroMag < 2.0f && dynMag < 0.35f && deltaMag < 0.50f);
+          flatAndStillOnDesk = (dotGravity > 0.945f && gyroMag < 3.5f && accJitter < 0.45f && deltaMag < 0.65f);
         } else {
-          // Con speaker attivo in Fase 3 tollera la micro-vibrazione ma pretende base ben dritta sul tavolo
-          flatAndStillOnDesk = (dotGravity > 0.965f && gyroMag < 5.5f && deltaMag < 1.25f);
+          // Con speaker attivo in Fase 3 tollera la micro-vibrazione ma pretende base dritta sul tavolo
+          flatAndStillOnDesk = (dotGravity > 0.92f && gyroMag < 7.0f && accJitter < 1.20f && deltaMag < 1.35f);
         }
         if (flatAndStillOnDesk) {
           deskRestSamples++;
         } else if (deskRestSamples > 0) {
           deskRestSamples = (deskRestSamples > 2) ? (deskRestSamples - 2) : 0;
         }
-        uint16_t restTarget = recentSetDown ? 25 : 50; // ~0.25s dopo appoggio deciso, ~0.50s se appoggiato dolcissimo
-        bool safetyTimeout = (now - pickedUpStartTime > 30000UL);
-        if (deskRestSamples >= restTarget || safetyTimeout) {
+        // 2) Rilevamento scrivania solida a ZERO JITTER (~0,65s): esce SEMPRE anche se base/gyro si erano starati!
+        if (solidDeskStill) {
+          if (solidStillSamples < 200) solidStillSamples++;
+        } else {
+          solidStillSamples = (solidStillSamples > 3) ? (solidStillSamples - 3) : 0;
+        }
+        uint16_t restTarget = recentSetDown ? 25 : 45;
+        bool solidAutoHeal  = (solidStillSamples >= 65);
+        bool safetyTimeout  = (now - pickedUpStartTime > 20000UL);
+        if (deskRestSamples >= restTarget || solidAutoHeal || safetyTimeout) {
           uint8_t reachedStage = pickupStage;
           isPickedUp = false;
           deskRestSamples = 0;
+          solidStillSamples = 0;
           handHoldSamples = 0;
           liftImpulseTime = 0;
           setDownImpulseTime = 0;
@@ -7889,7 +9222,13 @@ void checkSensors(unsigned long now) {
           touchWaitRelease = (digitalRead(TOUCH_PIN) == HIGH) || (dualTouchEnabled && digitalRead(TOUCH2_PIN) == HIGH);
           touchCooldownUntil = now + 800UL;
           pickupCooldownUntil = now + 1500UL;
-          if (flatAndStillOnDesk) {
+          if (solidAutoHeal && (dotGravity < 0.96f || gyroMag > 2.5f)) {
+            // Auto-riallineamento immediato dello zero su scrivania: impedisce qualsiasi loop infinito!
+            baseAx = ax; baseAy = ay; baseAz = az;
+            baseGx = gx; baseGy = gy; baseGz = gz;
+            gravX = ax; gravY = ay; gravZ = az;
+            Serial.println(F("MPU: auto-riallineamento zero su scrivania dopo appoggio!"));
+          } else if (flatAndStillOnDesk) {
             gravX = baseAx;
             gravY = baseAy;
             gravZ = baseAz;
@@ -7997,6 +9336,27 @@ static void handleSerialDiag(unsigned long now) {
     oledSendCmd1(0xC8);
     applyOledDriverConfig();
     Serial.printf("DIAG OLED switch -> oledType=%d\n", oledType);
+  } else if (cmd == 'C' || cmd == 'c') {
+    const char* cn[6] = {"Rosso", "Verde", "Blu", "Giallo", "Viola", "Mano"};
+    Serial.println(F("DIAG COLORS:"));
+    for (int i = 0; i < 6; i++) {
+      Serial.printf("  [%d] %-6s = (%d,%d,%d) custom=%d\n", i, cn[i], (int)apdsColors[i].r, (int)apdsColors[i].g, (int)apdsColors[i].b, apdsColors[i].custom ? 1 : 0);
+    }
+    if (apdsConnected) {
+      apdsWriteReg(0x80, 0x03);
+      apdsWriteReg(0x8F, 0x09); // 4x
+      delay(140);
+      uint8_t b4[8]; apdsReadBlock(0x94, b4, 8);
+      uint16_t c4 = b4[0] | (b4[1] << 8), r4 = b4[2] | (b4[3] << 8), g4 = b4[4] | (b4[5] << 8), bl4 = b4[6] | (b4[7] << 8);
+      apdsWriteReg(0x8F, 0x0A); // 16x
+      delay(140);
+      uint8_t b16[8]; apdsReadBlock(0x94, b16, 8);
+      uint16_t c16 = b16[0] | (b16[1] << 8), r16 = b16[2] | (b16[3] << 8), g16 = b16[4] | (b16[5] << 8), bl16 = b16[6] | (b16[7] << 8);
+      apdsWriteReg(0x8F, 0x09);
+      apdsWriteReg(0x80, 0x47);
+      Serial.printf("  LIVE 4x:  C=%u R=%u G=%u B=%u\n", (unsigned)c4, (unsigned)r4, (unsigned)g4, (unsigned)bl4);
+      Serial.printf("  LIVE 16x: C=%u R=%u G=%u B=%u\n", (unsigned)c16, (unsigned)r16, (unsigned)g16, (unsigned)bl16);
+    }
   } else if (cmd == 'M' || cmd == 'm') {
     Serial.printf("DIAG MPU: conn=%d cal=%d base=(%.2f,%.2f,%.2f) acc=(%.2f,%.2f,%.2f) gyro=%.1f picked=%d stage=%u mood=%d happ=%d\n",
                   mpuConnected ? 1 : 0, mpuCalibrated ? 1 : 0,
@@ -8014,6 +9374,15 @@ static void handleSerialDiag(unsigned long now) {
                   apdsConnected ? 1 : 0, apdsEnabled ? 1 : 0, okId ? 1 : 0,
                   id, en, st, (unsigned)pd, (unsigned)apdsClear,
                   (unsigned)apdsR, (unsigned)apdsG, (unsigned)apdsB, gs, (unsigned)gf, apdsLastGesture);
+  } else if (cmd == 'W' || cmd == 'w') {
+    wifi_config_t sc = {};
+    bool hasNvs = (esp_wifi_get_config(WIFI_IF_STA, &sc) == ESP_OK && sc.sta.ssid[0] != 0);
+    Serial.printf("DIAG WIFI: status=%d ip=%s rssi=%d savedFlag=%d wmSaved=%d nvsSsid=\"%s\" bakSsid=\"%s\" retries=%u t1=%d t2=%d\n",
+                  (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                  wifiHasSavedCreds ? 1 : 0, wm.getWiFiIsSaved() ? 1 : 0,
+                  hasNvs ? (const char*)sc.sta.ssid : "", savedWifiSsid.c_str(),
+                  (unsigned)wifiRetryCount,
+                  digitalRead(TOUCH_PIN) == HIGH ? 1 : 0, digitalRead(TOUCH2_PIN) == HIGH ? 1 : 0);
   } else if (cmd == 'A' || cmd == 'a') {
     savedVolume = 100;
     playWebSynthNote(880.0f, 900);
@@ -8044,8 +9413,22 @@ void loop() {
 
   bool wifiNow = (WiFi.status() == WL_CONNECTED);
   if (wifiNow && !wasWifiConnected) {
-    // WiFi / Tethering appena connesso dopo il boot: avvia subito NTP, Web Dashboard, MacNet e Meteo!
+    // WiFi / Tethering appena connesso (o riconnesso dopo caduta): riallinea NTP, Web Dashboard, mDNS, MacNet e Meteo!
     wasWifiConnected = true;
+    wifiHasSavedCreds = true;
+    wifiRetryCount = 0;
+    String curSsid = WiFi.SSID();
+    String curPass = WiFi.psk();
+    if (curSsid.length() > 0 && (curSsid != savedWifiSsid || curPass != savedWifiPass)) {
+      savedWifiSsid = curSsid;
+      savedWifiPass = curPass;
+      preferences.begin("mac-pet", false);
+      preferences.putString("wifi_ssid", savedWifiSsid);
+      preferences.putString("wifi_pass", savedWifiPass);
+      preferences.end();
+    }
+    Serial.print(F("OK: WiFi connesso -> IP "));
+    Serial.println(WiFi.localIP());
     if (!ntpConfigured) {
       configTime(0, 0, "pool.ntp.org", "time.google.com");
       setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
@@ -8054,11 +9437,40 @@ void loop() {
     }
     if (!webServerRunning) {
       setupLocalWebServer();
+    } else {
+      MDNS.end();
+      if (MDNS.begin(savedHostname)) {
+        MDNS.addService("http", "tcp", 80);
+      }
     }
     setupMacNet(); // Riallinea ESP-NOW al canale WiFi attivo
     nextWeatherAttempt = now + 2500UL; // Lascia 2,5s al tethering/DNS poi scarica subito il meteo!
   } else if (!wifiNow && wasWifiConnected) {
     wasWifiConnected = false;
+    wifiRetryCount = 0;
+    nextWifiReconnectMs = now + 3000UL;
+    wifiReconnectingUntil = now + 12000UL; // Protegge la radio da ESP-NOW per 12s durante la riconnessione!
+    Serial.println(F("WiFi disconnesso -> avvio watchdog riconnessione automatica..."));
+  } else if (!wifiNow && wifiHasSavedCreds && (long)(now - nextWifiReconnectMs) >= 0) {
+    // Watchdog riconnessione WiFi non bloccante (ogni 15s, con finestra radio pulita da 9s!)
+    wifiRetryCount++;
+    wifiReconnectingUntil = now + 9000UL;
+    nextWifiReconnectMs = now + 15000UL;
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
+    if ((wifiRetryCount % 3) == 0) {
+      // Ogni 3 tentativi resetta pulito lo stato STA e riscansiona tutti i canali!
+      Serial.printf("WiFi watchdog #%u: reset STA + WiFi.begin(%s)...\n", (unsigned)wifiRetryCount, savedWifiSsid.c_str());
+      WiFi.disconnect(false, false);
+      delay(40);
+      if (savedWifiSsid.length() > 0) WiFi.begin(savedWifiSsid.c_str(), savedWifiPass.c_str());
+      else                            WiFi.begin();
+    } else {
+      Serial.printf("WiFi watchdog #%u: riconnessione (%s)...\n", (unsigned)wifiRetryCount, savedWifiSsid.c_str());
+      if (savedWifiSsid.length() > 0) WiFi.begin(savedWifiSsid.c_str(), savedWifiPass.c_str());
+      else                            esp_wifi_connect();
+    }
   }
 
   if (webServerRunning) {
@@ -8067,7 +9479,7 @@ void loop() {
     setupLocalWebServer();
   }
 
-  if (wifiNow && savedApiKey.length() > 0 && !weatherFetchInProgress) {
+  if (wifiNow && !weatherFetchInProgress) {
     bool dueNormal = weatherValid && (now - lastWeatherFetch >= WEATHER_INTERVAL);
     bool dueRetry  = !weatherValid && ((long)(now - nextWeatherAttempt) >= 0);
     if (dueNormal || dueRetry) {
@@ -8077,9 +9489,20 @@ void loop() {
     }
   }
 
-  // Tick Motore Emotivo stile EMO (ogni 60 secondi)
+  // Tick Motore Emotivo stile EMO (ogni 60 secondi) + contatore giorni di vita NTP (#5)
   if (now - lastEmotionTick >= 60000UL) {
     lastEmotionTick = now;
+    struct tm dti;
+    if (getFastLocalTime(dti)) {
+      if (petLastYday < 0) {
+        petLastYday = (int16_t)dti.tm_yday;
+        savePetStatsNow();
+      } else if (petLastYday != (int16_t)dti.tm_yday) {
+        petLastYday = (int16_t)dti.tm_yday;
+        petDaysAlive++;
+        savePetStatsNow();
+      }
+    }
     if (oledIsOff || currentMood == MOOD_ASLEEP) {
       petEnergy = min(100, petEnergy + 3);
     } else {
@@ -8154,9 +9577,10 @@ void loop() {
 
   // Rintocco Carillon Orario automatico (allo scoccare di ogni ora esatta, solo di giorno con OLED acceso)
   static unsigned long lastChimeCheckMs = 0;
-  if (hourlyChimeEnabled && !oledIsOff && !cachedNightAudio &&
+  if (hourlyChimeEnabled && !oledIsOff && !cachedNightAudio && !apdsSleepingByDark &&
       !thereminActive && !jukeboxPlaying && !amsPlaying && !isPickedUp && !isFallenSide &&
       currentMood != MOOD_NOTIFY && currentMood != MOOD_SLAM &&
+      currentMood != MOOD_HOLIDAY && !isHolidayJingleActive() &&
       (now - lastChimeCheckMs >= 1000UL)) {
     lastChimeCheckMs = now;
     struct tm ti;
@@ -8172,21 +9596,26 @@ void loop() {
 
   // Jukebox Automatico Periodico (ogni N minuti configurabili da Dashboard, solo di giorno e se non occupato)
   if (jukeboxAutoEnabled && jukeboxAutoMins > 0 && savedVolume > 0 && talkLevel > 0 &&
-      !oledIsOff && !cachedNightAudio && !amsPlaying && !jukeboxPlaying && !thereminActive &&
+      !oledIsOff && !cachedNightAudio && !apdsSleepingByDark && !amsPlaying && !jukeboxPlaying && !thereminActive &&
       !alarmRinging && !isPickedUp && !isFallenSide && holdStage == 0 &&
       (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
     unsigned long jbPeriodMs = (unsigned long)jukeboxAutoMins * 60000UL;
     if (now - lastAutoJukeboxTime >= jbPeriodMs) {
-      // Sceglie un brano a rotazione casuale senza ripetere il precedente (include Natale/Auguri nei giorni di festa!)
+      // Sceglie un brano a rotazione casuale senza ripetere il precedente (a Dicembre include tutti e 4 i brani di Natale!)
       uint8_t hol = getActiveHoliday();
-      int8_t pool[8];
+      int8_t pool[14];
       int poolCount = 0;
       for (int8_t t = 0; t < 6; t++) pool[poolCount++] = t; // Marcia Imp, Popcorn, Stranger, Indy, Super Mario, Tetris
-      if (hol == 5) pool[poolCount++] = 6;                  // Jingle Bells a Natale
-      if (hol == 1 || hol == 2) pool[poolCount++] = 7;      // Tanti Auguri a Capodanno / Compleanno Mac
+      if (hol == 9) {
+        // Tutto Dicembre: inserisce i 4 brani natalizi (con doppia probabilità festiva!)
+        pool[poolCount++] = 6;  pool[poolCount++] = 8;
+        pool[poolCount++] = 9;  pool[poolCount++] = 10;
+        pool[poolCount++] = 6;  pool[poolCount++] = 8;
+      }
+      if (hol == 1 || hol == 3) pool[poolCount++] = 7;      // Tanti Auguri a Capodanno / Compleanno Mac
       int8_t pick = pool[esp_random() % poolCount];
       if (pick == lastAutoJukeboxTrack && poolCount > 1) {
-        pick = pool[(esp_random() % (poolCount - 1) + 1 + pick) % poolCount];
+        pick = pool[(esp_random() % (poolCount - 1) + 1) % poolCount];
       }
       lastAutoJukeboxTrack = pick;
       startJukeboxSong(pick);
@@ -8201,7 +9630,20 @@ void loop() {
 
   unsigned long elapsed = (now >= stateStartTime) ? (now - stateStartTime) : 0;
 
-  if (!isTransitioning && (holdStage == 0) && (elapsed >= stateDuration)) {
+  // Celebrazione automatica LEVEL UP con animazione + fanfara appena fuori da giochi/allarmi!
+  if (levelUpPending && !alarmRinging && !isPickedUp && !isFallenSide && !oledIsOff &&
+      currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_SIMON &&
+      currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_NOTIFY &&
+      currentMood != MOOD_LEVEL_UP) {
+    levelUpPending = false;
+    forceMoodInstant(MOOD_LEVEL_UP);
+    elapsed = 0;
+  }
+
+  bool audioLocked = (currentMood == MOOD_MUSIC && jukeboxPlaying) ||
+                     (currentMood == MOOD_HOLIDAY && isHolidayJingleActive()) ||
+                     (currentMood == MOOD_LEVEL_UP && activeSound == SND_LEVEL_UP);
+  if (!isTransitioning && (holdStage == 0) && !audioLocked && (elapsed >= stateDuration)) {
     scheduleNextMood();
     if (nextMood != currentMood) {
       isTransitioning = true;
@@ -8360,6 +9802,16 @@ void startRandomMiniStory(unsigned long now) {
 void scheduleNextMood() {
   unsigned long now = millis();
 
+  // Subito dopo il boot completo (finito Happy Mac o eventuale banner BLE/MacNet iniziale), mostra automaticamente "About Mac" una volta!
+  if (bootAboutPending) {
+    if (!alarmRinging && !isPickedUp && !isFallenSide && !apdsSleepingByDark) {
+      bootAboutPending = false;
+      lastInteractionTime = now;
+      nextMood = MOOD_ABOUT_MAC;
+      return;
+    }
+  }
+
   if (currentMood == MOOD_MUSIC && amsPlaying) {
     lastAmsDjCameoTime = now; // Pausa ~10s di espressioni tra un giro di cuffie DJ e il successivo
   }
@@ -8390,8 +9842,9 @@ void scheduleNextMood() {
     lastGagTime = now;
   }
 
-  // 1. Modalità Notte automatica (23:00 - 07:30 dopo 45s di quiete)
-  if (nightModeEnabled && isNightHours() && !pomodoroActive && (now - lastInteractionTime > 45000UL)) {
+  // 1. Modalità Notte automatica (23:00 - 07:30 dopo 45s di quiete) oppure Buio stanza rilevato da APDS-9960!
+  if ((apdsSleepingByDark && !pomodoroActive) ||
+      (nightModeEnabled && isNightHours() && !pomodoroActive && (now - lastInteractionTime > 45000UL))) {
     nextMood = (currentMood == MOOD_ASLEEP && random(100) < 12) ? MOOD_YAWN : MOOD_ASLEEP;
     return;
   }
@@ -8410,8 +9863,9 @@ void scheduleNextMood() {
     return;
   }
 
-  // 3. Easter Egg Festività (solo nei giorni speciali NTP)
-  if (getActiveHoliday() > 0 && (now - lastHolidayCameoTime >= HOLIDAY_CAMEO_INTERVAL) &&
+  // 3. Easter Egg Festività (intervallo configurabile da Dashboard `hol_min`, default ogni 5 minuti!)
+  if (holidayCameoMins > 0 && getActiveHoliday() > 0 &&
+      (lastHolidayCameoTime == 0 || (now - lastHolidayCameoTime >= (unsigned long)holidayCameoMins * 60000UL)) &&
       currentMood != MOOD_HOLIDAY && (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
     lastHolidayCameoTime = now;
     allowAutoSoundWindow = true;
@@ -8447,7 +9901,7 @@ void scheduleNextMood() {
       MOOD_BOULDER, MOOD_JAWS, MOOD_BTTF, MOOD_CRACKED, MOOD_CRT_OFF, MOOD_STRANGER, MOOD_ELEVEN,
       MOOD_HAPPY_MAC, MOOD_BOMB, MOOD_SLEEPY, MOOD_SURPRISED, MOOD_KNOCK,
       MOOD_OVERJOYED, MOOD_LASER_EYES,
-      MOOD_MUSIC, MOOD_GAMING, MOOD_MAGIC, MOOD_EAT, MOOD_SHY, MOOD_BORED
+      MOOD_MUSIC, MOOD_GAMING, MOOD_MAGIC, MOOD_EAT, MOOD_SHY, MOOD_BORED, MOOD_SCREENSAVER
     };
     static const int deckSize = (int)(sizeof(gagDeck) / sizeof(gagDeck[0]));
     static int deckIdx = deckSize;
@@ -8502,6 +9956,7 @@ void applyMoodTargets(enum Mood m) {
     dicePeerValue = -1;
     diceOutcomeScheduled = false;
   }
+  if (m != MOOD_HOLIDAY) forcedHoliday = 0;
   stateStartTime = millis();
   targetLidClose = 0.0f;
   targetEyeW = 36;
@@ -8582,14 +10037,43 @@ void applyMoodTargets(enum Mood m) {
       stateDuration = 5500;
       if (activeSound != SND_POMODORO_DONE) triggerSound(SND_MAC_CHIME, 450);
       break;
-    case MOOD_HOLIDAY:
-      stateDuration = 5500;
+    case MOOD_HOLIDAY: {
+      stateDuration = 7500;
+      lastGagTime = millis();
+      lastHolidayCameoTime = millis();
+      allowAutoSoundWindow = true;
       for (int i = 0; i < 12; i++) {
         weatherDropX[i] = random(4, 124);
-        weatherDropY[i] = random(0, 64);
+        weatherDropY[i] = random(10, 62);
       }
-      triggerSound(SND_GIGGLE, 700);
+      uint8_t holNow = (forcedHoliday > 0) ? forcedHoliday : getActiveHoliday();
+      if (holNow == 0) holNow = 9;
+      holidayVariant++;
+      // #11: Sincronizza la stessa festività anche sull'altro MacPlus via MacNet (anti-loop 10s)!
+      if (isSocialPeerReady() && (millis() - lastHolidaySyncTime > 10000UL)) {
+        lastHolidaySyncTime = millis();
+        macNetSend(MN_HOLIDAY_SYNC, peerNodeId, (int16_t)holNow, (int16_t)holidayVariant);
+      }
+      switch (holNow) {
+        case 1: triggerSound(SND_HOL_NEWYEAR,   6200); break; // Capodanno (Auld Lang Syne)
+        case 2: triggerSound(SND_HOL_BEFANA,    6000); break; // Befana (Marcetta fiabesca)
+        case 3: triggerSound(SND_HOL_BDAY,      6400); break; // Compleanno Mac 1984 (Tanti Auguri completo)
+        case 4: triggerSound(SND_HOL_VALENTINE, 6200); break; // San Valentino (Valzer carillon)
+        case 5: triggerSound(SND_HOL_CARNIVAL,  5800); break; // Carnevale (Circo & Tarantella)
+        case 6: triggerSound(SND_HOL_EASTER,    6200); break; // Pasqua (Campane di Primavera / Inno alla Gioia)
+        case 7: triggerSound(SND_HOL_SUMMER,    5800); break; // Estate / Ferragosto (Marimba tropicale)
+        case 8: triggerSound(SND_HOL_HALLOWEEN, 6400); break; // Halloween (Toccata in Re minore organo gotico!)
+        default: {
+          // Natale: ruota tra i 3 jingle completi (Jingle Bells, We Wish You, Deck the Halls)!
+          uint8_t jPick = holidayVariant % 3;
+          if (jPick == 0)      triggerSound(SND_XMAS_JINGLE, 5600);
+          else if (jPick == 1) triggerSound(SND_XMAS_BELLS,  6000);
+          else                 triggerSound(SND_XMAS_DECK,   5300);
+          break;
+        }
+      }
       break;
+    }
     case MOOD_WEATHER:
       stateDuration = 8000;
       // Inizializza subito le gocce dentro il riquadro meteo (40x36)
@@ -8702,6 +10186,41 @@ void applyMoodTargets(enum Mood m) {
       break;
     case MOOD_HOT_POTATO:
       stateDuration = 14000;
+      break;
+    case MOOD_ABOUT_MAC:
+      bootAboutPending = false;
+      stateDuration = 7800;
+      triggerSound(SND_MAC_CHIME, 650);
+      break;
+    case MOOD_EIGHTBALL:
+      stateDuration = 6800;
+      triggerSound(SND_DICE_ROLL, 1450);
+      break;
+    case MOOD_ARCADE_GAME:
+      stateDuration = 120000;
+      break;
+    case MOOD_SIMON:
+      stateDuration = apdsConnected ? 120000 : 3200;
+      break;
+    case MOOD_SCREENSAVER:
+      saverVariant = (saverVariant + 1) % 2;
+      stateDuration = 9500;
+      for (int i = 0; i < 4; i++) {
+        toastX[i] = 30.0f + i * 32.0f + random(0, 12);
+        toastY[i] = 10.0f + (i % 2) * 20.0f;
+      }
+      for (int i = 0; i < 20; i++) {
+        starX[i] = (float)random(-60, 61);
+        starY[i] = (float)random(-26, 27);
+        starZ[i] = (float)random(6, 48);
+      }
+      break;
+    case MOOD_TUG_OF_WAR:
+      stateDuration = 16000;
+      break;
+    case MOOD_LEVEL_UP:
+      stateDuration = 5400;
+      triggerSound(SND_LEVEL_UP, 2500);
       break;
   }
 }
@@ -9275,6 +10794,207 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
       } else {
         targetLidClose = (weatherCode >= 700 && weatherCode < 800) ? 0.55f : 0.15f;
         targetX = (int)(sin(now / 700.0f) * 8.0f);
+      }
+      break;
+    }
+    case MOOD_EIGHTBALL:
+      // Allo scoccare di 1,65s emerge il triangolo con suono magico!
+      if (elapsed >= 1650 && elapsed < 1700 && activeSound == SND_NONE) {
+        triggerSound(SND_MAGIC, 950);
+      }
+      break;
+    case MOOD_ARCADE_GAME: {
+      if (arcGameOver) {
+        if (now - arcGameOverMs > 5500UL) {
+          forceMood(MOOD_HAPPY);
+        }
+        break;
+      }
+      float dtS = frameDtScale;
+      // Gravità e salto fluido del mini-Mac (pavimento a y=46 -> piedi a y=58)
+      arcMacVy += 0.34f * dtS;
+      arcMacY += arcMacVy * dtS;
+      if (arcMacY >= 46.0f) {
+        arcMacY = 46.0f;
+        arcMacVy = 0.0f;
+        arcJumpsLeft = 2;
+      } else if (arcMacY < 13.0f) {
+        arcMacY = 13.0f;
+        if (arcMacVy < 0.0f) arcMacVy = 0.0f;
+      }
+      bool dashing = ((long)(arcDashUntil - now) > 0);
+      float curSpd = (arcSpeed + (dashing ? 1.25f : 0.0f)) * dtS;
+      for (int i = 0; i < 2; i++) {
+        arcObsX[i] -= curSpd;
+        if (!arcObsScored[i] && arcObsX[i] < 14.0f) {
+          arcObsScored[i] = true;
+          arcScore++;
+          arcSpeed = min(4.2f, 2.15f + (float)arcScore * 0.08f);
+          if (arcScore % 5 == 0) triggerSound(SND_HAPPY_TRILL, 360);
+        }
+        if (arcObsX[i] < -14.0f) {
+          float otherX = arcObsX[1 - i];
+          arcObsX[i] = max(132.0f, otherX + 66.0f + (float)random(0, 34));
+          arcObsType[i] = (uint8_t)random(0, 3); // 0=Floppy, 1=Bomba, 2=Nuvola aria
+          arcObsScored[i] = false;
+        }
+        // Controllo collisione (Dash con tasto B dona invulnerabilità breve!)
+        if (!dashing) {
+          float ox = arcObsX[i];
+          float oy = (arcObsType[i] == 2) ? 26.0f : 48.0f;
+          float oh = (arcObsType[i] == 2) ? 9.0f  : 10.0f;
+          if (ox < 27.0f && (ox + 9.0f) > 17.0f && (arcMacY + 11.0f) > oy && arcMacY < (oy + oh)) {
+            arcGameOver = true;
+            arcGameOverMs = now;
+            if (arcScore > arcadeHighScore) {
+              arcadeHighScore = arcScore;
+              savePetStatsNow();
+            }
+            addPetXp(min<uint16_t>(40, 4 + arcScore * 2), false);
+            petHappiness = min(100, petHappiness + 8);
+            triggerSound(SND_BONK, 420);
+            break;
+          }
+        }
+      }
+      stateStartTime = now;
+      break;
+    }
+    case MOOD_SIMON: {
+      if (!apdsConnected) break;
+      static const float SIMON_NOTES[5] = {523.25f, 659.25f, 783.99f, 880.00f, 1046.50f}; // Do5, Mi5, Sol5, La5, Do6
+      unsigned long pEl = now - simonPhaseMs;
+      if (simonPhase == 0) {
+        // Fase MOSTRA SEQUENZA: 900 ms per colore (650 ms acceso + 250 ms pausa)
+        uint8_t showIdx = (uint8_t)(pEl / 920UL);
+        static int8_t lastShownStep = -1;
+        if (pEl < 60UL) lastShownStep = -1;
+        if (showIdx < simonLen) {
+          if ((int8_t)showIdx != lastShownStep) {
+            lastShownStep = (int8_t)showIdx;
+            simonExpectedCol = (int8_t)simonSeq[showIdx];
+            playWebSynthNote(SIMON_NOTES[simonSeq[showIdx]], 420);
+          }
+        } else {
+          lastShownStep = -1;
+          simonPhase = 1; // Tocca al giocatore mostrare i colori!
+          simonStep = 0;
+          simonGotCol = -1;
+          simonExpectedCol = (int8_t)simonSeq[0];
+          simonPhaseMs = now;
+          apdsResetInspectReq = true;
+        }
+      } else if (simonPhase == 1) {
+        // Fase ASCOLTA: guarda la porta floppy in attesa del colore (0..4, Mano ignorata!)
+        if (simonGotCol >= 0) {
+          if (simonGotCol == (int8_t)simonSeq[simonStep]) {
+            playWebSynthNote(SIMON_NOTES[simonGotCol], 360);
+            simonPhase = 2; // Attende allontanamento card prima del passo successivo!
+            simonPhaseMs = now;
+            simonGotCol = -1;
+          } else {
+            // Colore sbagliato -> GAME OVER!
+            simonPhase = 4;
+            simonPhaseMs = now;
+            uint16_t score = (simonLen > 1) ? (simonLen - 1) : 0;
+            if (score > simonHighScore) {
+              simonHighScore = score;
+              savePetStatsNow();
+            }
+            addPetXp(5 + score * 5, false);
+            triggerSound(SND_SAD_MAC, 950);
+          }
+        } else if (pEl > 11000UL) {
+          // Timeout 11 secondi senza mostrare un colore -> fine partita
+          simonPhase = 4;
+          simonPhaseMs = now;
+          uint16_t score = (simonLen > 1) ? (simonLen - 1) : 0;
+          if (score > simonHighScore) {
+            simonHighScore = score;
+            savePetStatsNow();
+          }
+          triggerSound(SND_SAD_MAC, 850);
+        }
+      } else if (simonPhase == 2) {
+        // Attende che tu tolga la card (o 1,4s) prima di leggere il colore successivo!
+        if ((apdsProx < apdsBaseProx + 25 && pEl >= 420UL) || pEl >= 1450UL) {
+          simonStep++;
+          apdsResetInspectReq = true;
+          if (simonStep >= simonLen) {
+            // Round completato!
+            if (simonLen > simonHighScore) {
+              simonHighScore = simonLen;
+              savePetStatsNow();
+            }
+            addPetXp(10, false);
+            petHappiness = min(100, petHappiness + 6);
+            simonPhase = 3;
+            simonPhaseMs = now;
+            triggerSound(SND_HAPPY_TRILL, 600);
+          } else {
+            simonExpectedCol = (int8_t)simonSeq[simonStep];
+            simonGotCol = -1;
+            simonPhase = 1;
+            simonPhaseMs = now;
+          }
+        }
+      } else if (simonPhase == 3) {
+        // Breve festa "BRAVO!" poi aggiunge un nuovo colore alla sequenza!
+        if (pEl >= 1200UL) {
+          if (simonLen < 12) {
+            simonSeq[simonLen] = (uint8_t)(esp_random() % 5);
+            simonLen++;
+          }
+          simonStep = 0;
+          simonPhase = 0;
+          simonPhaseMs = now;
+        }
+      } else if (simonPhase == 4) {
+        if (pEl >= 3200UL) {
+          forceMood(MOOD_IDLE);
+        }
+      }
+      stateStartTime = now;
+      break;
+    }
+    case MOOD_SCREENSAVER: {
+      float dtS = frameDtScale;
+      if (saverVariant == 0) {
+        // Flying Toasters: planano in diagonale dall'alto-destra al basso-sinistra!
+        for (int i = 0; i < 4; i++) {
+          toastX[i] -= (1.15f + (i % 2) * 0.35f) * dtS;
+          toastY[i] += (0.52f + (i % 2) * 0.16f) * dtS;
+          if (toastX[i] < -20.0f || toastY[i] > 68.0f) {
+            toastX[i] = 118.0f + random(0, 32);
+            toastY[i] = 8.0f + random(0, 22);
+          }
+        }
+      } else {
+        // Starfield 3D Warp!
+        for (int i = 0; i < 20; i++) {
+          starZ[i] -= 1.25f * dtS;
+          if (starZ[i] <= 2.0f) {
+            starX[i] = (float)random(-60, 61);
+            starY[i] = (float)random(-26, 27);
+            starZ[i] = 48.0f;
+          }
+        }
+      }
+      break;
+    }
+    case MOOD_TUG_OF_WAR: {
+      if (!tugFinished && (now - tugStartMs >= 13500UL)) {
+        // Fine tempo (13,5s): vince chi ha tirato di più dalla sua parte!
+        tugFinished = true;
+        int8_t mySide = getEffectiveSide();
+        bool iWin = (mySide == 1) ? (tugPos <= 0) : (tugPos >= 0);
+        if (iWin) {
+          petHappiness = min(100, petHappiness + 10);
+          addPetXp(15, false);
+          forceMood(MOOD_OVERJOYED);
+        } else {
+          forceMood(MOOD_DIZZY);
+        }
       }
       break;
     }
@@ -10379,73 +12099,480 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       break;
     }
 
-    // --- EASTER EGG FESTIVITÀ (via data NTP) ---
+    // --- FESTIVITÀ AUTOMATICHE (Calendario NTP + Pasqua/Carnevale auto-calcolati — tutte in y=10..62!) ---
     case MOOD_HOLIDAY: {
-      uint8_t hol = getActiveHoliday();
+      uint8_t hol = (forcedHoliday > 0) ? forcedHoliday : getActiveHoliday();
+      if (hol == 0) hol = 9; // Fallback natalizio se lanciato manualmente senza NTP
+      uint8_t v2 = holidayVariant % 2;
+
       if (hol == 1) {
-        // 1 Gennaio: Fuochi d'artificio + BUON ANNO!
-        int r1 = (now / 35) % 18;
-        int r2 = ((now / 35) + 9) % 18;
-        for (int a = 0; a < 8; a++) {
-          float ang = a * (PI / 4.0f);
-          display.drawLine(28, 22, 28 + cos(ang) * r1, 22 + sin(ang) * r1, SSD1306_WHITE);
-          display.drawLine(100, 20, 100 + cos(ang) * r2, 20 + sin(ang) * r2, SSD1306_WHITE);
+        // 1. CAPODANNO (1-3 Gennaio): Fuochi d'artificio OPPURE Calici che brindano!
+        if (v2 == 0) {
+          int r1 = 3 + ((now / 38) % 16);
+          int r2 = 3 + (((now / 38) + 8) % 16);
+          int r3 = 2 + (((now / 45) + 5) % 12);
+          for (int a = 0; a < 8; a++) {
+            float ang = a * (PI / 4.0f);
+            display.drawLine(28, 26, 28 + (int)(cos(ang) * r1), 26 + (int)(sin(ang) * r1), SSD1306_WHITE);
+            display.drawLine(100, 25, 100 + (int)(cos(ang) * r2), 25 + (int)(sin(ang) * r2), SSD1306_WHITE);
+            display.drawPixel(64 + (int)(cos(ang) * r3), 20 + (int)(sin(ang) * r3), SSD1306_WHITE);
+          }
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(34, 49);
+          display.print("BUON ANNO!");
+        } else {
+          // Calici che brindano ("CIN CIN!") + bollicine!
+          int clink = (int)(fabs(sin(now / 260.0f)) * 5.0f);
+          int gxL = 44 + clink, gxR = 76 - clink;
+          display.drawRect(gxL, 22, 10, 14, SSD1306_WHITE);
+          display.fillRect(gxL + 2, 27, 6, 8, SSD1306_WHITE);
+          display.drawFastVLine(gxL + 5, 36, 10, SSD1306_WHITE);
+          display.drawFastHLine(gxL + 1, 46, 9, SSD1306_WHITE);
+          display.drawRect(gxR, 22, 10, 14, SSD1306_WHITE);
+          display.fillRect(gxR + 2, 27, 6, 8, SSD1306_WHITE);
+          display.drawFastVLine(gxR + 5, 36, 10, SSD1306_WHITE);
+          display.drawFastHLine(gxR + 1, 46, 9, SSD1306_WHITE);
+          if (clink >= 3) drawStar(64, 18, 6, 2, now / 160.0f);
+          for (int i = 0; i < 6; i++) {
+            int by = 44 - ((now / 45 + i * 7) % 30);
+            display.drawPixel(24 + i * 16, by, SSD1306_WHITE);
+          }
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(40, 52);
+          display.print("CIN CIN!!");
+        }
+      } else if (hol == 2) {
+        // 2. BEFANA / EPIFANIA (4-6 Gennaio): Befana in volo sulla scopa OPPURE Calza piena di dolcetti!
+        if (v2 == 0) {
+          // Befana che vola sulla scopa sotto la luna e le stelle!
+          int bx = -30 + (int)((elapsed * 175UL) / max(1UL, stateDuration));
+          int by = 26 + (int)(sin(now / 230.0f) * 4.0f);
+          // Luna crescente a destra + stelline
+          display.fillCircle(108, 19, 7, SSD1306_WHITE);
+          display.fillCircle(111, 17, 6, SSD1306_BLACK);
+          for (int i = 0; i < 6; i++) {
+            if (((now / 200) + i) % 2 == 0) display.drawPixel(10 + i * 18, 13 + (i % 2) * 5, SSD1306_WHITE);
+          }
+          // Scopa (manico + paglia dietro)
+          display.drawLine(bx, by + 8, bx + 28, by + 5, SSD1306_WHITE);
+          display.drawLine(bx, by + 9, bx + 28, by + 6, SSD1306_WHITE);
+          display.fillTriangle(bx, by + 8, bx - 9, by + 4, bx - 9, by + 13, SSD1306_WHITE);
+          // Scia magica di stelline dietro la scopa!
+          for (int s = 1; s <= 4; s++) {
+            int sx = bx - 10 - s * 6;
+            if (sx > 2 && sx < 126) display.drawPixel(sx, by + 8 + ((s % 2 == 0) ? -2 : 2), SSD1306_WHITE);
+          }
+          // Befana con mantello, sacco regali e cappello a punta!
+          display.fillCircle(bx + 9, by + 3, 4, SSD1306_WHITE);  // Sacco regali/caramelle
+          display.fillTriangle(bx + 12, by + 7, bx + 21, by + 7, bx + 16, by - 1, SSD1306_WHITE); // Mantello
+          display.fillCircle(bx + 18, by - 3, 3, SSD1306_WHITE); // Testa
+          display.fillTriangle(bx + 13, by - 5, bx + 23, by - 5, bx + 16, by - 13, SSD1306_WHITE); // Cappello a punta
+          // Tetti e camini in basso (y=50..62)
+          display.drawFastHLine(0, 62, 128, SSD1306_WHITE);
+          for (int tx = 10; tx < 118; tx += 34) {
+            display.drawRect(tx, 54, 18, 8, SSD1306_WHITE);
+            display.drawTriangle(tx - 2, 54, tx + 20, 54, tx + 9, 48, SSD1306_WHITE);
+            display.fillRect(tx + 14, 47, 3, 5, SSD1306_WHITE); // Camino!
+          }
+        } else {
+          // Calza della Befana dondolante piena di caramelle & stelline!
+          int sw = (int)(sin(now / 260.0f) * 3.0f);
+          int cx = 38 + sw;
+          // Bordo bianco + gamba della calza + piede
+          display.fillRoundRect(cx - 2, 16, 20, 6, 2, SSD1306_WHITE);
+          display.drawRoundRect(cx, 22, 16, 20, 2, SSD1306_WHITE);
+          display.fillRoundRect(cx, 38, 26, 13, 6, SSD1306_WHITE);
+          display.fillCircle(cx + 22, 44, 3, SSD1306_BLACK); // Punta decorativa
+          // Caramelle e bastoncino che sbucano da sopra la calza!
+          display.drawCircle(cx + 4, 13, 3, SSD1306_WHITE);
+          display.drawCircle(cx + 13, 12, 3, SSD1306_WHITE);
+          drawStar(20, 24, 5, 2, now / 200.0f);
+          drawStar(108, 22, 5, 2, -now / 200.0f);
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(70, 24); display.print("EVVIVA");
+          display.setCursor(70, 36); display.print("LA");
+          display.setCursor(66, 48); display.print("BEFANA!");
+        }
+      } else if (hol == 3) {
+        // 3. COMPLEANNO MACINTOSH 1984 (24 Gennaio — inquadrato in y=10..62!)
+        display.drawRoundRect(44, 18, 40, 32, 4, SSD1306_WHITE);
+        display.drawRoundRect(49, 22, 30, 18, 2, SSD1306_WHITE);
+        display.fillRect(56, 26, 2, 4, SSD1306_WHITE);
+        display.fillRect(70, 26, 2, 4, SSD1306_WHITE);
+        display.drawFastHLine(58, 35, 12, SSD1306_WHITE);
+        // 3 candeline accese sopra il Mac (y=10..18)
+        int flame = ((now / 120) % 2 == 0) ? 1 : 0;
+        for (int c = 0; c < 3; c++) {
+          int kx = 54 + c * 10;
+          display.drawFastVLine(kx, 13, 5, SSD1306_WHITE);
+          display.fillCircle(kx + ((c % 2 == 0) ? flame : -flame), 11, 1, SSD1306_WHITE);
+        }
+        drawStar(22, 26, 5, 2, now / 220.0f);
+        drawStar(106, 26, 5, 2, -now / 220.0f);
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(22, 53);
+        display.print("HAPPY MAC 1984!");
+      } else if (hol == 4) {
+        // 4. SAN VALENTINO (12-15 Febbraio): Occhi a cuore OPPURE Freccia di Cupido!
+        if (v2 == 0) {
+          float pulse = sin((now % 650) / 650.0f * PI);
+          int r = 12 + (int)(pulse * 3.0f);
+          drawHeart(38, 36, r);
+          drawHeart(90, 36, r);
+          for (int i = 0; i < 6; i++) {
+            int hy = max(12, (int)weatherDropY[i]);
+            drawHeart((int)weatherDropX[i], hy, 3);
+          }
+        } else {
+          // Grande cuore al centro colpito dalla freccia di Cupido + "TI AMO!"
+          int hit = (elapsed > 1400) ? 1 : 0;
+          int pulse = hit ? (((now / 220) % 2 == 0) ? 2 : 0) : 0;
+          drawHeart(64, 34, 13 + pulse);
+          int ax = hit ? 64 : (-10 + (int)((elapsed * 74UL) / 1400UL));
+          display.drawLine(ax - 24, 24, ax + 22, 40, SSD1306_WHITE);
+          display.drawLine(ax - 24, 25, ax + 22, 41, SSD1306_WHITE);
+          display.fillTriangle(ax + 24, 41, ax + 17, 36, ax + 19, 44, SSD1306_WHITE); // Punta freccia
+          display.drawLine(ax - 24, 24, ax - 29, 21, SSD1306_WHITE); // Piume
+          display.drawLine(ax - 24, 24, ax - 28, 29, SSD1306_WHITE);
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(43, 52);
+          display.print("TI AMO!");
+        }
+      } else if (hol == 5) {
+        // 5. CARNEVALE (Auto-calcolato da Pasqua!): Maschera Veneziana OPPURE Cappello da Giullare!
+        if (v2 == 0) {
+          // Maschera veneziana festosa sugli occhi + pioggia di coriandoli!
+          int bob = (int)(sin(now / 210.0f) * 2.0f);
+          display.fillRoundRect(16, 20 + bob, 96, 26, 12, SSD1306_WHITE);
+          display.fillTriangle(16, 24 + bob, 8, 15 + bob, 26, 20 + bob, SSD1306_WHITE);
+          display.fillTriangle(112, 24 + bob, 120, 15 + bob, 102, 20 + bob, SSD1306_WHITE);
+          display.fillCircle(64, 48 + bob, 9, SSD1306_BLACK); // Taglio naso
+          // Fori occhi con pupille felici che guardano intorno
+          display.fillRoundRect(26, 26 + bob, 28, 14, 6, SSD1306_BLACK);
+          display.fillRoundRect(74, 26 + bob, 28, 14, 6, SSD1306_BLACK);
+          int px = (int)(sin(now / 320.0f) * 4.0f);
+          display.fillCircle(40 + px, 33 + bob, 3, SSD1306_WHITE);
+          display.fillCircle(88 + px, 33 + bob, 3, SSD1306_WHITE);
+          for (int i = 0; i < 12; i++) {
+            int cy = max(11, (int)weatherDropY[i]);
+            display.fillRect((int)weatherDropX[i], cy, 2, 2, SSD1306_WHITE);
+          }
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(34, 52);
+          display.print("CARNEVALE!");
+        } else {
+          // Cappello da Giullare a 3 punte con campanellini dondolanti + occhi allegri!
+          int sw = (int)(sin(now / 180.0f) * 4.0f);
+          display.fillTriangle(44, 28, 64, 28, 28 + sw, 14, SSD1306_WHITE);
+          display.fillTriangle(52, 28, 76, 28, 64, 11, SSD1306_WHITE);
+          display.fillTriangle(64, 28, 84, 28, 100 - sw, 14, SSD1306_WHITE);
+          display.fillCircle(28 + sw, 14, 3, SSD1306_WHITE);
+          display.fillCircle(64, 11, 3, SSD1306_WHITE);
+          display.fillCircle(100 - sw, 14, 3, SSD1306_WHITE);
+          // Occhi felici sotto il cappello
+          display.fillCircle(44, 42, 10, SSD1306_WHITE);
+          display.fillCircle(44, 46, 9, SSD1306_BLACK);
+          display.fillCircle(84, 42, 10, SSD1306_WHITE);
+          display.fillCircle(84, 46, 9, SSD1306_BLACK);
+          for (int i = 0; i < 10; i++) {
+            display.fillRect((int)weatherDropX[i], max(11, (int)weatherDropY[i]), 2, 2, SSD1306_WHITE);
+          }
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(28, 53);
+          display.print("EVVIVA FESTA!");
+        }
+      } else if (hol == 6) {
+        // 6. PASQUA & PASQUETTA (Auto-calcolata ogni anno!): Coniglietto Pasquale OPPURE Uovo che si schiude con pulcino!
+        if (v2 == 0) {
+          // Coniglietto Pasquale che salta allegro + "BUONA PASQUA!"
+          int hop = (int)(fabs(sin(now / 220.0f)) * 7.0f);
+          int cy = 40 - hop;
+          // Orecchie lunghe
+          display.fillRoundRect(25, cy - 22, 6, 16, 3, SSD1306_WHITE);
+          display.drawFastVLine(28, cy - 19, 10, SSD1306_BLACK);
+          display.fillRoundRect(37, cy - 22, 6, 16, 3, SSD1306_WHITE);
+          display.drawFastVLine(40, cy - 19, 10, SSD1306_BLACK);
+          // Testa + corpicino + codina
+          display.fillCircle(34, cy - 3, 9, SSD1306_WHITE);
+          display.fillCircle(34, cy + 10, 10, SSD1306_WHITE);
+          display.fillCircle(23, cy + 12, 3, SSD1306_WHITE);
+          display.fillCircle(31, cy - 5, 1, SSD1306_BLACK);
+          display.fillCircle(37, cy - 5, 1, SSD1306_BLACK);
+          display.drawPixel(34, cy - 2, SSD1306_BLACK);
+          // Uovo decorato accanto al coniglietto
+          display.drawRoundRect(58, 42, 12, 16, 5, SSD1306_WHITE);
+          display.drawLine(59, 50, 64, 47, SSD1306_WHITE);
+          display.drawLine(64, 47, 69, 50, SSD1306_WHITE);
+          // Scritta festosa
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(76, 22); display.print("BUONA");
+          display.setCursor(74, 34); display.print("PASQUA!");
+          drawStar(96, 50, 5, 2, now / 220.0f);
+        } else {
+          // Uovo di Pasqua decorato che trema -> si schiude e spunta il PULCINO!
+          if (elapsed < 2200) {
+            int sh = ((now / 75) % 2 == 0) ? -2 : 2;
+            int ex = 64 + sh;
+            display.drawCircle(ex, 40, 16, SSD1306_WHITE);
+            display.drawCircle(ex, 35, 13, SSD1306_WHITE);
+            // Decorazione a zig-zag dell'uovo
+            display.drawLine(ex - 13, 38, ex - 6, 33, SSD1306_WHITE);
+            display.drawLine(ex - 6, 33, ex, 38, SSD1306_WHITE);
+            display.drawLine(ex, 38, ex + 6, 33, SSD1306_WHITE);
+            display.drawLine(ex + 6, 33, ex + 13, 38, SSD1306_WHITE);
+          } else {
+            // Guscio aperto in basso + pulcino che spunta e sbatte le alette!
+            float pop = min(1.0f, (elapsed - 2200) / 500.0f);
+            int py = 36 - (int)(pop * 10.0f);
+            int wing = ((now / 150) % 2 == 0) ? -3 : 2;
+            display.fillCircle(64, py, 9, SSD1306_WHITE); // Testa pulcino
+            display.drawPixel(61, py - 2, SSD1306_BLACK);
+            display.drawPixel(67, py - 2, SSD1306_BLACK);
+            display.fillTriangle(62, py + 1, 66, py + 1, 64, py + 4, SSD1306_BLACK); // Becco
+            display.drawLine(55, py + 3, 47, py + wing, SSD1306_WHITE); // Aletta SX
+            display.drawLine(73, py + 3, 81, py + wing, SSD1306_WHITE); // Aletta DX
+            // Guscio spezzato sotto
+            display.fillRoundRect(48, 41, 32, 16, 7, SSD1306_WHITE);
+            display.fillTriangle(48, 41, 56, 46, 64, 41, SSD1306_BLACK);
+            display.fillTriangle(64, 41, 72, 46, 80, 41, SSD1306_BLACK);
+            drawStar(24, 24, 5, 2, now / 200.0f);
+            drawStar(104, 24, 5, 2, -now / 200.0f);
+            display.setTextSize(1);
+            display.setTextColor(SSD1306_WHITE);
+            display.setCursor(44, 54);
+            display.print("PIO PIO!");
+          }
+        }
+      } else if (hol == 7) {
+        // 7. FERRAGOSTO / ESTATE (10-16 Agosto): Sole con occhiali da sole + onde del mare!
+        float rot = now / 380.0f;
+        int sx = 34, sy = 28;
+        display.fillCircle(sx, sy, 10, SSD1306_WHITE);
+        for (int r = 0; r < 8; r++) {
+          float ang = rot + r * (PI / 4.0f);
+          display.drawLine(sx + (int)(cos(ang) * 12), sy + (int)(sin(ang) * 12),
+                           sx + (int)(cos(ang) * 16), sy + (int)(sin(ang) * 16), SSD1306_WHITE);
+        }
+        // Occhiali da sole fighi sul sole!
+        display.fillRect(sx - 7, sy - 3, 6, 4, SSD1306_BLACK);
+        display.fillRect(sx + 1, sy - 3, 6, 4, SSD1306_BLACK);
+        display.drawFastHLine(sx - 1, sy - 2, 2, SSD1306_BLACK);
+        display.drawFastHLine(sx - 3, sy + 4, 6, SSD1306_BLACK);
+        // Onde del mare animate in basso (y=48..60)
+        for (int x = 4; x < 124; x += 2) {
+          int wy1 = 51 + (int)(sin((x / 9.0f) + (now / 220.0f)) * 2.5f);
+          int wy2 = 57 + (int)(sin((x / 9.0f) - (now / 260.0f)) * 2.5f);
+          display.drawPixel(x, wy1, SSD1306_WHITE);
+          display.drawPixel(x, wy2, SSD1306_WHITE);
         }
         display.setTextSize(1);
         display.setTextColor(SSD1306_WHITE);
-        display.setCursor(34, 48);
-        display.print("BUON ANNO!");
-      } else if (hol == 2) {
-        // 24 Gennaio: Compleanno Macintosh 1984!
-        display.drawRoundRect(42, 6, 44, 40, 5, SSD1306_WHITE);
-        display.drawRoundRect(47, 11, 34, 22, 2, SSD1306_WHITE);
-        display.fillRect(55, 16, 2, 4, SSD1306_WHITE);
-        display.fillRect(71, 16, 2, 4, SSD1306_WHITE);
-        display.drawFastHLine(57, 26, 14, SSD1306_WHITE);
-        // Candeline animate sopra il Mac
-        int flame = ((now / 120) % 2 == 0) ? 1 : 0;
-        display.drawFastVLine(56, 2, 4, SSD1306_WHITE);
-        display.drawPixel(56, 1 - flame, SSD1306_WHITE);
-        display.drawFastVLine(72, 2, 4, SSD1306_WHITE);
-        display.drawPixel(72, 1 + flame, SSD1306_WHITE);
-        display.setTextSize(1);
-        display.setCursor(28, 52);
-        display.print("HAPPY MAC 1984");
-      } else if (hol == 3) {
-        // 14 Febbraio: San Valentino (occhi a cuore + cuori che cadono)
-        float pulse = sin((now % 650) / 650.0f * PI);
-        int r = 13 + (int)(pulse * 3.0f);
-        drawHeart(38, 34, r);
-        drawHeart(90, 34, r);
-        for (int i = 0; i < 6; i++) {
-          drawHeart((int)weatherDropX[i], (int)weatherDropY[i], 3);
+        display.setCursor(66, 20); display.print("BUONA");
+        display.setCursor(64, 32); display.print("ESTATE!");
+      } else if (hol == 8) {
+        // 8. HALLOWEEN (25-31 Ottobre): Zucca Jack-o'-Lantern + pipistrelli OPPURE Fantasmino "BOO!!"
+        if (v2 == 0) {
+          int flick = ((now / 110) % 3 == 0) ? 1 : 0;
+          display.drawCircle(64, 39, 19, SSD1306_WHITE);
+          display.drawCircle(56, 39, 16, SSD1306_WHITE);
+          display.drawCircle(72, 39, 16, SSD1306_WHITE);
+          display.fillRect(62, 15, 5, 6, SSD1306_WHITE); // Picciolo
+          if (!flick) {
+            display.fillTriangle(50, 35, 58, 35, 54, 28, SSD1306_WHITE);
+            display.fillTriangle(70, 35, 78, 35, 74, 28, SSD1306_WHITE);
+          } else {
+            display.drawTriangle(50, 35, 58, 35, 54, 28, SSD1306_WHITE);
+            display.drawTriangle(70, 35, 78, 35, 74, 28, SSD1306_WHITE);
+          }
+          display.drawLine(50, 45, 57, 50, SSD1306_WHITE);
+          display.drawLine(57, 50, 64, 45, SSD1306_WHITE);
+          display.drawLine(64, 45, 71, 50, SSD1306_WHITE);
+          display.drawLine(71, 50, 78, 45, SSD1306_WHITE);
+          int batX = (now / 22) % 128;
+          int wing = ((now / 85) % 2 == 0) ? -4 : 4;
+          display.drawLine(batX - 7, 15 + wing, batX, 15, SSD1306_WHITE);
+          display.drawLine(batX, 15, batX + 7, 15 + wing, SSD1306_WHITE);
+        } else {
+          // Fantasmino buffo fluttuante + "BOO!!"
+          int gx = 38 + (int)(sin(now / 340.0f) * 8.0f);
+          int gy = 26 + (int)(sin(now / 210.0f) * 4.0f);
+          display.fillCircle(gx, gy, 13, SSD1306_WHITE);
+          display.fillRect(gx - 13, gy, 27, 16, SSD1306_WHITE);
+          // Fondo ondulato del lenzuolino
+          for (int wv = 0; wv < 3; wv++) {
+            display.fillCircle(gx - 9 + wv * 9, gy + 16, 4, SSD1306_BLACK);
+          }
+          // Occhi spettrali & boccuccia a O
+          display.fillCircle(gx - 5, gy - 2, 3, SSD1306_BLACK);
+          display.fillCircle(gx + 5, gy - 2, 3, SSD1306_BLACK);
+          display.fillCircle(gx, gy + 6, 3, SSD1306_BLACK);
+          display.setTextSize(2);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(68, 25 + (((now / 180) % 2 == 0) ? -2 : 2));
+          display.print("BOO!");
         }
-      } else if (hol == 4) {
-        // 31 Ottobre: Halloween (zucca + pipistrello)
-        display.drawCircle(64, 38, 20, SSD1306_WHITE);
-        display.fillRect(62, 13, 5, 6, SSD1306_WHITE);
-        display.fillTriangle(51, 33, 59, 33, 55, 26, SSD1306_WHITE);
-        display.fillTriangle(69, 33, 77, 33, 73, 26, SSD1306_WHITE);
-        display.drawLine(51, 44, 57, 49, SSD1306_WHITE);
-        display.drawLine(57, 49, 64, 44, SSD1306_WHITE);
-        display.drawLine(64, 44, 71, 49, SSD1306_WHITE);
-        display.drawLine(71, 49, 77, 44, SSD1306_WHITE);
-        int batX = (now / 25) % 128;
-        int wing = ((now / 90) % 2 == 0) ? -4 : 4;
-        display.drawLine(batX - 6, 10 + wing, batX, 10, SSD1306_WHITE);
-        display.drawLine(batX, 10, batX + 6, 10 + wing, SSD1306_WHITE);
       } else {
-        // 24-26 Dicembre: Natale (cappello di Babbo Natale + neve)
-        display.fillRoundRect(leftX, eyeY + 6, w, h - 6, 8, SSD1306_WHITE);
-        display.fillRoundRect(rightX, eyeY + 6, w, h - 6, 8, SSD1306_WHITE);
-        display.fillCircle(leftX + (w / 2), baseCenterY + 3, 5, SSD1306_BLACK);
-        display.fillCircle(rightX + (w / 2), baseCenterY + 3, 5, SSD1306_BLACK);
-        // Cappello natalizio sopra la testa
-        display.fillTriangle(42, 16, 86, 16, 68, 2, SSD1306_WHITE);
-        display.fillRoundRect(38, 14, 52, 5, 2, SSD1306_WHITE);
-        display.fillCircle(72, 4, 3, SSD1306_WHITE);
-        for (int i = 0; i < 12; i++) {
-          display.fillCircle((int)weatherDropX[i], (int)weatherDropY[i], 1, SSD1306_WHITE);
+        // 9. DICEMBRE / NATALE: 5 animazioni natalizie ricche a rotazione (tutte in y=10..62 per massima nitidezza!)
+        uint8_t xmasVariant = holidayVariant % 5;
+        if (xmasVariant == 0) {
+          // 1. BABBO NATALE CON CAPPELLO & NEVE CHE SCENDE
+          int bob = (int)(sin(now / 260.0f) * 2.0f);
+          // Occhi felici in basso sotto il cappello
+          display.fillRoundRect(leftX, 30, w, 28, 8, SSD1306_WHITE);
+          display.fillRoundRect(rightX, 30, w, 28, 8, SSD1306_WHITE);
+          int px = (int)(sin(now / 420.0f) * 3.0f);
+          display.fillCircle(leftX + (w / 2) + px, 45, 5, SSD1306_BLACK);
+          display.fillCircle(rightX + (w / 2) + px, 45, 5, SSD1306_BLACK);
+          display.drawPixel(leftX + (w / 2) + px - 2, 43, SSD1306_WHITE);
+          display.drawPixel(rightX + (w / 2) + px - 2, 43, SSD1306_WHITE);
+          // Cappello di Babbo Natale ben visibile (y=10..27) con pompon dondolante!
+          display.fillTriangle(42, 23, 86, 23, 66 + bob, 10, SSD1306_WHITE);
+          display.fillRoundRect(36, 22, 56, 6, 3, SSD1306_WHITE);
+          display.fillCircle(74 + bob * 2, 13, 4, SSD1306_WHITE);
+          for (int i = 0; i < 12; i++) {
+            display.fillCircle((int)weatherDropX[i], (int)weatherDropY[i], (i % 3 == 0) ? 1 : 0, SSD1306_WHITE);
+          }
+        } else if (xmasVariant == 1) {
+          // 2. ALBERO DI NATALE CON STELLA ROTANTE, LUCI LAMPEGGIANTI & REGALI!
+          // Stella lucente in cima (y=14)
+          drawStar(64, 14, 6, 2, now / 260.0f);
+          // 3 piani dell'abete (y=19..52)
+          display.fillTriangle(64, 19, 49, 32, 79, 32, SSD1306_WHITE);
+          display.fillTriangle(64, 27, 43, 42, 85, 42, SSD1306_WHITE);
+          display.fillTriangle(64, 36, 37, 52, 91, 52, SSD1306_WHITE);
+          // Tronco
+          display.fillRect(60, 52, 8, 9, SSD1306_WHITE);
+          // Luci natalizie alternate che lampeggiano sui rami!
+          bool blinkA = ((now / 260) % 2 == 0);
+          display.fillCircle(59, 28, 2, blinkA ? SSD1306_BLACK : SSD1306_WHITE);
+          display.fillCircle(69, 30, 2, blinkA ? SSD1306_WHITE : SSD1306_BLACK);
+          display.fillCircle(53, 38, 2, blinkA ? SSD1306_WHITE : SSD1306_BLACK);
+          display.fillCircle(64, 37, 2, blinkA ? SSD1306_BLACK : SSD1306_WHITE);
+          display.fillCircle(75, 39, 2, blinkA ? SSD1306_BLACK : SSD1306_WHITE);
+          display.fillCircle(47, 48, 2, blinkA ? SSD1306_BLACK : SSD1306_WHITE);
+          display.fillCircle(60, 47, 2, blinkA ? SSD1306_WHITE : SSD1306_BLACK);
+          display.fillCircle(72, 48, 2, blinkA ? SSD1306_BLACK : SSD1306_WHITE);
+          display.fillCircle(81, 49, 2, blinkA ? SSD1306_WHITE : SSD1306_BLACK);
+          // 2 pacchetti regalo sotto l'albero
+          display.drawRect(38, 54, 12, 8, SSD1306_WHITE);
+          display.drawFastVLine(44, 54, 8, SSD1306_WHITE);
+          display.drawFastHLine(38, 58, 12, SSD1306_WHITE);
+          display.drawRect(78, 55, 11, 7, SSD1306_WHITE);
+          display.drawFastVLine(83, 55, 7, SSD1306_WHITE);
+          display.drawFastHLine(78, 58, 11, SSD1306_WHITE);
+          // Neve ai lati
+          for (int i = 0; i < 10; i++) {
+            int sx = (int)weatherDropX[i];
+            if (sx < 34 || sx > 94) display.fillCircle(sx, (int)weatherDropY[i], 1, SSD1306_WHITE);
+          }
+        } else if (xmasVariant == 2) {
+          // 3. PUPAZZO DI NEVE CHE SALUTA + "BUON NATALE!"
+          int wave = (int)(sin(now / 170.0f) * 6.0f);
+          // Cappellino cilindro
+          display.fillRect(28, 13, 12, 7, SSD1306_WHITE);
+          display.fillRect(24, 19, 20, 2, SSD1306_WHITE);
+          // Testa + corpo + base
+          display.fillCircle(34, 27, 7, SSD1306_WHITE);
+          display.fillCircle(34, 40, 10, SSD1306_WHITE);
+          display.fillCircle(34, 54, 12, SSD1306_WHITE);
+          // Occhietti + naso carota + bottoni
+          display.drawPixel(31, 25, SSD1306_BLACK);
+          display.drawPixel(37, 25, SSD1306_BLACK);
+          display.drawFastHLine(34, 28, 5, SSD1306_BLACK);
+          display.drawPixel(34, 38, SSD1306_BLACK);
+          display.drawPixel(34, 43, SSD1306_BLACK);
+          // Braccia rametti che salutano allegramente!
+          display.drawLine(24, 39, 13, 32 - wave, SSD1306_WHITE);
+          display.drawLine(44, 39, 55, 32 + wave, SSD1306_WHITE);
+          // Scritta festosa a destra
+          display.setTextSize(1);
+          display.setTextColor(SSD1306_WHITE);
+          display.setCursor(66, 22); display.print("BUON");
+          display.setCursor(60, 34); display.print("NATALE!");
+          drawStar(86, 50, 5, 2, now / 220.0f);
+          for (int i = 0; i < 8; i++) {
+            display.drawPixel((int)weatherDropX[i], (int)weatherDropY[i], SSD1306_WHITE);
+          }
+        } else if (xmasVariant == 3) {
+          // 4. SLITTA DI BABBO NATALE & RENNA RUDOLPH NEL CIELO STELLATO!
+          int sx = -38 + (int)((elapsed * 185UL) / max(1UL, stateDuration));
+          int sy = 25 + (int)(sin(now / 260.0f) * 3.0f);
+          // Scia di polvere di stelle dietro la slitta
+          for (int t = 1; t <= 4; t++) {
+            int tx = sx - t * 8;
+            int ty = sy + 2 + ((t % 2 == 0) ? -2 : 2);
+            if (tx >= 2 && tx < 126) display.drawPixel(tx, ty, SSD1306_WHITE);
+          }
+          // Slitta con pattino ricurvo + sacco regali + Babbo
+          display.drawFastHLine(sx, sy + 10, 22, SSD1306_WHITE);
+          display.drawPixel(sx + 22, sy + 9, SSD1306_WHITE);
+          display.drawPixel(sx + 23, sy + 7, SSD1306_WHITE);
+          display.fillRoundRect(sx + 2, sy + 3, 18, 6, 2, SSD1306_WHITE);
+          display.fillCircle(sx + 7, sy + 1, 4, SSD1306_WHITE);  // Sacco regali
+          display.fillCircle(sx + 15, sy, 3, SSD1306_WHITE);     // Testa Babbo
+          // Redini
+          display.drawLine(sx + 20, sy + 4, sx + 32, sy + 3, SSD1306_WHITE);
+          // Renna Rudolph con corna & naso lampeggiante!
+          int rx = sx + 34;
+          int gallop = ((now / 120) % 2 == 0) ? 2 : -2;
+          display.fillRoundRect(rx, sy + 2, 11, 5, 2, SSD1306_WHITE);
+          display.fillCircle(rx + 11, sy, 3, SSD1306_WHITE);
+          display.drawLine(rx + 10, sy - 3, rx + 8, sy - 7, SSD1306_WHITE);
+          display.drawLine(rx + 11, sy - 3, rx + 13, sy - 7, SSD1306_WHITE);
+          display.drawLine(rx + 2, sy + 7, rx + 1 - gallop, sy + 11, SSD1306_WHITE);
+          display.drawLine(rx + 9, sy + 7, rx + 10 + gallop, sy + 11, SSD1306_WHITE);
+          if ((now / 150) % 2 == 0) display.fillCircle(rx + 15, sy, 1, SSD1306_WHITE); // Naso Rudolph!
+          // Tetti innevati e abeti in basso (y=50..63)
+          display.drawFastHLine(0, 62, 128, SSD1306_WHITE);
+          for (int bx = 6; bx < 122; bx += 28) {
+            display.drawRect(bx, 54, 14, 8, SSD1306_WHITE);
+            display.drawTriangle(bx - 2, 54, bx + 16, 54, bx + 7, 48, SSD1306_WHITE);
+          }
+          display.fillTriangle(26, 62, 34, 62, 30, 50, SSD1306_WHITE);
+          display.fillTriangle(82, 62, 90, 62, 86, 50, SSD1306_WHITE);
+          // Stelline nel cielo
+          for (int i = 0; i < 6; i++) {
+            if (((now / 220) + i) % 2 == 0) display.drawPixel(12 + i * 21, 13 + (i % 2) * 5, SSD1306_WHITE);
+          }
+        } else {
+          // 5. PACCO REGALO CHE TREMA -> SI APRE A SORPRESA CON CUORE & "AUGURI!"
+          if (elapsed < 2200) {
+            int sh = ((now / 70) % 2 == 0) ? -2 : 2;
+            int bx = 46 + sh;
+            display.drawRect(bx, 28, 36, 30, SSD1306_WHITE);
+            display.fillRect(bx - 2, 24, 40, 5, SSD1306_WHITE);
+            display.fillRect(bx + 16, 24, 4, 34, SSD1306_WHITE);
+            display.fillRect(bx, 41, 36, 4, SSD1306_WHITE);
+            // Fiocco in cima
+            display.drawCircle(bx + 14, 20, 4, SSD1306_WHITE);
+            display.drawCircle(bx + 22, 20, 4, SSD1306_WHITE);
+            drawStar(24, 24, 5, 2, now / 180.0f);
+            drawStar(104, 24, 5, 2, -now / 180.0f);
+          } else {
+            float pop = min(1.0f, (elapsed - 2200) / 500.0f);
+            int lidLift = (int)(pop * 14.0f);
+            // Scatola aperta in basso
+            display.drawRect(46, 38, 36, 22, SSD1306_WHITE);
+            display.fillRect(62, 38, 4, 22, SSD1306_WHITE);
+            // Coperchio saltato in aria di lato!
+            display.fillRect(72, 24 - lidLift / 2, 34, 4, SSD1306_WHITE);
+            // Cuore + stelle che esplodono fuori dal regalo!
+            drawHeart(64, 34 - lidLift, 7 + ((now / 200) % 2));
+            drawStar(26, 22, 6, 2, now / 180.0f);
+            drawStar(104, 22, 6, 2, -now / 180.0f);
+            display.setTextSize(1);
+            display.setTextColor(SSD1306_WHITE);
+            display.setCursor(43, 47);
+            display.print("AUGURI!");
+          }
         }
       }
       break;
@@ -11713,6 +13840,333 @@ void renderFace(unsigned long now, unsigned long elapsed) {
         display.setTextColor(SSD1306_WHITE);
         display.setCursor(32, 53);
         display.print("SALVO! FIOUU...");
+      }
+      break;
+    }
+
+    // --- #5: ABOUT THIS MACINTOSH (Statistiche Tamagotchi: Livello, XP, Giorni, Carezze, Record!) ---
+    case MOOD_ABOUT_MAC: {
+      uint32_t lv = 1 + (petXp / 100UL);
+      uint32_t xpInLv = petXp % 100UL;
+      display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+      display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+      display.setCursor(12, 12);
+      display.print("ABOUT MACPLUS");
+      // Mini icona Classic Mac a sinistra
+      display.drawRoundRect(8, 24, 18, 20, 2, SSD1306_WHITE);
+      display.drawRect(11, 27, 12, 9, SSD1306_WHITE);
+      display.drawPixel(14, 30, SSD1306_WHITE);
+      display.drawPixel(19, 30, SSD1306_WHITE);
+      display.drawFastHLine(15, 33, 4, SSD1306_WHITE);
+      display.drawFastHLine(14, 40, 7, SSD1306_WHITE);
+      // Livello, Rank e barra XP
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(31, 23);
+      display.printf("LV.%lu %s", (unsigned long)lv, getPetRankTitle(lv));
+      display.drawRect(31, 33, 88, 6, SSD1306_WHITE);
+      int xpW = (int)((xpInLv * 84UL) / 100UL);
+      if (xpW > 0) display.fillRect(33, 35, xpW, 2, SSD1306_WHITE);
+      // Statistiche in basso (alterna Giorni/Carezze e Record Giochi!)
+      display.setCursor(9, 44);
+      if ((elapsed / 3200) % 2 == 0) {
+        display.printf("GG:%u  COC:%lu", (unsigned)petDaysAlive, (unsigned long)petTotalPets);
+        display.setCursor(9, 53);
+        display.printf("XP:%lu  HI:%u/%u", (unsigned long)petXp, (unsigned)arcadeHighScore, (unsigned)simonHighScore);
+      } else {
+        display.printf("ARCADE REC: %u", (unsigned)arcadeHighScore);
+        display.setCursor(9, 53);
+        display.printf("SIMON  REC: %u", (unsigned)simonHighScore);
+      }
+      break;
+    }
+
+    // --- #6: MAGIC 8-BALL AUTENTICA (20 RISPOSTE UFFICIALI IN ITALIANO!) ---
+    case MOOD_EIGHTBALL: {
+      static const char* const BALL_L1[20] = {
+        "E' CERTO!",   "DECISAMENTE", "SENZA",       "SI,",         "PUOI",
+        "DIREI",       "MOLTO",       "BUONE",       "SI!",         "TUTTO",
+        "RISPOSTA",    "CHIEDI",      "MEGLIO NON",  "NON POSSO",   "CONCENTRATI",
+        "NON CI",      "LA RISPOSTA", "LE FONTI",    "PROSPETTIVE", "MOLTO"
+      };
+      static const char* const BALL_L2[20] = {
+        "SI AL 100%",  "SI!",         "DUBBIO!",     "DI SICURO!",  "CONTARCI!",
+        "DI SI!",      "PROBABILE",   "PROSPETTIVE", "CERTO!",      "DICE SI!",
+        "CONFUSA...",  "PIU' TARDI",  "DIRLO ORA",   "DIRLO ORA",   "E RICHIEDI",
+        "CONTARE...",  "E' NO!",      "DICONO NO",   "NON BUONE",   "DUBBIO..."
+      };
+      if (elapsed < 1650) {
+        // Sfera 8 che si agita nel liquido con bollicine!
+        int jx = random(-3, 4);
+        int jy = random(-2, 3);
+        int cx = 64 + jx, cy = 36 + jy;
+        display.drawCircle(cx, cy, 24, SSD1306_WHITE);
+        display.drawCircle(cx, cy, 23, SSD1306_WHITE);
+        display.fillCircle(cx, cy, 12, SSD1306_WHITE);
+        display.setTextSize(2);
+        display.setTextColor(SSD1306_BLACK);
+        display.setCursor(cx - 5, cy - 7);
+        display.print("8");
+        // Bollicine agitate ai lati
+        display.drawCircle(20, 22 + ((now / 70) % 18), 2, SSD1306_WHITE);
+        display.drawCircle(108, 42 - ((now / 85) % 18), 2, SSD1306_WHITE);
+      } else {
+        // Finestra triangolare 8-Ball + risposta che emerge dal liquido!
+        display.drawCircle(64, 36, 25, SSD1306_WHITE);
+        display.drawTriangle(64, 13, 39, 54, 89, 54, SSD1306_WHITE);
+        uint8_t idx = eightBallIdx % 20;
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        int x1 = max(8, (128 - (int)strlen(BALL_L1[idx]) * 6) / 2);
+        int x2 = max(8, (128 - (int)strlen(BALL_L2[idx]) * 6) / 2);
+        display.fillRect(10, 27, 108, 22, SSD1306_BLACK);
+        display.drawRect(10, 27, 108, 22, SSD1306_WHITE);
+        display.setCursor(x1, 30);
+        display.print(BALL_L1[idx]);
+        display.setCursor(x2, 40);
+        display.print(BALL_L2[idx]);
+      }
+      break;
+    }
+
+    // --- #7: MINI-GIOCO ARCADE "FLAPPY/DINO MAC" (SX=A SALTA, DX=B SUPER-DASH, HOLD=ESCI) ---
+    case MOOD_ARCADE_GAME: {
+      // HUD punteggio in alto (y=10..18)
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(4, 10);
+      display.printf("PT:%u", (unsigned)arcScore);
+      display.setCursor(62, 10);
+      display.printf("HI:%u", (unsigned)max(arcScore, arcadeHighScore));
+      // Pista scorrevole in basso (y=58)
+      display.drawFastHLine(0, 58, 128, SSD1306_WHITE);
+      int gShift = (now / 45) % 12;
+      for (int gx = -gShift; gx < 128; gx += 12) {
+        display.drawPixel(gx, 60, SSD1306_WHITE);
+      }
+      // Mini Macintosh giocatore (x=16, y=arcMacY)
+      int my = (int)arcMacY;
+      bool dashing = ((long)(arcDashUntil - now) > 0);
+      display.fillRoundRect(16, my, 11, 12, 2, SSD1306_WHITE);
+      display.fillRect(18, my + 2, 7, 5, SSD1306_BLACK);
+      display.drawPixel(20, my + 4, SSD1306_WHITE);
+      display.drawPixel(23, my + 4, SSD1306_WHITE);
+      if (dashing) {
+        // Scie di velocità Turbo Dash (tasto B)!
+        display.drawFastHLine(6, my + 3, 8, SSD1306_WHITE);
+        display.drawFastHLine(8, my + 7, 6, SSD1306_WHITE);
+      }
+      // Ostacoli (0=Floppy Disk, 1=Bomba Classic Mac, 2=Nuvola/Uccello in aria)
+      for (int i = 0; i < 2; i++) {
+        int ox = (int)arcObsX[i];
+        if (ox < -12 || ox > 128) continue;
+        if (arcObsType[i] == 0) {
+          display.drawRect(ox, 48, 9, 10, SSD1306_WHITE);
+          display.fillRect(ox + 2, 48, 5, 4, SSD1306_WHITE);
+        } else if (arcObsType[i] == 1) {
+          display.fillCircle(ox + 4, 53, 4, SSD1306_WHITE);
+          display.drawLine(ox + 5, 48, ox + 8, 45, SSD1306_WHITE);
+        } else {
+          int wng = ((now / 110) % 2 == 0) ? -2 : 2;
+          display.fillRoundRect(ox, 27, 10, 6, 2, SSD1306_WHITE);
+          display.drawLine(ox + 2, 27, ox - 2, 25 + wng, SSD1306_WHITE);
+          display.drawLine(ox + 8, 27, ox + 12, 25 + wng, SSD1306_WHITE);
+        }
+      }
+      if (arcGameOver) {
+        display.fillRect(20, 22, 88, 26, SSD1306_BLACK);
+        display.drawRect(20, 22, 88, 26, SSD1306_WHITE);
+        display.setCursor(34, 26); display.print("GAME OVER!");
+        display.setCursor(25, 37); display.print("TAP:RIGIOCA");
+      }
+      break;
+    }
+
+    // --- #8: SIMON SAYS 5 COLORI APDS-9960 (ROSSO/VERDE/BLU/GIALLO/VIOLA — NO MANO!) ---
+    case MOOD_SIMON: {
+      static const char* const SIM_NAMES[5] = {"ROSSO", "VERDE", "BLU", "GIALLO", "VIOLA"};
+      display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+      display.fillRect(4, 11, 120, 9, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+      display.setCursor(10, 12);
+      display.printf("SIMON LV.%u  HI:%u", (unsigned)simonLen, (unsigned)simonHighScore);
+      display.setTextColor(SSD1306_WHITE);
+      if (!apdsConnected) {
+        display.setCursor(14, 30); display.print("SOLO CON APDS RGB");
+      } else if (simonPhase == 0) {
+        unsigned long pEl = now - simonPhaseMs;
+        uint8_t showIdx = (uint8_t)(pEl / 920UL);
+        bool lit = ((pEl % 920UL) < 650UL);
+        display.setCursor(22, 23);
+        display.printf("MEMORIZZA %u/%u", (unsigned)min<uint8_t>(showIdx + 1, simonLen), (unsigned)simonLen);
+        if (lit && showIdx < simonLen) {
+          const char *cn = SIM_NAMES[simonSeq[showIdx]];
+          display.setTextSize(2);
+          int tx = max(8, (128 - (int)strlen(cn) * 12) / 2);
+          display.setCursor(tx, 37);
+          display.print(cn);
+        }
+      } else if (simonPhase == 1) {
+        display.setCursor(12, 25);
+        display.printf("MOSTRA COLORE %u/%u", (unsigned)(simonStep + 1), (unsigned)simonLen);
+        display.setCursor(16, 38);
+        display.print("DAVANTI AL FLOPPY!");
+        // Barra tempo residuo (11s)
+        unsigned long rem = (now - simonPhaseMs < 11000UL) ? (11000UL - (now - simonPhaseMs)) : 0;
+        int bw = (int)((rem * 104UL) / 11000UL);
+        display.drawRect(10, 51, 108, 6, SSD1306_WHITE);
+        if (bw > 0) display.fillRect(12, 53, bw, 2, SSD1306_WHITE);
+      } else if (simonPhase == 2) {
+        display.setTextSize(2);
+        display.setCursor(38, 27); display.print("OK!!");
+        display.setTextSize(1);
+        display.setCursor(18, 48); display.print("TOGLI LA CARD...");
+      } else if (simonPhase == 3) {
+        display.setTextSize(2);
+        display.setCursor(22, 29); display.print("BRAVO!!");
+      } else {
+        display.setCursor(32, 24); display.print("FINE GIOCO!");
+        if (simonExpectedCol >= 0 && simonExpectedCol < 5) {
+          display.setCursor(16, 36);
+          display.printf("ERA: %s", SIM_NAMES[simonExpectedCol]);
+        }
+        display.setCursor(24, 49);
+        display.printf("PUNTI: %u", (unsigned)((simonLen > 1) ? (simonLen - 1) : 0));
+      }
+      break;
+    }
+
+    // --- #9: SALVASCHERMO CLASSIC MAC (AFTER DARK FLYING TOASTERS & STARFIELD 3D!) ---
+    case MOOD_SCREENSAVER: {
+      if (saverVariant == 0) {
+        // Mitici Tostapane Alati ("Flying Toasters") + Fette di Pane!
+        bool wingUp = ((now / 150) % 2 == 0);
+        for (int i = 0; i < 4; i++) {
+          int tx = (int)toastX[i];
+          int ty = (int)toastY[i];
+          if (i % 2 == 0) {
+            // Tostapane con ali battenti
+            display.fillRoundRect(tx, ty + 4, 15, 11, 3, SSD1306_WHITE);
+            display.drawFastHLine(tx + 3, ty + 6, 9, SSD1306_BLACK);
+            display.drawFastHLine(tx + 3, ty + 8, 9, SSD1306_BLACK);
+            if (wingUp) {
+              display.fillTriangle(tx + 3, ty + 4, tx + 11, ty + 4, tx + 7, ty - 4, SSD1306_WHITE);
+            } else {
+              display.fillTriangle(tx + 3, ty + 14, tx + 11, ty + 14, tx + 7, ty + 20, SSD1306_WHITE);
+            }
+          } else {
+            // Fetta di pane tostato che plana!
+            display.drawRoundRect(tx, ty + 4, 10, 10, 2, SSD1306_WHITE);
+            display.drawPixel(tx + 3, ty + 8, SSD1306_WHITE);
+            display.drawPixel(tx + 6, ty + 10, SSD1306_WHITE);
+          }
+        }
+      } else {
+        // Campo Stellare 3D in prospettiva Warp!
+        for (int i = 0; i < 20; i++) {
+          float z = max(2.0f, starZ[i]);
+          int sx = 64 + (int)((starX[i] * 28.0f) / z);
+          int sy = 36 + (int)((starY[i] * 22.0f) / z);
+          int px = 64 + (int)((starX[i] * 28.0f) / (z + 4.5f));
+          int py = 36 + (int)((starY[i] * 22.0f) / (z + 4.5f));
+          if (sx >= 2 && sx < 126 && sy >= 10 && sy < 62) {
+            display.drawLine(px, py, sx, sy, SSD1306_WHITE);
+            if (z < 16.0f) display.fillCircle(sx, sy, 1, SSD1306_WHITE);
+          }
+        }
+      }
+      break;
+    }
+
+    // --- #10: SFIDA 2X MACNET "TIRO ALLA FUNE" (TAP VELOCE!) ---
+    case MOOD_TUG_OF_WAR: {
+      int8_t mySide = getEffectiveSide();
+      int jx = ((now / 65) % 2 == 0) ? -1 : 1;
+      // Occhi concentrati che tirano con forza!
+      int eyeShift = (mySide == 1) ? -8 : 8;
+      display.fillRoundRect(26 + eyeShift + jx, 12, 26, 20, 5, SSD1306_WHITE);
+      display.fillRoundRect(76 + eyeShift + jx, 12, 26, 20, 5, SSD1306_WHITE);
+      display.fillTriangle(24 + eyeShift + jx, 11, 54 + eyeShift + jx, 11, 54 + eyeShift + jx, 20, SSD1306_BLACK);
+      display.fillTriangle(74 + eyeShift + jx, 11, 104 + eyeShift + jx, 11, 74 + eyeShift + jx, 20, SSD1306_BLACK);
+      // Corda tesa orizzontale + nodo rosso/bianco che scorre da -100 a +100!
+      display.drawFastHLine(4, 41, 120, SSD1306_WHITE);
+      display.drawFastHLine(4, 42, 120, SSD1306_WHITE);
+      int knotX = 64 + (int)((tugPos * 54L) / 100L);
+      display.fillRoundRect(knotX - 4, 36, 9, 12, 2, SSD1306_WHITE);
+      display.drawFastVLine(64, 35, 14, SSD1306_WHITE); // Linea centrale
+      // Hint in basso
+      display.fillRect(4, 52, 120, 10, SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_BLACK);
+      display.setCursor(16, 53);
+      display.print("TIRA!! TAP VELOCE!");
+      break;
+    }
+
+    // --- CELEBRAZIONE LEVEL UP TAMAGOTCHI (y = 10..62) ---
+    case MOOD_LEVEL_UP: {
+      uint32_t lv = (levelUpNewLv > 1) ? levelUpNewLv : (1 + (petXp / 100UL));
+      display.drawRect(3, 10, 122, 52, SSD1306_WHITE);
+      display.drawRect(5, 12, 118, 48, SSD1306_WHITE);
+
+      // Frecce ascendenti ai lati ("UP!") animate
+      int arrowOff = (int)((elapsed / 90) % 6);
+      for (int s = 0; s < 2; s++) {
+        int ax = (s == 0) ? 12 : 115;
+        int ay = 40 - arrowOff;
+        display.drawLine(ax, ay - 4, ax - 3, ay, SSD1306_WHITE);
+        display.drawLine(ax, ay - 4, ax + 3, ay, SSD1306_WHITE);
+        display.drawFastVLine(ax, ay - 3, 7, SSD1306_WHITE);
+      }
+
+      // Scintille / fuochi d'artificio attorno al livello (senza sovrapporre il titolo!)
+      static const int8_t spX[8] = {12, 115, 22, 105, 14, 113, 28, 99};
+      static const int8_t spY[8] = {52, 52, 55, 55, 45, 45, 36, 36};
+      for (int i = 0; i < 8; i++) {
+        if (((elapsed / 120) + i) % 3 != 0) {
+          int sx = spX[i], sy = spY[i];
+          display.drawPixel(sx, sy, SSD1306_WHITE);
+          if (((elapsed / 160) + i) % 2 == 0) {
+            display.drawFastHLine(sx - 2, sy, 5, SSD1306_WHITE);
+            display.drawFastVLine(sx, sy - 2, 5, SSD1306_WHITE);
+          }
+        }
+      }
+
+      // Banner pulsante "LEVEL UP!" (9 char * 12px = 108px, centrato in x=10..117)
+      bool invHdr = (elapsed < 1800) ? (((elapsed / 160) % 2) == 0) : false;
+      if (invHdr) {
+        display.fillRect(8, 15, 112, 17, SSD1306_WHITE);
+        display.setTextColor(SSD1306_BLACK);
+      } else {
+        display.setTextColor(SSD1306_WHITE);
+      }
+      display.setTextSize(2);
+      display.setCursor(10, 16);
+      display.print("LEVEL UP!");
+
+      // Nuovo Livello e Grado centrati
+      display.setTextSize(1);
+      display.setTextColor(SSD1306_WHITE);
+      char lvBuf[24];
+      snprintf(lvBuf, sizeof(lvBuf), "LV.%lu %s", (unsigned long)lv, getPetRankTitle(lv));
+      int tw = (int)strlen(lvBuf) * 6;
+      display.setCursor(max(8, 64 - tw / 2), 36);
+      display.print(lvBuf);
+
+      // Barra progresso celebrativa che si riempie fino al 100%, poi XP totale
+      if (elapsed < 2200) {
+        display.drawRect(22, 48, 84, 8, SSD1306_WHITE);
+        int fillW = (int)min(80UL, (elapsed * 80UL) / 1400UL);
+        if (fillW > 0) display.fillRect(24, 50, fillW, 4, SSD1306_WHITE);
+      } else {
+        char xpBuf[24];
+        snprintf(xpBuf, sizeof(xpBuf), "TOTALE: %lu XP!", (unsigned long)petXp);
+        int xw = (int)strlen(xpBuf) * 6;
+        display.setCursor(max(8, 64 - xw / 2), 49);
+        display.print(xpBuf);
       }
       break;
     }
