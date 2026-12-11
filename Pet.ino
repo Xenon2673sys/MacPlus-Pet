@@ -9,7 +9,6 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <LittleFS.h>
-#include "minion_voices.h"
 #include <time.h>
 
 #include <Adafruit_GFX.h>
@@ -68,6 +67,7 @@ int8_t dualSwipeDir = 0;       // +1 = SX->DX, -1 = DX->SX
 bool apdsConnected = false;
 bool apdsEnabled = true;       // Salvato su Preferences ("apds_en")
 bool apdsDarkSleep = true;    // Salvato su Preferences ("apds_dark2") - se diventa buio si mette a dormire!
+int apdsDarkThreshold = 22;   // Soglia luce ambiente (5..250, default 22) per Modalità Sonno APDS ("apds_dth")
 int apdsRot = 1;               // Rotazione montaggio APDS: 0=0°, 1=90° orario (default Big), 2=180°, 3=270° ("apds_rot")
 uint8_t apdsProx = 0;
 uint8_t apdsBaseProx = 25;     // Baseline riflesso PLA auto-calibrata a riposo
@@ -702,8 +702,7 @@ enum SoundEffect {
   SND_HOL_EASTER,
   SND_HOL_SUMMER,
   SND_HOL_HALLOWEEN,
-  SND_LEVEL_UP,
-  SND_MINION_VOICE
+  SND_LEVEL_UP
 };
 
 // --- Stato Bluetooth BLE iPhone (Apple ANCS + AMS Musica + Presenza) & Display Notifiche ---
@@ -1007,10 +1006,6 @@ volatile bool wavStartReq = false;
 volatile bool wavLoopMode = false;
 volatile uint16_t wavPitchQ8 = 389;      // Q8 pitch (256=1.00x Norm, 389=1.52x Chipm, 486=1.90x Elio, 179=0.70x Vader)
 volatile uint8_t wavFxMode = 1;          // 0=Normale, 1=Chipmunk, 2=Super Elio, 3=Darth Vader, 4=Robot Ring-Mod
-volatile uint8_t pendingMinionClip = 0;  // Indice clip Minion (0..10) in PROGMEM per SND_MINION_VOICE
-uint8_t lastMinionClip = 255;            // Anti-ripetizione consecutiva
-uint8_t minionCycleIdx = 0;              // Indice sequenziale per tasto Dashboard "Voce Minion!"
-void triggerMinionVoice(int clipIdx = -1);
 int savedWavFx = 1;                      // Salvato su Preferences ("wav_fx"), usato anche dalla Sveglia WAV
 char wavPendingPath[40] = "";
 char wavDisplayTitle[22] = "";
@@ -1809,39 +1804,11 @@ unsigned long getTalkIntervalMs() {
   }
 }
 
-void triggerMinionVoice(int clipIdx) {
-  if (!audioReady || savedVolume <= 0) return;
-  uint8_t cid;
-  if (clipIdx >= 0 && clipIdx < MINION_CLIP_COUNT) {
-    cid = (uint8_t)clipIdx;
-  } else {
-    cid = (uint8_t)random(MINION_CLIP_COUNT);
-    if (cid == lastMinionClip && MINION_CLIP_COUNT > 1) {
-      cid = (cid + 1 + random(MINION_CLIP_COUNT - 1)) % MINION_CLIP_COUNT;
-    }
-  }
-  lastMinionClip = cid;
-  uint16_t len = pgm_read_word(&minionClipLen[cid]);
-  uint16_t durMs = (uint16_t)constrain(((uint32_t)len * 1000UL) / (uint32_t)SAMPLE_RATE + 60UL, 350UL, 3400UL);
-  pendingMinionClip = cid;
-  triggerSound(SND_MINION_VOICE, durMs);
-}
-
 void triggerRandomChatter() {
   if (!audioReady || savedVolume <= 0) return;
   if (petHappiness < 42 && random(100) < 55) {
-    if (random(100) < 45) {
-      const uint8_t lowMin[] = {2, 5, 0}; // No no Kevin! / Huh?! / Aaah
-      triggerMinionVoice(lowMin[random(3)]);
-      return;
-    }
     SoundEffect lowPool[] = {SND_VOICE_GRUMBLE, SND_SIGH, SND_VOICE_THINK, SND_CHATTER_CURIOUS};
     triggerSound(lowPool[random(4)], random(520, 820));
-    return;
-  }
-  // 50% una delle 11 voci Minion estratte + 50% una delle 10 voci robotiche classiche del Mac!
-  if (random(100) < 50) {
-    triggerMinionVoice(-1);
     return;
   }
   SoundEffect pool[] = {
@@ -1913,9 +1880,6 @@ void audioTask(void *pvParameters) {
   uint32_t wavRingPh = 0;
   int32_t wavEnvPeak = 12000;
   int32_t wavGainQ8 = 256;
-  // Stato Player Voci Minion in PROGMEM (16 kHz, 8-bit signed PCM, zero RAM & Broadcast AGC)
-  uint32_t minOff = 0, minLen = 0, minPos = 0;
-  int32_t minEnvPeak = 14000, minGainQ8 = 320;
 
   auto closeWavClean = [&]() {
     if (wavFile) wavFile.close();
@@ -2089,17 +2053,7 @@ void audioTask(void *pvParameters) {
       jukeboxPlaying = false;
       curSound = pendingSoundType;
       soundSampleIndex = 0;
-      if (curSound == SND_MINION_VOICE) {
-        uint8_t cid = pendingMinionClip % MINION_CLIP_COUNT;
-        minOff = pgm_read_dword(&minionClipOffset[cid]);
-        minLen = pgm_read_word(&minionClipLen[cid]);
-        minPos = 0;
-        minEnvPeak = 14000;
-        minGainQ8 = 320;
-        soundTotalSamples = minLen + 64;
-      } else {
-        soundTotalSamples = ((uint32_t)SAMPLE_RATE * pendingSoundDurMs) / 1000UL;
-      }
+      soundTotalSamples = ((uint32_t)SAMPLE_RATE * pendingSoundDurMs) / 1000UL;
       if (soundTotalSamples < 1) soundTotalSamples = 1;
       invTotalSamples = 1.0f / (float)soundTotalSamples;
       phase1 = phase2 = phase3 = phase4 = 0.0f;
@@ -2159,10 +2113,6 @@ void audioTask(void *pvParameters) {
         // Voce Normale (1.00x): trasparente e morbida anti-fruscio 8-bit!
         lpAlphaQ8 = 192; echoMixQ8 = 10; echoFbQ8 = 14;
       }
-    } else if (curMode == AMODE_SFX && curSound == SND_MINION_VOICE) {
-      // Voci Minion in PROGMEM: bilanciate allo stesso livello delle voci robotiche classiche del Mac!
-      lpAlphaQ8 = 196; echoMixQ8 = 10; echoFbQ8 = 14;
-      volQ15 = min<int32_t>(32767, (volQ15 * 165) / 100);
     } else if (curMode == AMODE_THEREMIN) {
       lpAlphaQ8 = 60 + (int32_t)(thereminBright * 145.0f); echoMixQ8 = 66; echoFbQ8 = 84;
     } else if (curSound == SND_HOURLY_CHIME || curSound == SND_MAC_CHIME || curSound == SND_SYNTH_NOTE || curSound == SND_BTTF || curSound == SND_STRANGER || curSound == SND_LEVEL_UP || (curSound >= SND_XMAS_JINGLE && curSound <= SND_HOL_HALLOWEEN)) {
@@ -2352,21 +2302,6 @@ void audioTask(void *pvParameters) {
           continue;
         }
 
-        if (curSound == SND_MINION_VOICE) {
-          int32_t rawS = (minPos < minLen) ? ((int32_t)(int8_t)pgm_read_byte(&minionPcmData[minOff + minPos++]) << 8) : 0;
-          int32_t aRaw = (rawS >= 0) ? rawS : -rawS;
-          if (aRaw > minEnvPeak) minEnvPeak += (aRaw - minEnvPeak) >> 3;
-          else                   minEnvPeak -= (minEnvPeak - aRaw) >> 11;
-          int32_t tgtG = 256;
-          if (minEnvPeak > 1400) {
-            tgtG = (22000L << 8) / max<int32_t>(minEnvPeak, 12800L);
-            if (tgtG < 256) tgtG = 256;
-            else if (tgtG > 440) tgtG = 440;
-          }
-          minGainQ8 += (tgtG - minGainQ8) >> 5;
-          sampleQ15 = (rawS * minGainQ8) >> 8;
-          soundSampleIndex++;
-        } else {
         float t = (float)soundSampleIndex * INV_SR;
         float progress = (float)soundSampleIndex * invTotalSamples;
         float env = (1.0f - progress);
@@ -3240,7 +3175,6 @@ void audioTask(void *pvParameters) {
       else if (sample < -1.2f) sample = -1.2f;
       sampleQ15 = (int32_t)(sample * 32767.0f);
       soundSampleIndex++;
-        } // fine synth SFX
       } // fine AMODE_SFX
 
       if (phase1 >= 1024.0f) phase1 -= 1024.0f;
@@ -3260,7 +3194,7 @@ void audioTask(void *pvParameters) {
 
       // Soft-clipping caldo veloce in interi (previene distorsioni dure anche con 4 voci + boost vocale)
       int32_t absQ = (outQ15 >= 0) ? outQ15 : -outQ15;
-      int32_t clipKnee = (curMode == AMODE_WAV || (curMode == AMODE_SFX && curSound == SND_MINION_VOICE)) ? 29000 : 24000;
+      int32_t clipKnee = (curMode == AMODE_WAV) ? 29000 : 24000;
       if (absQ > clipKnee) {
         int32_t over = absQ - clipKnee;
         int32_t head = 32767 - clipKnee;
@@ -4792,10 +4726,11 @@ void updateApds9960(unsigned long now) {
       apdsPrevClear = newClr;
       apdsClear = newClr;
 
-      // D) Contrasto OLED: sempre al 100% (0xFF) in luce normale; leggera attenuazione solo al buio pesto (<10)
+      // D) Contrasto OLED: sempre al 100% (0xFF) in luce normale; leggera attenuazione solo al buio pesto
       if (!oledIsOff && (now - lastContrastMs >= 2500UL)) {
         lastContrastMs = now;
-        uint8_t wantContrast = (apdsClear < 10) ? 0xB8 : 0xFF;
+        uint16_t dimThr = (uint16_t)max(8, apdsDarkThreshold / 2);
+        uint8_t wantContrast = (apdsClear < dimThr) ? 0xB8 : 0xFF;
         if (wantContrast != lastOledContrast) {
           lastOledContrast = wantContrast;
           oledSendCmd2(0x81, wantContrast);
@@ -4804,9 +4739,10 @@ void updateApds9960(unsigned long now) {
 
       // E) SE DIVENTA BUIO SI METTE A DORMIRE! (MAI durante Simon Says / Giochi!)
       if (apdsDarkSleep && !alarmRinging && !jukeboxPlaying && !thereminActive && !pomodoroActive &&
-          !isPickedUp && !isFallenSide &&
-          currentMood != MOOD_SIMON && currentMood != MOOD_ARCADE_GAME && currentMood != MOOD_TUG_OF_WAR && currentMood != MOOD_EIGHTBALL) {
-        if (apdsClear < 22) {
+          !isPickedUp && !isFallenSide && !isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_EIGHTBALL) {
+        uint16_t darkThr = (uint16_t)constrain(apdsDarkThreshold, 5, 250);
+        uint16_t wakeThr = darkThr + (uint16_t)max(15, (int)darkThr / 2);
+        if (apdsClear < darkThr) {
           if (apdsDarkSinceMs == 0) apdsDarkSinceMs = now;
           unsigned long darkDur = now - apdsDarkSinceMs;
           if (!apdsSleepingByDark) {
@@ -4819,7 +4755,7 @@ void updateApds9960(unsigned long now) {
               forceMood(MOOD_SLEEPY);
             }
           }
-        } else if (apdsClear > 45) {
+        } else if (apdsClear > wakeThr) {
           apdsDarkSinceMs = 0;
           if (apdsSleepingByDark) {
             apdsSleepingByDark = false;
@@ -7529,7 +7465,6 @@ void handleWebRoot() {
   // Card 2: Telecomando rapido & Mini-Giochi EMO
   html += F("<div class='card'><h3>Telecomando &amp; Giochi EMO</h3><div class='grid'>"
             "<a class='btn' href='/act?cmd=talk'>Parlami!</a>"
-            "<a class='btn' href='/act?cmd=minion'>Voce Minion!</a>"
             "<a class='btn' href='/act?cmd=story'>Mini-Storia!</a>"
             "<a class='btn' href='/act?cmd=knock'>Bussa!</a>"
             "<a class='btn' href='/act?cmd=bttf'>Ritorno Futuro</a>"
@@ -7834,6 +7769,13 @@ void handleWebRoot() {
   html += "<label class='chk'><input type='checkbox' name='apds_dark' value='1'";
   if (apdsDarkSleep) html += " checked";
   html += F("> APDS-9960: Buio stanza = Modalit&agrave; Sonno automatica</label>");
+  int wakePreview = apdsDarkThreshold + max(15, apdsDarkThreshold / 2);
+  html += "<label>Soglia Luce Sonno APDS: <span id='dv'>" + String(apdsDarkThreshold) +
+          "</span> (Sveglia &gt; <span id='dw'>" + String(wakePreview) + "</span>" +
+          (apdsConnected ? (" &bull; Luce ora: <b>" + String(apdsClear) + "</b>") : String("")) + ")</label>"
+          "<input type='range' name='apds_dth' min='5' max='250' step='1' value='" + String(apdsDarkThreshold) +
+          "' oninput=\"var v=+this.value;document.getElementById('dv').innerText=v;document.getElementById('dw').innerText=v+Math.max(15,Math.floor(v/2))\">"
+          "<div style='font-size:11px;color:#444;margin:-2px 0 6px'>5 = buio pesto &bull; 22 = default &bull; 80-150 = penombra / stanza poco illuminata</div>";
   if (apdsConnected) {
     html += F("<label style='margin-top:8px'>Apprendimento Colori RGB (tieni la card a 2-4 cm dal floppy e premi: attendi 1,2s)</label>"
               "<div class='grid' style='grid-template-columns:repeat(3,1fr)'>");
@@ -8070,6 +8012,9 @@ void handleWebSave() {
   deskProEnabled = localServer.hasArg("desk_pro");
   apdsEnabled = localServer.hasArg("apds_en");
   apdsDarkSleep = localServer.hasArg("apds_dark");
+  if (localServer.hasArg("apds_dth")) {
+    apdsDarkThreshold = constrain(localServer.arg("apds_dth").toInt(), 5, 250);
+  }
   if (localServer.hasArg("apds_rot")) {
     apdsRot = constrain(localServer.arg("apds_rot").toInt(), 0, 3);
   }
@@ -8107,6 +8052,7 @@ void handleWebSave() {
   preferences.putBool("desk_pro", deskProEnabled);
   preferences.putBool("apds_en", apdsEnabled);
   preferences.putBool("apds_dark2", apdsDarkSleep);
+  preferences.putInt("apds_dth", apdsDarkThreshold);
   preferences.putInt("apds_rot", apdsRot);
   preferences.putString("city", savedCity);
   if (savedApiKey.length() > 0) preferences.putString("api_key", savedApiKey);
@@ -8166,7 +8112,6 @@ void handleWebAction() {
     lastInteractionTime = now;
 
     if (cmd == "talk")            { petHappiness = min(100, petHappiness + 4); triggerRandomChatter(); }
-    else if (cmd == "minion")     { petHappiness = min(100, petHappiness + 4); triggerMinionVoice(minionCycleIdx); minionCycleIdx = (minionCycleIdx + 1) % MINION_CLIP_COUNT; }
     else if (cmd == "story")      { petHappiness = min(100, petHappiness + 5); startRandomMiniStory(now); }
     else if (cmd == "knock")      { forceMood(MOOD_KNOCK); }
     else if (cmd == "bttf")       { forceMood(MOOD_BTTF); }
@@ -9134,6 +9079,7 @@ void setup() {
   deskProEnabled = preferences.getBool("desk_pro", true);
   apdsEnabled = preferences.getBool("apds_en", true);
   apdsDarkSleep = preferences.getBool("apds_dark2", true);
+  apdsDarkThreshold = constrain(preferences.getInt("apds_dth", 22), 5, 250);
   apdsRot = constrain(preferences.getInt("apds_rot", 1), 0, 3);
   savedWifiSsid = preferences.getString("wifi_ssid", "");
   savedWifiPass = preferences.getString("wifi_pass", "");
@@ -11278,24 +11224,19 @@ void applyMoodTargets(enum Mood m) {
     }
     case MOOD_HAPPY: {
       targetEyeW = 38; targetEyeH = 38; stateDuration = 2500;
-      if (random(100) < 38) {
-        const uint8_t happyMin[] = {1, 3, 4, 6, 8, 9, 10};
-        triggerMinionVoice(happyMin[random(7)]);
-      } else {
-        SoundEffect hSnd[] = {SND_VOICE_GREET, SND_VOICE_SING, SND_CHATTER_HAPPY, SND_VOICE_BABBLE, SND_HAPPY_TRILL};
-        triggerSound(hSnd[random(5)], random(560, 950));
-      }
+      SoundEffect hSnd[] = {SND_VOICE_GREET, SND_VOICE_SING, SND_CHATTER_HAPPY, SND_VOICE_BABBLE, SND_HAPPY_TRILL};
+      triggerSound(hSnd[random(5)], random(560, 950));
       break;
     }
     case MOOD_PURR:       targetEyeW = 40; targetEyeH = 36; stateDuration = 2500; triggerSound(SND_PURR, 650); break;
-    case MOOD_OVERJOYED:  stateDuration = 3000; if (random(100) < 38) { const uint8_t joyMin[] = {4, 1, 10}; triggerMinionVoice(joyMin[random(3)]); } else { triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 740); } break;
+    case MOOD_OVERJOYED:  stateDuration = 3000; triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 740); break;
     case MOOD_LASER_EYES: targetEyeW = 34; targetEyeH = 30; stateDuration = 3800; triggerSound(SND_LASER_SABER, 1200); break;
     case MOOD_WINK:       stateDuration = 1850; triggerSound((random(2) == 0) ? SND_VOICE_WHISTLE : SND_VOICE_GREET, 560); break;
-    case MOOD_SURPRISED:  targetY = -2; targetEyeW = 40; targetEyeH = 46; stateDuration = 2400; if (random(100) < 35) { triggerMinionVoice((random(2) == 0) ? 5 : 7); } else { triggerSound(SND_SURPRISE, 320); } break;
+    case MOOD_SURPRISED:  targetY = -2; targetEyeW = 40; targetEyeH = 46; stateDuration = 2400; triggerSound(SND_SURPRISE, 320); break;
     case MOOD_SLEEPY:     targetY = 5; targetEyeH = 26; targetLidClose = 0.45f; stateDuration = 4000; triggerSound(SND_SIGH, 750); break;
     case MOOD_ASLEEP:     targetY = 4; targetEyeW = 36; targetEyeH = 36; targetLidClose = 0.0f; stateDuration = 8000; break;
-    case MOOD_SUSPICIOUS: targetEyeW = 38; targetEyeH = 14; stateDuration = 3600; if (random(100) < 35) { triggerMinionVoice((random(2) == 0) ? 5 : 2); } else { triggerSound((random(2) == 0) ? SND_HMM : SND_VOICE_THINK, 760); } break;
-    case MOOD_EYEROLL:    targetEyeH = 38; stateDuration = 3000; if (random(100) < 35) { triggerMinionVoice((random(2) == 0) ? 0 : 2); } else { triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 720); } break;
+    case MOOD_SUSPICIOUS: targetEyeW = 38; targetEyeH = 14; stateDuration = 3600; triggerSound((random(2) == 0) ? SND_HMM : SND_VOICE_THINK, 760); break;
+    case MOOD_EYEROLL:    targetEyeH = 38; stateDuration = 3000; triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 720); break;
     case MOOD_LOVE:       stateDuration = 3500; triggerSound((random(2) == 0) ? SND_VOICE_AFFECTION : SND_GIGGLE, 720); break;
     case MOOD_DIZZY:      stateDuration = 3600; triggerSound(SND_DIZZY, 900); break;
     case MOOD_SHIVER:     targetEyeW = 34; targetEyeH = 30; stateDuration = 3300; triggerSound(SND_SHIVER, 900); break;
@@ -11425,13 +11366,11 @@ void applyMoodTargets(enum Mood m) {
       break;
     case MOOD_EAT:
       targetEyeW = 34; targetEyeH = 32; targetY = -5; stateDuration = 4600;
-      if (random(100) < 42) triggerMinionVoice(10); // "Indiri maridaba... BANANA!"
-      else                  triggerSound(SND_MUNCH, 1400);
+      triggerSound(SND_MUNCH, 1400);
       break;
     case MOOD_ANGRY:
       targetEyeW = 36; targetEyeH = 26; stateDuration = 3600;
-      if (random(100) < 35) triggerMinionVoice(2); // "No no no no no, Kevin!"
-      else                  triggerSound(SND_ANGRY, 850);
+      triggerSound(SND_ANGRY, 850);
       break;
     case MOOD_SHY:
       targetEyeW = 36; targetEyeH = 38; targetX = 8; targetY = 5; stateDuration = 3800;
@@ -11439,8 +11378,7 @@ void applyMoodTargets(enum Mood m) {
       break;
     case MOOD_BORED:
       targetEyeW = 36; targetEyeH = 28; targetLidClose = 0.45f; stateDuration = 4500;
-      if (random(100) < 35) triggerMinionVoice(0); // "Aaaah..."
-      else                  triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 850);
+      triggerSound((random(2) == 0) ? SND_VOICE_GRUMBLE : SND_SIGH, 850);
       break;
     case MOOD_SICK:
       targetEyeW = 34; targetEyeH = 26; targetY = 4; targetLidClose = 0.40f; stateDuration = 4500;
