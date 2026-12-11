@@ -5024,6 +5024,11 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
 
   // Non disturbare durante sonno notturno con OLED spento (eccetto MN_DARK_SYNC luce!)
   if (oledIsOff && pkt.msgType != MN_DARK_SYNC) return;
+  // Non interrompere MAI un gioco interattivo (Simon, Arcade, Space, Breakout, Acchiappa), Magic 8-Ball o Theremin!
+  if (pkt.msgType != MN_HEARTBEAT && pkt.msgType != MN_TUG_PULL && pkt.msgType != MN_TUG_END &&
+      (isAnyInteractiveGameMood(currentMood) || currentMood == MOOD_EIGHTBALL || currentMood == MOOD_THEREMIN)) {
+    return;
+  }
   // Non interrompere mai un jingle di festività o un brano Jukebox con giochi social autonomi!
   if (pkt.msgType != MN_HEARTBEAT && pkt.msgType != MN_JUKEBOX_SYNC && pkt.msgType != MN_DARK_SYNC &&
       (currentMood == MOOD_HOLIDAY || jukeboxPlaying || isHolidayJingleActive())) {
@@ -5498,7 +5503,8 @@ void updateMacNet(unsigned long now) {
     int16_t a2 = pendingSocialArg2;
     pendingSocialAction = 0;
 
-    if (oledIsOff || holdStage > 0 || alarmRinging || currentMood == MOOD_HOLIDAY || jukeboxPlaying || isHolidayJingleActive()) return;
+    if (oledIsOff || holdStage > 0 || alarmRinging || currentMood == MOOD_HOLIDAY || jukeboxPlaying || isHolidayJingleActive() ||
+        isAnyInteractiveGameMood(currentMood) || currentMood == MOOD_EIGHTBALL || currentMood == MOOD_THEREMIN) return;
 
     if (act == 1) {
       // Risposta vocale al saluto dell'amico!
@@ -10096,15 +10102,15 @@ void checkSensors(unsigned long now) {
                             currentMood != MOOD_THEREMIN && currentMood != MOOD_ALARM &&
                             (now - lastEightBallMs > 2800UL));
       if (canShake8Ball) {
-        if (shakePeakCount > 0 && ((now - shakeWinStartMs > 1150UL) || (now - lastShakePeakMs > 450UL))) {
+        if (shakePeakCount > 0 && ((now - shakeWinStartMs > 950UL) || (now - lastShakePeakMs > 360UL))) {
           shakePeakCount = 0;
           shakeWinStartMs = 0;
           lastShakeSign = 0;
         }
-        bool shakePulse = (shakeDynMag > 5.0f || deltaMag > 4.8f || gyroMag > 160.0f);
-        if (shakePulse && (now - lastShakePeakMs >= 45UL)) {
+        bool shakePulse = (shakeDynMag > 7.2f || deltaMag > 7.0f || gyroMag > 230.0f);
+        if (shakePulse && (now - lastShakePeakMs >= 75UL)) {
           int8_t curSign;
-          if (gyroMag > 160.0f && shakeDynMag <= 5.0f) {
+          if (gyroMag > 230.0f && shakeDynMag <= 7.2f) {
             curSign = (fabs(cGx) >= fabs(cGy) && fabs(cGx) >= fabs(cGz)) ? (cGx >= 0 ? 4 : -4)
                     : ((fabs(cGy) >= fabs(cGz)) ? (cGy >= 0 ? 5 : -5) : (cGz >= 0 ? 6 : -6));
           } else {
@@ -10122,7 +10128,7 @@ void checkSensors(unsigned long now) {
             lastShakePeakMs = now;
           }
         }
-        if (shakePeakCount >= 3 || deltaMag > 14.0f) {
+        if (shakePeakCount >= 4 || deltaMag > 19.5f) {
           shakePeakCount = 0;
           shakeWinStartMs = 0;
           lastEightBallMs = now;
@@ -10811,6 +10817,7 @@ void loop() {
   if (hourlyChimeEnabled && !oledIsOff && !cachedNightAudio && !apdsSleepingByDark &&
       !thereminActive && !jukeboxPlaying && !wavPlaying && !amsPlaying && !isPickedUp && !isFallenSide &&
       currentMood != MOOD_NOTIFY && currentMood != MOOD_SLAM &&
+      !isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_EIGHTBALL &&
       currentMood != MOOD_HOLIDAY && !isHolidayJingleActive() &&
       (now - lastChimeCheckMs >= 1000UL)) {
     lastChimeCheckMs = now;
