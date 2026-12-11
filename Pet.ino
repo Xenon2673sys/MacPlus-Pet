@@ -227,7 +227,8 @@ enum MacNetMsgType : uint8_t {
   MN_TUG_PULL     = 22,
   MN_TUG_END      = 23,
   MN_DARK_SYNC    = 24,
-  MN_HOLIDAY_SYNC = 25
+  MN_HOLIDAY_SYNC = 25,
+  MN_PONG_POINT   = 26
 };
 
 struct __attribute__((packed)) MacNetPacket {
@@ -284,7 +285,17 @@ bool ballIsHere = true;
 unsigned long ballAwaySince = 0;
 unsigned long pongMatchStartMs = 0;
 unsigned long pongCooldownUntil = 0;
-const unsigned long PONG_2X_MAX_MS = 20000UL;
+const unsigned long PONG_2X_MAX_MS = 28000UL;
+uint8_t pongMyScore = 0;
+uint8_t pongPeerScore = 0;
+uint8_t pongRally = 0;
+float pongPadY = 38.0f;
+unsigned long pongPointBannerUntil = 0;
+bool pongLastPointMine = false;
+bool pongSmashQueued = false;
+unsigned long tugNextAiPullMs = 0;
+void startPong2xMatch(unsigned long now);
+void finishPongMatch(unsigned long now, bool iWon, bool isTie);
 bool flyPassedAway = false;
 bool rpsBattleActive = false;
 int8_t rpsPeerChoice = -1;
@@ -4887,6 +4898,42 @@ void startRpsBattleAsInitiator() {
   }
 }
 
+void startPong2xMatch(unsigned long now) {
+  pongCooldownUntil = 0;
+  pongMatchStartMs = now;
+  pongMyScore = 0;
+  pongPeerScore = 0;
+  pongRally = 0;
+  pongPadY = 38.0f;
+  pongPointBannerUntil = 0;
+  pongLastPointMine = false;
+  pongSmashQueued = false;
+  ballIsHere = true;
+  ballAwaySince = 0;
+  ballX = 64.0f;
+  ballY = 38.0f;
+  ballVX = (getEffectiveSide() == 1) ? 3.4f : -3.4f;
+  ballVY = (random(2) == 0) ? 1.9f : -1.9f;
+  forceMood(MOOD_PINGPONG);
+}
+
+void finishPongMatch(unsigned long now, bool iWon, bool isTie) {
+  pongCooldownUntil = now + 6000UL;
+  pongMatchStartMs = 0;
+  pongPointBannerUntil = 0;
+  pongSmashQueued = false;
+  if (iWon) {
+    petHappiness = min(100, petHappiness + 12);
+    addPetXp(15, false);
+    forceMood(MOOD_OVERJOYED);
+  } else if (isTie) {
+    petHappiness = min(100, petHappiness + 6);
+    forceMood(MOOD_HAPPY);
+  } else {
+    forceMood((random(2) == 0) ? MOOD_EYEROLL : MOOD_ANGRY);
+  }
+}
+
 void startDiceBattleAsInitiator() {
   unsigned long now = millis();
   diceBattleActive = true;
@@ -5074,16 +5121,20 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
       break;
 
     case MN_BALL_PASS: {
-      // La pallina da Ping-Pong entra dal lato dell'amico! (Rispetta cap 20s + cooldown fine partita)
+      // La pallina da Ping-Pong entra dal lato dell'amico! (Partita 2x al meglio dei 3 punti, cap 28s)
       if (currentMood != MOOD_SLAM && !alarmRinging && holdStage == 0 && now >= pongCooldownUntil) {
         if (currentMood != MOOD_PINGPONG || pongMatchStartMs == 0) {
           pongMatchStartMs = now;
+          pongMyScore = 0;
+          pongPeerScore = 0;
+          pongRally = 0;
+          pongPadY = 38.0f;
+          pongPointBannerUntil = 0;
+          pongSmashQueued = false;
         }
         unsigned long playedMs = now - pongMatchStartMs;
         if (playedMs >= PONG_2X_MAX_MS) {
-          pongCooldownUntil = now + 5000UL;
-          pongMatchStartMs = 0;
-          forceMood(MOOD_HAPPY);
+          finishPongMatch(now, pongMyScore > pongPeerScore, pongMyScore == pongPeerScore);
           break;
         }
         unsigned long remMs = PONG_2X_MAX_MS - playedMs;
@@ -5095,19 +5146,45 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
         targetEyeW = 30.0f;
         targetEyeH = 32.0f;
         stateStartTime = now;
-        stateDuration = min<unsigned long>(6500UL, remMs + 250UL);
+        stateDuration = min<unsigned long>(7500UL, remMs + 300UL);
         lastInteractionTime = now;
         ballIsHere = true;
-        ballY = constrain(pkt.arg1 / 10.0f, 8.0f, 56.0f);
-        ballVY = constrain(pkt.arg2 / 10.0f, -2.8f, 2.8f);
+        ballY = constrain(pkt.arg1 / 10.0f, 20.0f, 58.0f);
+        ballVY = constrain(pkt.arg2 / 10.0f, -3.2f, 3.2f);
+        if (fabs(ballVY) < 1.1f) ballVY = (ballVY >= 0) ? 1.4f : -1.4f;
+        pongRally++;
+        float spd = min(5.4f, 3.4f + (float)pongRally * 0.24f);
         if (mySide == 2) {
           ballX = 8.0f;
-          ballVX = 3.5f; // Entra da sinistra e corre verso la mia racchetta destra!
+          ballVX = spd; // Entra da sinistra e corre verso la mia racchetta destra!
         } else {
           ballX = 120.0f;
-          ballVX = -3.5f; // Entra da destra e corre verso la mia racchetta sinistra!
+          ballVX = -spd; // Entra da destra e corre verso la mia racchetta sinistra!
         }
         triggerSound(SND_PING, 60);
+      }
+      break;
+    }
+
+    case MN_PONG_POINT: {
+      // L'amico ha mancato la pallina -> PUNTO PER ME! (arg1 = mio punteggio, arg2 = suo punteggio)
+      if (currentMood == MOOD_PINGPONG && !alarmRinging && now >= pongCooldownUntil) {
+        pongMyScore = (uint8_t)constrain(pkt.arg1, 0, 9);
+        pongPeerScore = (uint8_t)constrain(pkt.arg2, 0, 9);
+        pongRally = 0;
+        pongLastPointMine = true;
+        pongPointBannerUntil = now + 950UL;
+        ballIsHere = false;
+        ballAwaySince = now;
+        stateStartTime = now;
+        stateDuration = 7500UL;
+        lastInteractionTime = now;
+        if (pongMyScore >= 3) {
+          triggerSound(SND_LEVEL_UP, 950);
+          finishPongMatch(now, true, false);
+        } else {
+          triggerSound(SND_HAPPY_TRILL, 360);
+        }
       }
       break;
     }
@@ -5334,6 +5411,7 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
       if (!alarmRinging && holdStage == 0 && currentMood != MOOD_SLAM) {
         tugPos = 0;
         tugStartMs = now;
+  tugNextAiPullMs = 0;
         tugFinished = false;
         tugWon = false;
         display.invertDisplay(false);
@@ -5439,13 +5517,13 @@ void updateMacNet(unsigned long now) {
     macNetSend(MN_HEARTBEAT, 0, 0, 0);
   }
 
-  // 4. Mazzo Mescolato (Shuffle Bag) di Giochi 2x Spontanei ogni ~85 secondi (zero ripetizioni!)
+  // 4. Mazzo Mescolato (Shuffle Bag) di TUTTI i 10 Giochi 2x Spontanei ogni ~65 secondi (zero ripetizioni!)
   if (isSocialPeerReady() && !oledIsOff && !alarmRinging && holdStage == 0 &&
       (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) &&
-      (myNodeId < peerNodeId) && (now - lastSocialChatter >= 85000UL)) {
+      (myNodeId < peerNodeId) && (now - lastSocialChatter >= 65000UL)) {
     lastSocialChatter = now;
-    static const uint8_t SOCIAL_BAG_LEN = 9;
-    static uint8_t socialBag[SOCIAL_BAG_LEN] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    static const uint8_t SOCIAL_BAG_LEN = 10;
+    static uint8_t socialBag[SOCIAL_BAG_LEN] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
     static uint8_t socialBagIdx = SOCIAL_BAG_LEN;
     static uint8_t lastSocialPick = 255;
 
@@ -5473,10 +5551,7 @@ void updateMacNet(unsigned long now) {
       macNetSend(MN_HELLO, peerNodeId, 0, 0);
       forceMood((random(2) == 0) ? MOOD_HAPPY : MOOD_LOVE);
     } else if (pick == 1) {
-      pongCooldownUntil = 0;
-      pongMatchStartMs = now;
-      ballIsHere = true;
-      forceMood(MOOD_PINGPONG);
+      startPong2xMatch(now);
     } else if (pick == 2) {
       startLaserDuelAsInitiator();
     } else if (pick == 3) {
@@ -5489,10 +5564,13 @@ void updateMacNet(unsigned long now) {
       startCopycatAsInitiator();
     } else if (pick == 7) {
       startTugOfWarAsInitiator();
-    } else {
+    } else if (pick == 8) {
       lastPartySyncTime = now;
       macNetSend(MN_PARTY, peerNodeId, 0, 0);
       forceMood(MOOD_MUSIC);
+    } else {
+      if (savedVolume > 0 && !cachedNightAudio) startJukeboxSync2x(-1);
+      else                                      startLaserDuelAsInitiator();
     }
   }
 
@@ -8159,10 +8237,7 @@ void handleWebAction() {
       forceMood(MOOD_MUSIC);
     }
     else if (cmd == "soc_pong")   {
-      pongCooldownUntil = 0;
-      pongMatchStartMs = now;
-      ballIsHere = true;
-      forceMood(MOOD_PINGPONG);
+      startPong2xMatch(now);
     }
     else if (cmd == "soc_rps")    {
       startRpsBattleAsInitiator();
@@ -8889,6 +8964,7 @@ void startTugOfWarAsInitiator() {
   if (oledIsOff) setOledPower(true);
   tugPos = 0;
   tugStartMs = now;
+  tugNextAiPullMs = 0;
   tugFinished = false;
   tugWon = false;
   display.invertDisplay(false);
@@ -9870,6 +9946,11 @@ void checkSensors(unsigned long now) {
     } else if (currentMood == MOOD_HOT_POTATO && bombIsHere && !bombExploded) {
       petStreak = 0;
       tossHotPotatoToPeer(now);
+    } else if (currentMood == MOOD_PINGPONG && ballIsHere) {
+      petStreak = 0;
+      pongSmashQueued = true;
+      lastInteractionTime = now;
+      triggerSound(SND_PING, 75);
     } else if (currentMood == MOOD_THEREMIN || thereminActive) {
       petStreak = 0;
       thereminMuted = !thereminMuted;
@@ -11160,6 +11241,11 @@ void scheduleNextMood() {
     }
 
     nextMood = gagDeck[deckIdx++];
+    // Se l'amico MacNet è online, lascia gestire Tennis 2x e Bomba 2x al mazzo equo socialBag[] (evita che dominino le gag!)
+    if (isSocialPeerReady() && (nextMood == MOOD_PINGPONG || nextMood == MOOD_BOMB)) {
+      if (deckIdx < deckSize) nextMood = gagDeck[deckIdx++];
+      else                    nextMood = MOOD_HAPPY;
+    }
     lastPickedDeckMood = nextMood;
     return;
   }
@@ -11252,7 +11338,15 @@ void applyMoodTargets(enum Mood m) {
     case MOOD_DERP:       stateDuration = 3200; triggerSound(SND_BOING, 650); break;
     case MOOD_MATRIX:     stateDuration = 4000; triggerSound(SND_MATRIX, 1600); break;
     case MOOD_CYCLOPS:    targetEyeW = 48; targetEyeH = 46; stateDuration = 4000; triggerSound(SND_SCAN, 1800); break;
-    case MOOD_PINGPONG:   pongMatchStartMs = millis(); ballIsHere = true; ballAwaySince = 0; ballX = 64; ballY = 32; ballVX = 3.4f; ballVY = 1.8f; targetEyeW = 30; targetEyeH = 32; stateDuration = 5000; break;
+    case MOOD_PINGPONG:
+      pongMatchStartMs = millis();
+      pongMyScore = 0; pongPeerScore = 0; pongRally = 0;
+      pongPadY = 38.0f; pongPointBannerUntil = 0; pongSmashQueued = false;
+      ballIsHere = true; ballAwaySince = 0; ballX = 64.0f; ballY = 38.0f;
+      ballVX = (getEffectiveSide() == 1) ? 3.4f : -3.4f;
+      ballVY = (random(2) == 0) ? 1.9f : -1.9f;
+      targetEyeW = 30; targetEyeH = 32; stateDuration = 7500;
+      break;
     case MOOD_COOL:       glassesY = -26.0f; stateDuration = 4200; triggerSound((random(2) == 0) ? SND_VOICE_WHISTLE : SND_MAC_CHIME, 650); break;
     case MOOD_STARSTRUCK: stateDuration = 3500; triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 700); break;
     case MOOD_CAFFEINE:   targetEyeW = 40; targetEyeH = 44; stateDuration = 3200; triggerSound(SND_HYPER, 1400); break;
@@ -11843,70 +11937,129 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
       else if (elapsed < 2850) targetX = 10;
       else                     targetX = 0;
       break;
-    case MOOD_PINGPONG:
+    case MOOD_PINGPONG: {
+      bool hasPeer = isSocialPeerReady();
+      int8_t mySide = getEffectiveSide();
       if (pongMatchStartMs > 0 && (now - pongMatchStartMs >= PONG_2X_MAX_MS)) {
-        // Fine partita dopo 20 secondi: chiude con un sorriso e attiva 5s di cooldown anti-ripartenza!
-        pongCooldownUntil = now + 5000UL;
-        pongMatchStartMs = 0;
-        petHappiness = min(100, petHappiness + 8);
-        forceMood(MOOD_HAPPY);
+        // Fine tempo (28s): vince chi ha fatto più punti!
+        finishPongMatch(now, hasPeer ? (pongMyScore > pongPeerScore) : true,
+                        hasPeer ? (pongMyScore == pongPeerScore) : false);
         break;
       }
+      // Breve pausa celebrazione punto (900ms) prima del prossimo servizio
+      if (pongPointBannerUntil > 0 && (long)(now - pongPointBannerUntil) < 0) {
+        targetX = 0.0f;
+        targetY = pongLastPointMine ? -4.0f : 5.0f;
+        break;
+      }
+      if (pongPointBannerUntil > 0) pongPointBannerUntil = 0;
+
       if (ballIsHere) {
+        // Inseguimento racchetta con inerzia realistica: può sbagliare sui tiri veloci/angolati!
+        float padTarget = constrain(ballY, 22.0f, 54.0f);
+        if (pongSmashQueued) {
+          pongPadY = padTarget; // Tap sul tetto = SMASH perfetto garantito!
+        } else {
+          float maxStep = max(1.30f, 2.55f - (float)pongRally * 0.16f) * frameDtScale;
+          float diff = padTarget - pongPadY;
+          if (diff > maxStep) diff = maxStep;
+          else if (diff < -maxStep) diff = -maxStep;
+          pongPadY = constrain(pongPadY + diff, 22.0f, 54.0f);
+        }
+
         ballX += ballVX * frameDtScale;
         ballY += ballVY * frameDtScale;
-        bool hasPeer = isSocialPeerReady();
-        int8_t mySide = getEffectiveSide();
         unsigned long remMatch = (pongMatchStartMs > 0 && (now - pongMatchStartMs < PONG_2X_MAX_MS))
                                    ? (PONG_2X_MAX_MS - (now - pongMatchStartMs)) : 0;
-        if (ballX <= 12) {
+        if (ballX <= 11) {
           if (hasPeer && mySide == 2 && ballVX < 0 && remMatch > 600) {
             // La pallina esce a SINISTRA verso lo schermo dell'amico!
             macNetSend(MN_BALL_PASS, peerNodeId, (int16_t)(ballY * 10.0f), (int16_t)(ballVY * 10.0f));
             ballIsHere = false;
             ballAwaySince = now;
-            unsigned long wantDur = elapsed + min<unsigned long>(4000UL, remMatch + 200UL);
+            unsigned long wantDur = elapsed + min<unsigned long>(4500UL, remMatch + 250UL);
             if (stateDuration < wantDur) stateDuration = wantDur;
+          } else if (hasPeer && mySide == 1 && !pongSmashQueued && fabs(ballY - pongPadY) > 10.5f) {
+            // MANCATA sul lato Sinistro -> PUNTO ALL'AMICO!
+            pongPeerScore++;
+            pongRally = 0;
+            pongLastPointMine = false;
+            pongPointBannerUntil = now + 950UL;
+            macNetSend(MN_PONG_POINT, peerNodeId, (int16_t)pongPeerScore, (int16_t)pongMyScore);
+            triggerSound(SND_BONK, 220);
+            if (pongPeerScore >= 3) {
+              finishPongMatch(now, false, false);
+              break;
+            }
+            ballX = 64.0f; ballY = (float)random(24, 52);
+            ballVX = 3.4f; ballVY = (random(2) == 0) ? 2.0f : -2.0f;
           } else {
-            ballX = 12;
-            ballVX = fabs(ballVX);
+            // RIBATTUTA!
+            ballX = 11.0f;
+            pongRally++;
+            float spd = pongSmashQueued ? 5.3f : min(5.4f, 3.3f + (float)pongRally * 0.28f);
+            ballVX = spd;
+            ballVY = constrain(ballVY + (ballY - pongPadY) * 0.14f + (float)random(-7, 8) * 0.10f, -3.2f, 3.2f);
+            if (fabs(ballVY) < 1.2f) ballVY = (ballVY >= 0) ? 1.5f : -1.5f;
+            pongSmashQueued = false;
             triggerSound(SND_PING, 65);
           }
-        } else if (ballX >= 116) {
+        } else if (ballX >= 117) {
           if (hasPeer && mySide == 1 && ballVX > 0 && remMatch > 600) {
             // La pallina esce a DESTRA verso lo schermo dell'amico!
             macNetSend(MN_BALL_PASS, peerNodeId, (int16_t)(ballY * 10.0f), (int16_t)(ballVY * 10.0f));
             ballIsHere = false;
             ballAwaySince = now;
-            unsigned long wantDur = elapsed + min<unsigned long>(4000UL, remMatch + 200UL);
+            unsigned long wantDur = elapsed + min<unsigned long>(4500UL, remMatch + 250UL);
             if (stateDuration < wantDur) stateDuration = wantDur;
+          } else if (hasPeer && mySide == 2 && !pongSmashQueued && fabs(ballY - pongPadY) > 10.5f) {
+            // MANCATA sul lato Destro -> PUNTO ALL'AMICO!
+            pongPeerScore++;
+            pongRally = 0;
+            pongLastPointMine = false;
+            pongPointBannerUntil = now + 950UL;
+            macNetSend(MN_PONG_POINT, peerNodeId, (int16_t)pongPeerScore, (int16_t)pongMyScore);
+            triggerSound(SND_BONK, 220);
+            if (pongPeerScore >= 3) {
+              finishPongMatch(now, false, false);
+              break;
+            }
+            ballX = 64.0f; ballY = (float)random(24, 52);
+            ballVX = -3.4f; ballVY = (random(2) == 0) ? 2.0f : -2.0f;
           } else {
-            ballX = 116;
-            ballVX = -fabs(ballVX);
+            // RIBATTUTA!
+            ballX = 117.0f;
+            pongRally++;
+            float spd = pongSmashQueued ? 5.3f : min(5.4f, 3.3f + (float)pongRally * 0.28f);
+            ballVX = -spd;
+            ballVY = constrain(ballVY + (ballY - pongPadY) * 0.14f + (float)random(-7, 8) * 0.10f, -3.2f, 3.2f);
+            if (fabs(ballVY) < 1.2f) ballVY = (ballVY >= 0) ? 1.5f : -1.5f;
+            pongSmashQueued = false;
             triggerSound(SND_PONG, 65);
           }
         }
-        if (ballY <= 6) {
-          ballY = 6;
+        if (ballY <= 19) {
+          ballY = 19;
           ballVY = fabs(ballVY);
-        } else if (ballY >= 58) {
-          ballY = 58;
+        } else if (ballY >= 59) {
+          ballY = 59;
           ballVY = -fabs(ballVY);
         }
         targetX = (ballX - 64.0f) * 0.22f;
-        targetY = (ballY - 32.0f) * 0.18f;
+        targetY = (ballY - 38.0f) * 0.18f;
       } else {
         // In attesa che l'amico ribatta la pallina: gli occhi fissano il bordo verso l'amico!
-        targetX = (getEffectiveSide() == 1) ? 14.0f : -14.0f;
+        targetX = (mySide == 1) ? 14.0f : -14.0f;
         targetY = 0.0f;
         if (now - ballAwaySince > 3500UL) {
           // Fallback: se l'amico non rimanda entro 3,5s la pallina rientra da sola
           ballIsHere = true;
-          ballX = (getEffectiveSide() == 1) ? 114.0f : 14.0f;
-          ballVX = (getEffectiveSide() == 1) ? -3.4f : 3.4f;
+          ballX = (mySide == 1) ? 114.0f : 14.0f;
+          ballVX = (mySide == 1) ? -3.4f : 3.4f;
         }
       }
       break;
+    }
     case MOOD_HOLIDAY:
       for (int i = 0; i < 12; i++) {
         weatherDropY[i] += 0.75f;
@@ -12248,6 +12401,15 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
       break;
     }
     case MOOD_TUG_OF_WAR: {
+      if (!tugFinished) {
+        // AI autonoma: i 2 Mac tirano da soli a strattoni casuali se nessuno tocca il tetto!
+        if (tugNextAiPullMs == 0) tugNextAiPullMs = now + random(600, 1200);
+        if ((long)(now - tugNextAiPullMs) >= 0) {
+          tugNextAiPullMs = now + random(520, 1180);
+          handleTugPullLocal(now);
+          if (tugFinished) break;
+        }
+      }
       if (!tugFinished && (now - tugStartMs >= 13500UL)) {
         // Fine tempo (13,5s): vince chi ha tirato di più dalla sua parte!
         tugFinished = true;
@@ -13017,18 +13179,31 @@ void renderFace(unsigned long now, unsigned long elapsed) {
     }
 
     case MOOD_PINGPONG: {
-      int padY = constrain((int)ballY - 7, 4, 46);
       bool hasPeer = isSocialPeerReady();
       int8_t mySide = getEffectiveSide();
+      int padY = constrain((int)round(pongPadY) - 7, 18, 48);
       // In modalità 2x MacPlus nasconde la racchetta centrale così i 2 OLED formano un solo tavolo!
       if (!hasPeer || mySide == 1) display.fillRect(4, padY, 3, 14, SSD1306_WHITE);
       if (!hasPeer || mySide == 2) display.fillRect(121, padY, 3, 14, SSD1306_WHITE);
-      display.fillRoundRect(leftX, eyeY, w, h, 8, SSD1306_WHITE);
-      display.fillRoundRect(rightX, eyeY, w, h, 8, SSD1306_WHITE);
-      int px = (int)round(lookX * 0.6f), py = (int)round(lookY * 0.6f);
-      display.fillCircle(leftX + (w / 2) + px, baseCenterY + py, 4, SSD1306_BLACK);
-      display.fillCircle(rightX + (w / 2) + px, baseCenterY + py, 4, SSD1306_BLACK);
-      if (ballIsHere) {
+      // Segnapunti in alto (y=10..17, visibile sia su 0,96" che su 1,3" SH1106!)
+      if (hasPeer) {
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        if (pongPointBannerUntil > 0 && (long)(now - pongPointBannerUntil) < 0) {
+          display.setCursor(pongLastPointMine ? 36 : 44, 10);
+          display.print(pongLastPointMine ? F("PUNTO! ") : F("OUT! "));
+          display.printf("%u-%u", (unsigned)pongMyScore, (unsigned)pongPeerScore);
+        } else {
+          display.setCursor(32, 10);
+          display.printf("TU:%u  AM:%u", (unsigned)pongMyScore, (unsigned)pongPeerScore);
+        }
+      }
+      display.fillRoundRect(leftX, eyeY + 4, w, h - 4, 8, SSD1306_WHITE);
+      display.fillRoundRect(rightX, eyeY + 4, w, h - 4, 8, SSD1306_WHITE);
+      int px = (int)round(lookX * 0.6f), py = (int)round(lookY * 0.5f);
+      display.fillCircle(leftX + (w / 2) + px, baseCenterY + 4 + py, 4, SSD1306_BLACK);
+      display.fillCircle(rightX + (w / 2) + px, baseCenterY + 4 + py, 4, SSD1306_BLACK);
+      if (ballIsHere && (pongPointBannerUntil == 0 || (long)(now - pongPointBannerUntil) >= 0)) {
         display.fillCircle((int)ballX, (int)ballY, 4, SSD1306_BLACK);
         display.fillCircle((int)ballX, (int)ballY, 2, SSD1306_WHITE);
       }
