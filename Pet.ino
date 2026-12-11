@@ -9,6 +9,8 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <LittleFS.h>
+#include "jukebox_holidays.h"
+#include "matrix_audio.h"
 #include <time.h>
 
 #include <Adafruit_GFX.h>
@@ -1078,12 +1080,13 @@ void triggerAlarmRing(bool isTest = false);
 void snoozeAlarm();
 void stopAlarm();
 
-// --- Jukebox Chiptune Polifonico 4 Voci (8 brani completi in Flash) ---
+// --- Jukebox Chiptune Polifonico 4 Voci (8 Voci 4+4 in Concerto 2x Stereo!) ---
 struct JukeboxTrack {
   const char *title;
   uint16_t bpm;
   uint8_t steps;
   uint8_t loops;
+  uint8_t holidayId;   // 0=Classico sempre visibile, 1..9=Festivita dedicata!
   const uint8_t *lead; // MIDI 48..96, 0=pausa, 255=tieni nota
   const uint8_t *harm;
   const uint8_t *bass;
@@ -1390,22 +1393,56 @@ static const uint8_t JB10_D[64] = {
   1,3,2,3, 1,0,3,0, 2,0,3,0, 1,2,1,0
 };
 
-#define JUKEBOX_COUNT 11
+#define JUKEBOX_COUNT 33
 static const JukeboxTrack jukeboxTracks[JUKEBOX_COUNT] = {
-  {"MARCIA IMPERIALE", 204, 64, 2, JB0_L, JB0_H, JB0_B, JB0_D},
-  {"POPCORN 8-BIT",    284, 64, 3, JB1_L, JB1_H, JB1_B, JB1_D},
-  {"STRANGER THINGS",  172, 64, 2, JB2_L, JB2_H, JB2_B, JB2_D},
-  {"INDIANA JONES",    248, 64, 2, JB3_L, JB3_H, JB3_B, JB3_D},
-  {"SUPER MARIO 8B",   196, 64, 2, JB4_L, JB4_H, JB4_B, JB4_D},
-  {"TETRIS 8-BIT",     152, 64, 2, JB5_L, JB5_H, JB5_B, JB5_D},
-  {"JINGLE BELLS 8B",  236, 64, 3, JB6_L, JB6_H, JB6_B, JB6_D},
-  {"TANTI AUGURI 8B",  176, 64, 2, JB7_L, JB7_H, JB7_B, JB7_D},
-  {"WE WISH YOU XMAS", 216, 64, 3, JB8_L, JB8_H, JB8_B, JB8_D},
-  {"ASTRO DEL CIEL",   138, 64, 2, JB9_L, JB9_H, JB9_B, JB9_D},
-  {"DECK THE HALLS",   232, 64, 3, JB10_L, JB10_H, JB10_B, JB10_D}
+  // 0..5: Classici Sempre Visibili (holidayId = 0)
+  {"MARCIA IMPERIALE", 204, 64, 2, 0, JB0_L,  JB0_H,  JB0_B,  JB0_D},
+  {"POPCORN 8-BIT",    284, 64, 3, 0, JB1_L,  JB1_H,  JB1_B,  JB1_D},
+  {"STRANGER THINGS",  172, 64, 2, 0, JB2_L,  JB2_H,  JB2_B,  JB2_D},
+  {"INDIANA JONES",    248, 64, 2, 0, JB3_L,  JB3_H,  JB3_B,  JB3_D},
+  {"SUPER MARIO 8B",   196, 64, 2, 0, JB4_L,  JB4_H,  JB4_B,  JB4_D},
+  {"TETRIS 8-BIT",     152, 64, 2, 0, JB5_L,  JB5_H,  JB5_B,  JB5_D},
+  // 6, 8, 9, 10: Natale (holidayId = 9, 1-31 Dic) — 7: Mac 1984 / Compleanno (holidayId = 3)
+  {"JINGLE BELLS 8B",  236, 64, 3, 9, JB6_L,  JB6_H,  JB6_B,  JB6_D},
+  {"TANTI AUGURI 8B",  176, 64, 2, 3, JB7_L,  JB7_H,  JB7_B,  JB7_D},
+  {"WE WISH YOU XMAS", 216, 64, 3, 9, JB8_L,  JB8_H,  JB8_B,  JB8_D},
+  {"ASTRO DEL CIEL",   138, 64, 2, 9, JB9_L,  JB9_H,  JB9_B,  JB9_D},
+  {"DECK THE HALLS",   232, 64, 3, 9, JB10_L, JB10_H, JB10_B, JB10_D},
+  // 11..13: Capodanno (holidayId = 1, 1-3 Gen)
+  {"AULD LANG SYNE",   164, 64, 2, 1, JB11_L, JB11_H, JB11_B, JB11_D},
+  {"RADETZKY MARCH",   244, 64, 3, 1, JB12_L, JB12_H, JB12_B, JB12_D},
+  {"FINAL COUNTDOWN",  236, 64, 2, 1, JB13_L, JB13_H, JB13_B, JB13_D},
+  // 14..15: Befana / Epifania (holidayId = 2, 4-6 Gen)
+  {"LA BEFANA VIEN",   216, 64, 3, 2, JB14_L, JB14_H, JB14_B, JB14_D},
+  {"SCOPA MAGICA 8B",  240, 64, 3, 2, JB15_L, JB15_H, JB15_B, JB15_D},
+  // 16..17: Compleanno Mac 1984 (holidayId = 3, 24 Gen — con 7 Tanti Auguri)
+  {"CHARIOTS OF MAC",  172, 64, 2, 3, JB16_L, JB16_H, JB16_B, JB16_D},
+  {"MAC 1984 RAGTIME", 224, 64, 3, 3, JB17_L, JB17_H, JB17_B, JB17_D},
+  // 18..20: San Valentino (holidayId = 4, 12-15 Feb)
+  {"VALZER D'AMORE",   168, 64, 2, 4, JB18_L, JB18_H, JB18_B, JB18_D},
+  {"BALLATA DOLCE",    148, 64, 2, 4, JB19_L, JB19_H, JB19_B, JB19_D},
+  {"PER ELISA 8-BIT",  196, 64, 2, 4, JB20_L, JB20_H, JB20_B, JB20_D},
+  // 21..23: Carnevale (holidayId = 5, auto da Pasqua)
+  {"MARCIA DEL CIRCO", 252, 64, 3, 5, JB21_L, JB21_H, JB21_B, JB21_D},
+  {"TARANTELLA 8-BIT", 268, 64, 3, 5, JB22_L, JB22_H, JB22_B, JB22_D},
+  {"SAMBA CARNEVALE",  248, 64, 3, 5, JB23_L, JB23_H, JB23_B, JB23_D},
+  // 24..26: Pasqua & Primavera (holidayId = 6, auto da Pasqua)
+  {"INNO ALLA GIOIA",  192, 64, 2, 6, JB24_L, JB24_H, JB24_B, JB24_D},
+  {"PRIMAVERA 8-BIT",  212, 64, 2, 6, JB25_L, JB25_H, JB25_B, JB25_D},
+  {"CAMPANE PASQUA",   188, 64, 2, 6, JB26_L, JB26_H, JB26_B, JB26_D},
+  // 27..29: Ferragosto / Estate (holidayId = 7, 10-16 Ago)
+  {"CALYPSO BEACH",    228, 64, 3, 7, JB27_L, JB27_H, JB27_B, JB27_D},
+  {"SURF ROCK 8-BIT",  260, 64, 3, 7, JB28_L, JB28_H, JB28_B, JB28_D},
+  {"FIESTA TROPICA",   232, 64, 3, 7, JB29_L, JB29_H, JB29_B, JB29_D},
+  // 30..32: Halloween (holidayId = 8, 25-31 Ott)
+  {"TOCCATA RE MIN",   184, 64, 2, 8, JB30_L, JB30_H, JB30_B, JB30_D},
+  {"GHOSTBUSTERS 8B",  232, 64, 3, 8, JB31_L, JB31_H, JB31_B, JB31_D},
+  {"MARCIA SPETTRALE", 168, 64, 2, 8, JB32_L, JB32_H, JB32_B, JB32_D}
 };
 
 volatile int8_t jukeboxPendingId = -1;
+volatile uint8_t jukeboxPendingRole = 0; // 0=Solo (4 voci), 1=Orchestra SOLISTA (4 voci), 2=Orchestra BAND (4 voci)
+volatile uint8_t jukeboxActiveRole = 0;
 volatile bool jukeboxStopReq = false;
 volatile bool jukeboxPlaying = false;
 int8_t jukeboxCurrentId = 0;
@@ -1433,7 +1470,9 @@ volatile float thereminBright = 0.45f;
 volatile int8_t thereminNoteIdx = 5;
 
 void stopAudioStudio();
-void startJukeboxSong(int8_t trackId);
+void startJukeboxSong(int8_t trackId, uint8_t role = 0);
+int8_t pickSeasonalJukeboxTrack(int8_t avoidId = -1);
+int8_t nextSeasonalJukeboxTrack(int8_t curId, int dir);
 void playWebSynthNote(float hz, uint16_t durMs);
 void enterThereminMode();
 void exitThereminMode();
@@ -1644,15 +1683,54 @@ void playWebSynthNote(float hz, uint16_t durMs) {
   triggerSound(SND_SYNTH_NOTE, constrain(durMs, 90, 1200));
 }
 
-void startJukeboxSong(int8_t trackId) {
+int8_t pickSeasonalJukeboxTrack(int8_t avoidId) {
+  uint8_t hol = getActiveHoliday();
+  int8_t pool[24];
+  int cnt = 0;
+  for (int8_t i = 0; i < JUKEBOX_COUNT && cnt < 22; i++) {
+    uint8_t h = jukeboxTracks[i].holidayId;
+    if (h == 0) {
+      pool[cnt++] = i;
+    } else if (hol > 0 && h == hol) {
+      // Doppia probabilità ai brani della festività attiva!
+      pool[cnt++] = i;
+      if (cnt < 24) pool[cnt++] = i;
+    }
+  }
+  if (cnt <= 0) return 0;
+  int8_t pick = pool[esp_random() % (uint32_t)cnt];
+  if (pick == avoidId && cnt > 1) {
+    for (int tries = 0; tries < 5 && pick == avoidId; tries++) {
+      pick = pool[esp_random() % (uint32_t)cnt];
+    }
+  }
+  return pick;
+}
+
+int8_t nextSeasonalJukeboxTrack(int8_t curId, int dir) {
+  uint8_t hol = getActiveHoliday();
+  int step = (dir >= 0) ? 1 : -1;
+  int idx = curId;
+  for (int k = 0; k < JUKEBOX_COUNT; k++) {
+    idx = (idx + step + JUKEBOX_COUNT) % JUKEBOX_COUNT;
+    uint8_t h = jukeboxTracks[idx].holidayId;
+    if (h == 0 || (hol > 0 && h == hol)) return (int8_t)idx;
+  }
+  return 0;
+}
+
+void startJukeboxSong(int8_t trackId, uint8_t role) {
   if (!audioReady || savedVolume <= 0) return;
-  trackId = (trackId < 0) ? (int8_t)(esp_random() % JUKEBOX_COUNT) : (trackId % JUKEBOX_COUNT);
+  trackId = (trackId < 0) ? pickSeasonalJukeboxTrack(jukeboxCurrentId) : (int8_t)constrain((int)trackId, 0, JUKEBOX_COUNT - 1);
+  uint8_t clampedRole = (role <= 2) ? role : 0;
   jukeboxCurrentId = trackId;
+  jukeboxActiveRole = clampedRole;
   lastAutoJukeboxTime = millis();
   portENTER_CRITICAL(&audioStudioMux);
   thereminActive = false;
   jukeboxStopReq = false;
   jukeboxPendingId = trackId;
+  jukeboxPendingRole = clampedRole;
   jukeboxPlaying = true;
   portEXIT_CRITICAL(&audioStudioMux);
   if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
@@ -1727,10 +1805,12 @@ static void startAlarmSoundBurst(unsigned long now) {
     static const int8_t alarmTracks[4] = {1, 0, 4, 5}; // Popcorn, Marcia Imp., Super Mario, Tetris
     int8_t tid = alarmTracks[alarmSoundMode - 1];
     jukeboxCurrentId = tid;
+    jukeboxActiveRole = 0;
     portENTER_CRITICAL(&audioStudioMux);
     thereminActive = false;
     jukeboxStopReq = false;
     jukeboxPendingId = tid;
+    jukeboxPendingRole = 0;
     jukeboxPlaying = true;
     portEXIT_CRITICAL(&audioStudioMux);
     if (audioTaskHandle != NULL) xTaskNotifyGive(audioTaskHandle);
@@ -1860,15 +1940,16 @@ void audioTask(void *pvParameters) {
   uint32_t soundSeed = 1;
   uint8_t silenceFlush = 4; // Pulizia iniziale DMA I2S
 
-  // Stato Jukebox 4 voci (aritmetica intera 32-bit ultra-veloce: zero float nel loop + zero scatti sulle note tenute!)
+  // Stato Jukebox 4 voci (o Orchestra 4+4 = 8 Voci in Concerto 2x Stereo!) in interi 32-bit
   int8_t jbTrackId = 0;
+  uint8_t jbRole = 0; // 0=Solo 4 voci, 1=Solista (Lead+Ottava+Arpeggio+Shaker), 2=Band (Harm+Accordo5a+SubBass+Drum)
   uint8_t jbStep = 0;
   uint8_t jbLoop = 0;
   uint32_t jbSampleInStep = 0;
   uint32_t jbStepSamples = 2000;
-  uint32_t jbPhL = 0, jbPhH = 0, jbPhB = 0, jbPhK = 0;
-  uint32_t jbIncL = 0, jbIncH = 0, jbIncB = 0;
-  int32_t jbEnvL = 0, jbEnvH = 0, jbEnvB = 0; // Q15 (0..32767)
+  uint32_t jbPhL = 0, jbPhL2 = 0, jbPhArp = 0, jbPhH = 0, jbPhCh = 0, jbPhB = 0, jbPhK = 0;
+  uint32_t jbIncL = 0, jbIncL2 = 0, jbIncArp[3] = {0, 0, 0}, jbIncH = 0, jbIncCh = 0, jbIncB = 0;
+  int32_t jbEnvL = 0, jbEnvL2 = 0, jbEnvH = 0, jbEnvB = 0; // Q15 (0..32767)
   int32_t jbAtkL = 0;                         // Rampa morbida anti-click 2 ms
   uint8_t jbDrumType = 0;
 
@@ -1958,12 +2039,32 @@ void audioTask(void *pvParameters) {
     uint8_t nB = tr.bass[jbStep];
     jbDrumType = tr.drum[jbStep];
     // Nota 0 = pausa morbida; 255 = TIENI NOTA fluida senza click/reset!; 48..96 = nuova nota
-    if (nL == 0) { jbIncL = 0; jbEnvL = 0; }
-    else if (nL != 255) { jbIncL = hzToPhaseInc(midiToHzFast(nL)); jbEnvL = 32767; jbAtkL = 0; }
-    if (nH == 0) { jbIncH = 0; jbEnvH = 0; }
-    else if (nH != 255) { jbIncH = hzToPhaseInc(midiToHzFast(nH)); jbEnvH = 32767; }
-    if (nB == 0) { jbIncB = 0; jbEnvB = 0; }
-    else if (nB != 255) { jbIncB = hzToPhaseInc(midiToHzFast(nB)); jbEnvB = 32767; }
+    if (nL == 0) {
+      jbIncL = 0; jbIncL2 = 0; jbEnvL = 0; jbEnvL2 = 0;
+    } else if (nL != 255) {
+      jbIncL = hzToPhaseInc(midiToHzFast(nL));
+      uint8_t nOct = (nL <= 84) ? (nL + 12) : nL;
+      jbIncL2 = hzToPhaseInc(midiToHzFast(nOct));
+      uint8_t n5 = (nL <= 89) ? (nL + 7) : (nL - 5);
+      jbIncArp[0] = jbIncL;
+      jbIncArp[1] = (nH >= 48 && nH <= 96) ? hzToPhaseInc(midiToHzFast(nH)) : jbIncL;
+      jbIncArp[2] = hzToPhaseInc(midiToHzFast(n5));
+      jbEnvL = 32767; jbEnvL2 = 32767; jbAtkL = 0;
+    }
+    if (nH == 0) {
+      jbIncH = 0; jbEnvH = 0;
+    } else if (nH != 255) {
+      jbIncH = hzToPhaseInc(midiToHzFast(nH));
+      jbEnvH = 32767;
+    }
+    if (nB == 0) {
+      jbIncB = 0; jbIncCh = 0; jbEnvB = 0;
+    } else if (nB != 255) {
+      jbIncB = hzToPhaseInc(midiToHzFast(nB));
+      uint8_t nCh = (nB <= 89) ? (nB + 7) : nB; // Quinta giusta orchestrale: sempre intonata in Maggiore e Minore!
+      jbIncCh = hzToPhaseInc(midiToHzFast(nCh));
+      jbEnvB = 32767;
+    }
     jbPhK = 0;
     jbSampleInStep = 0;
   };
@@ -2040,6 +2141,7 @@ void audioTask(void *pvParameters) {
       closeWavClean();
       portENTER_CRITICAL(&audioStudioMux);
       jbTrackId = jukeboxPendingId;
+      jbRole = jukeboxPendingRole;
       jukeboxPendingId = -1;
       portEXIT_CRITICAL(&audioStudioMux);
       if (jbTrackId >= 0 && jbTrackId < JUKEBOX_COUNT) {
@@ -2051,8 +2153,10 @@ void audioTask(void *pvParameters) {
         jbLoop = 0;
         const JukeboxTrack &tr = jukeboxTracks[jbTrackId];
         jbStepSamples = max<uint32_t>(800UL, ((uint32_t)SAMPLE_RATE * 30UL) / max<uint16_t>(60, tr.bpm));
-        jbPhL = jbPhH = jbPhB = jbPhK = 0;
-        jbEnvL = jbEnvH = jbEnvB = 0;
+        jbPhL = jbPhL2 = jbPhArp = jbPhH = jbPhCh = jbPhB = jbPhK = 0;
+        jbEnvL = jbEnvL2 = jbEnvH = jbEnvB = 0;
+        jbIncArp[0] = jbIncArp[1] = jbIncArp[2] = 0;
+        jbIncL2 = jbIncCh = 0;
         loadJukeboxStep();
         silenceFlush = 0;
       }
@@ -2126,6 +2230,10 @@ void audioTask(void *pvParameters) {
       }
     } else if (curMode == AMODE_THEREMIN) {
       lpAlphaQ8 = 60 + (int32_t)(thereminBright * 145.0f); echoMixQ8 = 66; echoFbQ8 = 84;
+    } else if (curMode == AMODE_SFX && curSound == SND_MATRIX) {
+      // Clip reale 16 kHz PCM "Clubbed to Death" (Rob Dougan): trasparente, punchy, zero eco artificiale!
+      volQ15 = min<int32_t>(32767, (volQ15 * 185) / 100);
+      lpAlphaQ8 = 232; echoMixQ8 = 0; echoFbQ8 = 0;
     } else if (curSound == SND_HOURLY_CHIME || curSound == SND_MAC_CHIME || curSound == SND_SYNTH_NOTE || curSound == SND_BTTF || curSound == SND_STRANGER || curSound == SND_LEVEL_UP || (curSound >= SND_XMAS_JINGLE && curSound <= SND_HOL_HALLOWEEN)) {
       lpAlphaQ8 = 152; echoMixQ8 = 64; echoFbQ8 = 82;
     } else if (curSound == SND_KNOCK || curSound == SND_GLASS_CRACK || curSound == SND_WHIP || curSound == SND_SNEEZE) {
@@ -2159,53 +2267,137 @@ void audioTask(void *pvParameters) {
         }
 
         int32_t mix = 0;
-        // 1. Lead (Pulse 30% + Seno morbido con attack anti-click 2ms e decay continuo senza scatti!)
-        if (jbIncL > 0 && jbEnvL > 64) {
-          jbPhL += jbIncL;
-          if (jbAtkL < 32767) { jbAtkL += 960; if (jbAtkL > 32767) jbAtkL = 32767; }
-          int32_t pw = ((jbPhL >> 24) < 76) ? 19000 : -19000;
-          int32_t sn = sinTable[jbPhL >> 24];
-          int32_t wave = (pw + sn) >> 1;
-          int32_t env = (jbEnvL * jbAtkL) >> 15;
-          mix += (wave * env) >> 17; // ~0.35 max
-          if ((jbSampleInStep & 7) == 0 && jbEnvL > 9500) jbEnvL -= 18; // Decay morbido e naturale
-        }
-        // 2. Armonia (Triangolo + Seno caldi)
-        if (jbIncH > 0 && jbEnvH > 64) {
-          jbPhH += jbIncH;
-          uint8_t p8 = (uint8_t)(jbPhH >> 24);
-          int32_t tri = (p8 < 128) ? ((int32_t)p8 * 512 - 32768) : (32767 - ((int32_t)(p8 - 128) * 512));
-          int32_t wave = (tri + sinTable[p8]) >> 1;
-          mix += ((wave * jbEnvH) >> 15) * 24 >> 7; // ~0.19 max
-          if ((jbSampleInStep & 7) == 0 && jbEnvH > 7000) jbEnvH -= 26;
-        }
-        // 3. Basso (Fondamentale + 2ª armonica per corpo perfetto sul mini-speaker!)
-        if (jbIncB > 0 && jbEnvB > 64) {
-          jbPhB += jbIncB;
-          int32_t s1 = sinTable[jbPhB >> 24];
-          int32_t s2 = sinTable[(jbPhB >> 23) & 255];
-          int32_t wave = (s1 * 3 + s2 * 2) / 5;
-          mix += ((wave * jbEnvB) >> 15) * 32 >> 7; // ~0.25 max
-          if ((jbSampleInStep & 7) == 0 && jbEnvB > 6000) jbEnvB -= 32;
-        }
-        // 4. Percussioni (Kick / Snare / Hi-Hat in interi puri!)
-        if (jbDrumType > 0) {
-          if ((jbDrumType == 1 || jbDrumType == 4) && jbSampleInStep < 1280) {
-            uint32_t kEnv = 1280 - jbSampleInStep;
-            jbPhK += 16000000UL + (kEnv * 28000UL); // Sweep 195 -> 60 Hz
-            mix += ((int32_t)sinTable[jbPhK >> 24] * (int32_t)kEnv) / 3600;
+        if (jbRole == 1) {
+          // === ORCHESTRA 2x — MAC #1 SOLISTA (4 STRUMENTI MELODICI: Lead + Campanello Ottava + Arpeggio + Shaker) ===
+          // 1. Lead Principale in evidenza (Pulse 30% + Seno morbido)
+          if (jbIncL > 0 && jbEnvL > 64) {
+            jbPhL += jbIncL;
+            if (jbAtkL < 32767) { jbAtkL += 960; if (jbAtkL > 32767) jbAtkL = 32767; }
+            int32_t pw = ((jbPhL >> 24) < 76) ? 20000 : -20000;
+            int32_t sn = sinTable[jbPhL >> 24];
+            int32_t wave = (pw + sn) >> 1;
+            int32_t env = (jbEnvL * jbAtkL) >> 15;
+            mix += ((wave * env) >> 15) * 44 >> 7; // ~0.44 max
+            if ((jbSampleInStep & 7) == 0 && jbEnvL > 10500) jbEnvL -= 16;
           }
-          if (jbDrumType == 2 && jbSampleInStep < 1350) {
+          // 2. Campanello / Glockenspiel +1 Ottava (brillante, decay cristallino!)
+          if (jbIncL2 > 0 && jbEnvL2 > 128) {
+            jbPhL2 += jbIncL2;
+            int32_t bell = sinTable[jbPhL2 >> 24];
+            mix += ((bell * jbEnvL2) >> 15) * 26 >> 7;
+            if ((jbSampleInStep & 3) == 0) jbEnvL2 = (jbEnvL2 * 246) >> 8;
+          }
+          // 3. Arpeggiatore Chiptune NES/C64 (cicla Lead -> Harm -> 5a ogni 48 ms)
+          uint32_t arpInc = jbIncArp[(jbSampleInStep / 768U) % 3U];
+          if (arpInc > 0 && jbEnvL > 64) {
+            jbPhArp += arpInc;
+            uint8_t p8 = (uint8_t)(jbPhArp >> 24);
+            int32_t tri = (p8 < 128) ? ((int32_t)p8 * 512 - 32768) : (32767 - ((int32_t)(p8 - 128) * 512));
+            mix += ((tri * jbEnvL) >> 15) * 18 >> 7;
+          }
+          // 4. Shaker / Hi-Hat leggero di spalla sul lato Solista
+          if ((jbDrumType == 3 || jbDrumType == 4) && jbSampleInStep < 320) {
             rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
             int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
-            int32_t sEnv = 1350 - (int32_t)jbSampleInStep;
-            mix += (nz * sEnv) / 4800;
+            int32_t hEnv = 320 - (int32_t)jbSampleInStep;
+            mix += (nz * hEnv) / 3400;
           }
-          if ((jbDrumType == 3 || jbDrumType == 4) && jbSampleInStep < 380) {
-            rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
-            int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
-            int32_t hEnv = 380 - (int32_t)jbSampleInStep;
-            mix += (nz * hEnv) / 2600;
+        } else if (jbRole == 2) {
+          // === ORCHESTRA 2x — MAC #2 BAND (4 STRUMENTI ACCOMPAGNAMENTO: Pad Armonia + Accordo 5a + Sub-Basso + Batteria) ===
+          // 1. Pad Armonico Caldo potenziato (Triangolo + Seno)
+          if (jbIncH > 0 && jbEnvH > 64) {
+            jbPhH += jbIncH;
+            uint8_t p8 = (uint8_t)(jbPhH >> 24);
+            int32_t tri = (p8 < 128) ? ((int32_t)p8 * 512 - 32768) : (32767 - ((int32_t)(p8 - 128) * 512));
+            int32_t wave = (tri + sinTable[p8]) >> 1;
+            mix += ((wave * jbEnvH) >> 15) * 34 >> 7;
+            if ((jbSampleInStep & 7) == 0 && jbEnvH > 8500) jbEnvH -= 20;
+          }
+          // 2. Voce Accordo 5a Orchestrale (riempie il corpo armonico!)
+          if (jbIncCh > 0 && jbEnvB > 64) {
+            jbPhCh += jbIncCh;
+            int32_t sCh = sinTable[jbPhCh >> 24];
+            mix += ((sCh * jbEnvB) >> 15) * 24 >> 7;
+          }
+          // 3. Sub-Basso Punchy potenziato (Fondamentale + 2a armonica)
+          if (jbIncB > 0 && jbEnvB > 64) {
+            jbPhB += jbIncB;
+            int32_t s1 = sinTable[jbPhB >> 24];
+            int32_t s2 = sinTable[(jbPhB >> 23) & 255];
+            int32_t wave = (s1 * 3 + s2 * 2) / 5;
+            mix += ((wave * jbEnvB) >> 15) * 42 >> 7;
+            if ((jbSampleInStep & 7) == 0 && jbEnvB > 7500) jbEnvB -= 28;
+          }
+          // 4. Batteria Completa Potenziata (Kick + Snare + Hi-Hat!)
+          if (jbDrumType > 0) {
+            if ((jbDrumType == 1 || jbDrumType == 4) && jbSampleInStep < 1350) {
+              uint32_t kEnv = 1350 - jbSampleInStep;
+              jbPhK += 15500000UL + (kEnv * 28000UL);
+              mix += ((int32_t)sinTable[jbPhK >> 24] * (int32_t)kEnv) / 2900;
+            }
+            if (jbDrumType == 2 && jbSampleInStep < 1420) {
+              rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
+              int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
+              int32_t sEnv = 1420 - (int32_t)jbSampleInStep;
+              mix += (nz * sEnv) / 3800;
+            }
+            if ((jbDrumType == 3 || jbDrumType == 4) && jbSampleInStep < 420) {
+              rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
+              int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
+              int32_t hEnv = 420 - (int32_t)jbSampleInStep;
+              mix += (nz * hEnv) / 2300;
+            }
+          }
+        } else {
+          // === MODALITA SOLO CLASSICA (4 VOCI COMPLETE SU UN SOLO MAC) ===
+          // 1. Lead (Pulse 30% + Seno morbido con attack anti-click 2ms e decay continuo senza scatti!)
+          if (jbIncL > 0 && jbEnvL > 64) {
+            jbPhL += jbIncL;
+            if (jbAtkL < 32767) { jbAtkL += 960; if (jbAtkL > 32767) jbAtkL = 32767; }
+            int32_t pw = ((jbPhL >> 24) < 76) ? 19000 : -19000;
+            int32_t sn = sinTable[jbPhL >> 24];
+            int32_t wave = (pw + sn) >> 1;
+            int32_t env = (jbEnvL * jbAtkL) >> 15;
+            mix += (wave * env) >> 17; // ~0.35 max
+            if ((jbSampleInStep & 7) == 0 && jbEnvL > 9500) jbEnvL -= 18; // Decay morbido e naturale
+          }
+          // 2. Armonia (Triangolo + Seno caldi)
+          if (jbIncH > 0 && jbEnvH > 64) {
+            jbPhH += jbIncH;
+            uint8_t p8 = (uint8_t)(jbPhH >> 24);
+            int32_t tri = (p8 < 128) ? ((int32_t)p8 * 512 - 32768) : (32767 - ((int32_t)(p8 - 128) * 512));
+            int32_t wave = (tri + sinTable[p8]) >> 1;
+            mix += ((wave * jbEnvH) >> 15) * 24 >> 7; // ~0.19 max
+            if ((jbSampleInStep & 7) == 0 && jbEnvH > 7000) jbEnvH -= 26;
+          }
+          // 3. Basso (Fondamentale + 2ª armonica per corpo perfetto sul mini-speaker!)
+          if (jbIncB > 0 && jbEnvB > 64) {
+            jbPhB += jbIncB;
+            int32_t s1 = sinTable[jbPhB >> 24];
+            int32_t s2 = sinTable[(jbPhB >> 23) & 255];
+            int32_t wave = (s1 * 3 + s2 * 2) / 5;
+            mix += ((wave * jbEnvB) >> 15) * 32 >> 7; // ~0.25 max
+            if ((jbSampleInStep & 7) == 0 && jbEnvB > 6000) jbEnvB -= 32;
+          }
+          // 4. Percussioni (Kick / Snare / Hi-Hat in interi puri!)
+          if (jbDrumType > 0) {
+            if ((jbDrumType == 1 || jbDrumType == 4) && jbSampleInStep < 1280) {
+              uint32_t kEnv = 1280 - jbSampleInStep;
+              jbPhK += 16000000UL + (kEnv * 28000UL); // Sweep 195 -> 60 Hz
+              mix += ((int32_t)sinTable[jbPhK >> 24] * (int32_t)kEnv) / 3600;
+            }
+            if (jbDrumType == 2 && jbSampleInStep < 1350) {
+              rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
+              int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
+              int32_t sEnv = 1350 - (int32_t)jbSampleInStep;
+              mix += (nz * sEnv) / 4800;
+            }
+            if ((jbDrumType == 3 || jbDrumType == 4) && jbSampleInStep < 380) {
+              rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
+              int32_t nz = (int32_t)((int16_t)(rngState & 0xFFFF));
+              int32_t hEnv = 380 - (int32_t)jbSampleInStep;
+              mix += (nz * hEnv) / 2600;
+            }
           }
         }
         sampleQ15 = mix;
@@ -2630,14 +2822,11 @@ void audioTask(void *pvParameters) {
           break;
         }
         case SND_MATRIX: {
-          // Cascata digitale di micro-blip cyber veloci
-          int step = (int)(t * 22.0f);
-          float inStep = fastFracPos(t * 22.0f);
-          uint32_t h = (step * 2654435761UL) ^ soundSeed;
-          float freq = 600.0f + (float)((h >> 8) & 15) * 145.0f;
-          phase1 += freq * INV_SR;
-          float sEnv = (inStep < 0.45f) ? (1.0f - inStep * 2.22f) : 0.0f;
-          sample = (fastFracPos(phase1) > 0.5f ? 0.24f : -0.24f) * sEnv * env;
+          // Estratto reale 16 kHz 8-bit PCM di "Clubbed to Death" (Rob Dougan — The Matrix, 0:25,17 -> 0:34,62!)
+          if (soundSampleIndex < MATRIX_PCM_LEN) {
+            int32_t s = (int32_t)pgm_read_byte(&MATRIX_PCM_DATA[soundSampleIndex]) - 128;
+            sample = (float)s * (1.0f / 128.0f);
+          }
           break;
         }
         case SND_SCAN: {
@@ -4171,8 +4360,8 @@ static void handleApdsGesture(const char *dirName, int8_t dirCode, unsigned long
 
   // 4. Su Jukebox o Musica Telefono (AMS/Chronos): DX = Brano successivo, SX = Brano precedente!
   if (currentMood == MOOD_MUSIC && jukeboxPlaying) {
-    if (dirCode == 1) startJukeboxSong((jukeboxCurrentId + 1) % JUKEBOX_COUNT);
-    else              startJukeboxSong((jukeboxCurrentId + JUKEBOX_COUNT - 1) % JUKEBOX_COUNT);
+    if (dirCode == 1) startJukeboxSong(nextSeasonalJukeboxTrack(jukeboxCurrentId, +1));
+    else              startJukeboxSong(nextSeasonalJukeboxTrack(jukeboxCurrentId, -1));
     return;
   }
   if (amsPlaying && (bleAmsReady || bleAndroidMode) && currentMood == MOOD_MUSIC) {
@@ -4883,7 +5072,7 @@ void startRpsBattleAsInitiator() {
   rpsBattleActive = true;
   rpsPeerChoice = -1;
   rpsOutcomeScheduled = false;
-  rpsChoice = random(3);
+  rpsChoice = (uint8_t)((esp_random() ^ micros() ^ ((uint32_t)myNodeId * 2654435761UL)) % 3U);
   currentMood = MOOD_RPS;
   nextMood = MOOD_RPS;
   isTransitioning = false;
@@ -4939,7 +5128,7 @@ void startDiceBattleAsInitiator() {
   diceBattleActive = true;
   dicePeerValue = -1;
   diceOutcomeScheduled = false;
-  diceValue = (uint8_t)random(1, 7);
+  diceValue = (uint8_t)(1U + ((esp_random() ^ micros() ^ ((uint32_t)myNodeId * 2654435761UL)) % 6U));
   display.invertDisplay(false);
   currentMood = MOOD_DICE;
   nextMood = MOOD_DICE;
@@ -5039,12 +5228,18 @@ void startCopycatAsInitiator() {
 
 void startJukeboxSync2x(int8_t trackId) {
   if (trackId < 0) {
-    trackId = (int8_t)(esp_random() % 6); // 0..5 hit classiche (Marcia, Popcorn, Stranger, Indy, Mario, Tetris)
+    trackId = pickSeasonalJukeboxTrack(lastAutoJukeboxTrack);
+    lastAutoJukeboxTrack = trackId;
   }
   if (isSocialPeerReady()) {
-    macNetSend(MN_JUKEBOX_SYNC, peerNodeId, (int16_t)trackId, 0);
+    // Orchestra Stereo 4+4 = 8 Voci! Uno suona i 4 strumenti Solisti (role=1), l'altro i 4 di Accompagnamento Band (role=2)!
+    uint8_t myRole = (getEffectiveSide() == 1) ? 1 : 2;
+    uint8_t peerRole = (myRole == 1) ? 2 : 1;
+    macNetSend(MN_JUKEBOX_SYNC, peerNodeId, (int16_t)trackId, (int16_t)peerRole);
+    startJukeboxSong(trackId, myRole);
+  } else {
+    startJukeboxSong(trackId, 0);
   }
-  startJukeboxSong(trackId);
 }
 
 void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now) {
@@ -5259,7 +5454,7 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
       if (currentMood != MOOD_SLAM && holdStage == 0) {
         rpsBattleActive = true;
         rpsPeerChoice = (int8_t)constrain(pkt.arg1, 0, 2);
-        rpsChoice = random(3);
+        rpsChoice = (uint8_t)((esp_random() ^ micros() ^ ((uint32_t)myNodeId * 2246822519UL)) % 3U);
         rpsOutcomeScheduled = false;
         currentMood = MOOD_RPS;
         nextMood = MOOD_RPS;
@@ -5295,7 +5490,7 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
       if (currentMood != MOOD_SLAM && !alarmRinging && holdStage == 0) {
         diceBattleActive = true;
         dicePeerValue = (int8_t)constrain(pkt.arg1, 1, 6);
-        diceValue = (uint8_t)random(1, 7);
+        diceValue = (uint8_t)(1U + ((esp_random() ^ micros() ^ ((uint32_t)myNodeId * 2246822519UL)) % 6U));
         diceOutcomeScheduled = false;
         display.invertDisplay(false);
         currentMood = MOOD_DICE;
@@ -5402,7 +5597,8 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
     case MN_JUKEBOX_SYNC:
       if (!alarmRinging && holdStage == 0) {
         petHappiness = min(100, petHappiness + 8);
-        startJukeboxSong((int8_t)constrain(pkt.arg1, 0, JUKEBOX_COUNT - 1));
+        uint8_t r = (pkt.arg2 == 1 || pkt.arg2 == 2) ? (uint8_t)pkt.arg2 : 0;
+        startJukeboxSong((int8_t)constrain(pkt.arg1, 0, JUKEBOX_COUNT - 1), r);
       }
       break;
 
@@ -7381,7 +7577,7 @@ void handleWebRoot() {
          : "In attesa di fermo...");
 
   String html;
-  html.reserve(18500);
+  html.reserve(22500);
   html += F("<!DOCTYPE html><html lang='it'><head><meta charset='UTF-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>MacPlus-Pet Control Panel</title><style>"
@@ -7603,12 +7799,13 @@ void handleWebRoot() {
             "<a class='btn' href='/act?cmd=hol_9'>Natale!</a>"
             "</div></div>");
 
-  // Card 2B: Audio Studio (Jukebox Chiptune 4 Voci + Theremin 6-DOF + Mini Tastiera)
+  // Card 2B: Audio Studio (Jukebox Chiptune 4 Voci + Orchestra 4+4 in 2x + Brani Stagionali Auto!)
+  uint8_t curHolJb = getActiveHoliday();
   html += F("<div class='card'><h3>Audio Studio (MAX98357A)</h3>");
   html += "<div class='kv'><span>Jukebox Automatico</span><b>" +
           (jukeboxAutoEnabled ? ("Attivo (ogni " + String(jukeboxAutoMins) + " min)") : String("Spento")) +
           "</b></div>";
-  html += F("<label style='margin-top:2px'>Jukebox Chiptune Polifonico (4 Voci)</label>"
+  html += F("<label style='margin-top:2px'>Jukebox Classici (4 Voci &bull; 4+4 in Concerto 2x)</label>"
             "<div class='grid'>"
             "<a class='btn' href='/act?cmd=jb0'>Marcia Imp.</a>"
             "<a class='btn' href='/act?cmd=jb1'>Popcorn 8-Bit</a>"
@@ -7616,13 +7813,27 @@ void handleWebRoot() {
             "<a class='btn' href='/act?cmd=jb3'>Indiana Jones</a>"
             "<a class='btn' href='/act?cmd=jb4'>Super Mario</a>"
             "<a class='btn' href='/act?cmd=jb5'>Tetris 8-Bit</a>"
-            "<a class='btn' href='/act?cmd=jb6'>Jingle Bells</a>"
-            "<a class='btn' href='/act?cmd=jb8'>We Wish Xmas</a>"
-            "<a class='btn' href='/act?cmd=jb9'>Astro del Ciel</a>"
-            "<a class='btn' href='/act?cmd=jb10'>Deck the Halls</a>"
-            "<a class='btn' href='/act?cmd=jb7'>Tanti Auguri</a>"
-            "<a class='btn' href='/act?cmd=stop_audio' style='background:#000;color:#fff'>Stop Audio</a>"
+            "<a class='btn' href='/act?cmd=matrix_real'>Clubbed Death</a>"
             "</div>");
+  if (curHolJb > 0) {
+    html += "<label style='margin-top:8px'>Brani Festivit&agrave; Attiva: " + String(getHolidayName(curHolJb)) + "</label><div class='grid'>";
+    for (int i = 0; i < JUKEBOX_COUNT; i++) {
+      if (jukeboxTracks[i].holidayId == curHolJb) {
+        html += "<a class='btn' href='/act?cmd=jb" + String(i) + "'>" + htmlEscape(String(jukeboxTracks[i].title)) + "</a>";
+      }
+    }
+    html += F("</div>");
+  }
+  html += F("<div class='grid' style='grid-template-columns:repeat(2,1fr);margin-top:8px'>"
+            "<a class='btn' href='/act?cmd=soc_jukebox'>Concerto 2x (4+4!)</a>"
+            "<a class='btn' href='/act?cmd=stop_audio' style='background:#000;color:#fff'>Stop Audio</a></div>");
+  html += F("<details style='margin-top:8px;border:1px solid #000;padding:6px 8px'><summary style='cursor:pointer;font-size:12px;font-weight:700'>Archivio Brani Altre Festivit&agrave; (27 brani)</summary><div class='grid' style='margin-top:6px'>");
+  for (int i = 0; i < JUKEBOX_COUNT; i++) {
+    if (jukeboxTracks[i].holidayId > 0 && jukeboxTracks[i].holidayId != curHolJb) {
+      html += "<a class='btn' style='font-size:11px;padding:6px 4px' href='/act?cmd=jb" + String(i) + "'>" + htmlEscape(String(jukeboxTracks[i].title)) + "</a>";
+    }
+  }
+  html += F("</div></details>");
   html += F("<label style='margin-top:10px'>Strumento Theremin 6-DOF &amp; Mini Tastiera Live</label>"
             "<div class='grid' style='grid-template-columns:repeat(2,1fr);margin-bottom:6px'>"
             "<a class='btn' href='/act?cmd=theremin'>");
@@ -8305,17 +8516,14 @@ void handleWebAction() {
     else if (cmd == "pingpong")   forceMood(MOOD_PINGPONG);
     else if (cmd == "sound")      triggerSound(SND_MAC_CHIME, 900);
     else if (cmd == "stop_audio") { stopAudioStudio(); forceMood(MOOD_IDLE); }
-    else if (cmd == "jb0")        startJukeboxSong(0);
-    else if (cmd == "jb1")        startJukeboxSong(1);
-    else if (cmd == "jb2")        startJukeboxSong(2);
-    else if (cmd == "jb3")        startJukeboxSong(3);
-    else if (cmd == "jb4")        startJukeboxSong(4);
-    else if (cmd == "jb5")        startJukeboxSong(5);
-    else if (cmd == "jb6")        startJukeboxSong(6);
-    else if (cmd == "jb7")        startJukeboxSong(7);
-    else if (cmd == "jb8")        startJukeboxSong(8);
-    else if (cmd == "jb9")        startJukeboxSong(9);
-    else if (cmd == "jb10")       startJukeboxSong(10);
+    else if (cmd == "matrix_real") { stopAudioStudio(); forceMoodInstant(MOOD_MATRIX); }
+    else if (cmd.startsWith("jb")) {
+      int tid = cmd.substring(2).toInt();
+      if (tid >= 0 && tid < JUKEBOX_COUNT) {
+        if (isSocialPeerReady()) startJukeboxSync2x((int8_t)tid);
+        else                     startJukeboxSong((int8_t)tid, 0);
+      }
+    }
     else if (cmd == "chime_test") {
       triggerSound(SND_HOURLY_CHIME, 1250);
       forceMood(MOOD_CLOCK);
@@ -9290,6 +9498,8 @@ void setup() {
     wifiReconnectingUntil = bootNow + 12000UL;
   }
   setupMacNet();  // Avvia ESP-NOW sia con WiFi connesso (stesso canale router) sia offline (canale 1)
+  // Ri-semina random() DOPO avvio RF WiFi/ESP-NOW + myNodeId univoco (evita sequenze identiche tra due MacPlus!)
+  randomSeed(esp_random() ^ ((uint32_t)myNodeId << 16) ^ micros());
   setupI2S();     // Avvia I2S + audioTask DOPO OLED e WiFi così l'avvio è sempre istantaneo e pulito
   setupBleAncs(); // Avvia Bluetooth BLE Apple ANCS ("MacPlus-Pet") per notifiche iPhone native
   lastInteractionTime = millis();
@@ -9848,7 +10058,7 @@ void checkSensors(unsigned long now) {
           exitThereminMode();
         } else if (currentMood == MOOD_MUSIC && jukeboxPlaying) {
           // Doppio tap durante Jukebox -> Brano successivo!
-          startJukeboxSong((jukeboxCurrentId + 1) % JUKEBOX_COUNT);
+          startJukeboxSong(nextSeasonalJukeboxTrack(jukeboxCurrentId, +1));
         } else if (currentMood == MOOD_MUSIC && (bleAmsReady || bleAndroidMode) && amsPlaying) {
           // Doppio tap in DJ Mode musica iPhone/Android -> Brano successivo!
           sendAmsRemoteCommand(0x03);
@@ -10920,24 +11130,11 @@ void loop() {
       (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK)) {
     unsigned long jbPeriodMs = (unsigned long)jukeboxAutoMins * 60000UL;
     if (now - lastAutoJukeboxTime >= jbPeriodMs) {
-      // Sceglie un brano a rotazione casuale senza ripetere il precedente (a Dicembre include tutti e 4 i brani di Natale!)
-      uint8_t hol = getActiveHoliday();
-      int8_t pool[14];
-      int poolCount = 0;
-      for (int8_t t = 0; t < 6; t++) pool[poolCount++] = t; // Marcia Imp, Popcorn, Stranger, Indy, Super Mario, Tetris
-      if (hol == 9) {
-        // Tutto Dicembre: inserisce i 4 brani natalizi (con doppia probabilità festiva!)
-        pool[poolCount++] = 6;  pool[poolCount++] = 8;
-        pool[poolCount++] = 9;  pool[poolCount++] = 10;
-        pool[poolCount++] = 6;  pool[poolCount++] = 8;
-      }
-      if (hol == 1 || hol == 3) pool[poolCount++] = 7;      // Tanti Auguri a Capodanno / Compleanno Mac
-      int8_t pick = pool[esp_random() % poolCount];
-      if (pick == lastAutoJukeboxTrack && poolCount > 1) {
-        pick = pool[(esp_random() % (poolCount - 1) + 1) % poolCount];
-      }
+      // Sceglie un brano dal pool stagionale (6 classici + brani dedicati della festività attiva; se peer vicino -> Orchestra 4+4!)
+      int8_t pick = pickSeasonalJukeboxTrack(lastAutoJukeboxTrack);
       lastAutoJukeboxTrack = pick;
-      startJukeboxSong(pick);
+      if (isSocialPeerReady() && myNodeId < peerNodeId) startJukeboxSync2x(pick);
+      else                                              startJukeboxSong(pick, 0);
     }
   }
 
@@ -11336,7 +11533,7 @@ void applyMoodTargets(enum Mood m) {
     case MOOD_FLY:        flyPassedAway = false; flyAngle = random(0, 628) / 100.0f; stateDuration = 4800; triggerSound(SND_BUZZ, 2200); break;
     case MOOD_SNEEZE:     stateDuration = 3500; break;
     case MOOD_DERP:       stateDuration = 3200; triggerSound(SND_BOING, 650); break;
-    case MOOD_MATRIX:     stateDuration = 4000; triggerSound(SND_MATRIX, 1600); break;
+    case MOOD_MATRIX:     stateDuration = 9700; triggerSound(SND_MATRIX, 9450); break;
     case MOOD_CYCLOPS:    targetEyeW = 48; targetEyeH = 46; stateDuration = 4000; triggerSound(SND_SCAN, 1800); break;
     case MOOD_PINGPONG:
       pongMatchStartMs = millis();
@@ -11363,7 +11560,7 @@ void applyMoodTargets(enum Mood m) {
     case MOOD_VADER:      stateDuration = 4500; triggerSound(SND_VADER_BREATH, 3000); break;
     case MOOD_INDY:       targetEyeW = 34; targetEyeH = 34; stateDuration = 4000; triggerSound(SND_WHIP, 850); break;
     case MOOD_BOULDER:    targetEyeW = 38; targetEyeH = 42; stateDuration = 4000; triggerSound(SND_RUMBLE, 2400); break;
-    case MOOD_JAWS:       targetEyeW = 34; targetEyeH = 28; targetY = -5; stateDuration = 5000; triggerSound(SND_JAWS, 3600); break;
+    case MOOD_JAWS:       targetEyeW = 34; targetEyeH = 26; targetY = -9; stateDuration = 5000; triggerSound(SND_JAWS, 3600); break;
     case MOOD_CRACKED:    targetEyeW = 38; targetEyeH = 42; stateDuration = 4800; break;
     case MOOD_CRT_OFF:    stateDuration = 4000; triggerSound(SND_CRT_OFF, 900); break;
     case MOOD_STRANGER:   targetEyeW = 34; targetEyeH = 34; targetY = 5; stateDuration = 5200; triggerSound(SND_STRANGER, 2600); break;
@@ -11486,12 +11683,12 @@ void applyMoodTargets(enum Mood m) {
       triggerSound(SND_SHIVER, 700);
       break;
     case MOOD_RPS:
-      rpsChoice = random(3); // 0=Sasso, 1=Carta, 2=Forbice
+      rpsChoice = (uint8_t)(esp_random() % 3U); // 0=Sasso, 1=Carta, 2=Forbice
       stateDuration = 5000;
       triggerSound(SND_DICE_ROLL, 1400);
       break;
     case MOOD_DICE:
-      diceValue = random(1, 7); // 1..6
+      diceValue = (uint8_t)(1U + (esp_random() % 6U)); // 1..6
       stateDuration = 4800;
       triggerSound(SND_DICE_ROLL, 1400);
       break;
@@ -13155,20 +13352,34 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       display.fillCircle(84, 39, 4, SSD1306_BLACK);
       break;
 
-    case MOOD_MATRIX:
-      display.drawRoundRect(20, 14, 36, 40, 8, SSD1306_WHITE);
-      display.drawRoundRect(72, 14, 36, 40, 8, SSD1306_WHITE);
+    case MOOD_MATRIX: {
+      // Pioggia digitale Matrix a tutto schermo (senza occhi, area sicura y=10..62 per 0,96" e 1,3"!)
+      static const char mGlyphs[] = "0123456789ABCDEFZXY#$+*";
+      static const uint8_t mGlyphCnt = sizeof(mGlyphs) - 1;
       display.setTextSize(1);
-      display.setTextColor(SSD1306_WHITE);
+      display.setTextWrap(false);
       for (int c = 0; c < 16; c++) {
-        int x = c * 8 + 2;
-        matrixCols[c] = (matrixCols[c] + 3) % 64;
-        if ((x >= 22 && x <= 50) || (x >= 74 && x <= 102)) {
-          display.setCursor(x, 16 + (matrixCols[c] % 32));
-          display.print((char)('0' + ((c + now / 100) % 2)));
+        int x = c * 8 + 1;
+        uint8_t spd = 1 + (c % 3); // Velocità diverse per colonna -> vero effetto cascata!
+        int headY = 10 + (int)(((uint32_t)matrixCols[c] + (now / (uint32_t)(52 - spd * 10))) % 76U);
+        for (int k = 0; k < 4; k++) {
+          int gy = headY - k * 9;
+          if (gy < 10 || gy > 56) continue;
+          char ch = mGlyphs[((uint32_t)c * 7U + (uint32_t)k * 5U + (now / (110UL + (uint32_t)k * 45UL))) % mGlyphCnt];
+          if (k == 0) {
+            // Carattere di testa luminoso (piccolo rettangolo invertito stile cursore Matrix!)
+            display.fillRect(x - 1, gy, 7, 8, SSD1306_WHITE);
+            display.setTextColor(SSD1306_BLACK);
+          } else {
+            display.setTextColor(SSD1306_WHITE);
+          }
+          display.setCursor(x, gy);
+          display.print(ch);
         }
       }
+      display.setTextColor(SSD1306_WHITE);
       break;
+    }
 
     case MOOD_CYCLOPS: {
       int cx = 64 + (int)round(lookX);
@@ -13343,10 +13554,20 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       int px = (int)round(lookX * 0.6f);
       display.fillCircle(leftX + (w / 2) + px, baseCenterY + 2, 4, SSD1306_BLACK);
       display.fillCircle(rightX + (w / 2) + px, baseCenterY + 2, 4, SSD1306_BLACK);
-      for (int wx = 0; wx < 128; wx += 8) display.drawLine(wx, 56, wx + 4, 56, SSD1306_WHITE);
+      int wShift = (now / 120) % 8;
+      for (int wx = -wShift; wx < 128; wx += 8) {
+        display.drawLine(wx, 56, wx + 4, 56, SSD1306_WHITE);
+        display.drawPixel(wx + 5, 57, SSD1306_WHITE);
+      }
       if (elapsed < 4050) {
         int sx = -10 + (int)((elapsed / 4050.0f) * 145.0f);
-        display.fillTriangle(sx - 6, 55, sx + 3, 55, sx + 1, 45, SSD1306_WHITE);
+        // Pinna dorsale curva orientata verso DESTRA disegnata SOLO in bianco (zero pixel neri sugli occhi!)
+        display.fillTriangle(sx - 2, 43, sx + 4, 48, sx - 1, 50, SSD1306_WHITE);
+        display.fillTriangle(sx - 1, 50, sx + 4, 48, sx + 8, 55, SSD1306_WHITE);
+        display.fillTriangle(sx - 1, 50, sx + 8, 55, sx - 5, 55, SSD1306_WHITE);
+        // Piccola scia d'acqua dietro la pinna
+        display.drawFastHLine(sx - 13, 55, 5, SSD1306_WHITE);
+        display.drawPixel(sx - 16, 54, SSD1306_WHITE);
       }
       break;
     }
@@ -14583,8 +14804,21 @@ void renderFace(unsigned long now, unsigned long elapsed) {
           int barH = 2 + (audioVizBands[b] * 9) / 100;
           display.fillRect(36 + b * 8, 50 - barH, 5, barH, SSD1306_WHITE);
         }
-        // Titolo brano Jukebox o Clip WAV in basso
-        const char *jbName = wavPlaying ? wavDisplayTitle : jukeboxTracks[jukeboxCurrentId].title;
+        // Titolo brano Jukebox (con tag [SOLO]/[BAND] in Concerto 2x 4+4!) o Clip WAV in basso
+        char jbTitleBuf[24];
+        if (wavPlaying) {
+          strncpy(jbTitleBuf, wavDisplayTitle, sizeof(jbTitleBuf) - 1);
+          jbTitleBuf[sizeof(jbTitleBuf) - 1] = '\0';
+        } else if (jukeboxActiveRole == 1) {
+          snprintf(jbTitleBuf, sizeof(jbTitleBuf), "SOLO:%s", jukeboxTracks[jukeboxCurrentId].title);
+        } else if (jukeboxActiveRole == 2) {
+          snprintf(jbTitleBuf, sizeof(jbTitleBuf), "BAND:%s", jukeboxTracks[jukeboxCurrentId].title);
+        } else {
+          strncpy(jbTitleBuf, jukeboxTracks[jukeboxCurrentId].title, sizeof(jbTitleBuf) - 1);
+          jbTitleBuf[sizeof(jbTitleBuf) - 1] = '\0';
+        }
+        jbTitleBuf[20] = '\0'; // Entra sempre in 120 px (20 * 6px)
+        const char *jbName = jbTitleBuf;
         display.fillRect(4, 53, 120, 9, SSD1306_WHITE);
         display.setTextSize(1);
         display.setTextColor(SSD1306_BLACK);
