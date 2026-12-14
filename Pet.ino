@@ -26,6 +26,8 @@
 #include <host/ble_hs.h>
 #include <host/ble_gap.h>
 #include <host/ble_gatt.h>
+#include <host/ble_store.h>
+#include <services/gap/ble_svc_gap.h>
 #endif
 
 // --- Configurazione Pin ESP32-C3 Super Mini ---
@@ -69,7 +71,7 @@ int8_t dualSwipeDir = 0;       // +1 = SX->DX, -1 = DX->SX
 bool apdsConnected = false;
 bool apdsEnabled = true;       // Salvato su Preferences ("apds_en")
 bool apdsDarkSleep = true;    // Salvato su Preferences ("apds_dark2") - se diventa buio si mette a dormire!
-int apdsDarkThreshold = 22;   // Soglia luce ambiente (5..250, default 22) per Modalità Sonno APDS ("apds_dth")
+int apdsDarkThreshold = 22;   // Soglia luce ambiente (1..250, default 22) per Modalità Sonno/Sveglia APDS ("apds_dth")
 int apdsRot = 1;               // Rotazione montaggio APDS: 0=0°, 1=90° orario (default Big), 2=180°, 3=270° ("apds_rot")
 uint8_t apdsProx = 0;
 uint8_t apdsBaseProx = 25;     // Baseline riflesso PLA auto-calibrata a riposo
@@ -230,7 +232,8 @@ enum MacNetMsgType : uint8_t {
   MN_TUG_END      = 23,
   MN_DARK_SYNC    = 24,
   MN_HOLIDAY_SYNC = 25,
-  MN_PONG_POINT   = 26
+  MN_PONG_POINT   = 26,
+  MN_SOCIAL_INT   = 27
 };
 
 struct __attribute__((packed)) MacNetPacket {
@@ -261,6 +264,7 @@ bool macNetReady = false;
 bool socialEnabled = true;
 bool socialProximityOnly = false; // false = ovunque in casa, true = solo se RSSI >= socialRssiMin
 int socialRssiMin = -55;          // dBm (~40 cm)
+int socialGameIntervalSec = 65;   // Intervallo giochi spontanei tra MacPlus (0=Solo manuale, 15..3600s, salvato in "soc_int")
 int myDeskPos = 0;                // 0=Auto, 1=Sinistra, 2=Destra
 uint16_t myNodeId = 0;
 float myVoicePitch = 1.0f;        // Pitch vocale univoco dal MAC (0.85..1.18)
@@ -743,6 +747,7 @@ struct BleNotifyItem {
 bool bleEnabled = true;                // Salvato su Preferences ("ble_en")
 bool blePresenceAuto = true;           // Salvato su Preferences ("ble_pres") - risparmio OLED se lontano >3 min
 bool bleOnlySmsWa = true;              // Salvato su Preferences ("ble_sms_wa") - mostra notifiche SOLO SMS & WhatsApp!
+char bleCustomName[21] = "";           // Salvato su Preferences ("ble_name") - vuoto = auto univoco MacPet-XXXX dal MAC!
 char bleVipContacts[64] = "";          // Salvato su Preferences ("ble_vip") - nomi separati da virgola
 bool oledAutoAway = false;             // OLED spento automaticamente per assenza iPhone
 bool bleEverConnected = false;
@@ -791,6 +796,9 @@ char notifyMsg[68] = "";
 unsigned long notifyDurMs = 8000UL;
 
 void setupBleAncs();
+String getEffectiveBleName();
+void applyBleAdvertisingData(const String &bleName, bool updateGapName = true);
+void unpairBleDevice();
 void processPendingBleNotify(unsigned long now);
 void triggerBleNotify(uint8_t icon, const char *title, const char *msg, unsigned long durMs, uint32_t uid = 0, uint8_t flags = 0, uint8_t catId = 0);
 void sendAncsNotificationAction(uint32_t uid, uint8_t actionId);
@@ -4929,8 +4937,8 @@ void updateApds9960(unsigned long now) {
       // D) Contrasto OLED: sempre al 100% (0xFF) in luce normale; leggera attenuazione solo al buio pesto
       if (!oledIsOff && (now - lastContrastMs >= 2500UL)) {
         lastContrastMs = now;
-        uint16_t dimThr = (uint16_t)max(8, apdsDarkThreshold / 2);
-        uint8_t wantContrast = (apdsClear < dimThr) ? 0xB8 : 0xFF;
+        uint16_t dimThr = (uint16_t)max(1, apdsDarkThreshold / 2);
+        uint8_t wantContrast = (apdsClear <= dimThr) ? 0xB8 : 0xFF;
         if (wantContrast != lastOledContrast) {
           lastOledContrast = wantContrast;
           oledSendCmd2(0x81, wantContrast);
@@ -4938,11 +4946,12 @@ void updateApds9960(unsigned long now) {
       }
 
       // E) SE DIVENTA BUIO SI METTE A DORMIRE! (MAI durante Simon Says / Giochi!)
+      static unsigned long apdsLightSinceMs = 0;
       if (apdsDarkSleep && !alarmRinging && !jukeboxPlaying && !thereminActive && !pomodoroActive &&
           !isPickedUp && !isFallenSide && !isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_EIGHTBALL) {
-        uint16_t darkThr = (uint16_t)constrain(apdsDarkThreshold, 5, 250);
-        uint16_t wakeThr = darkThr + (uint16_t)max(15, (int)darkThr / 2);
-        if (apdsClear < darkThr) {
+        uint16_t darkThr = (uint16_t)constrain(apdsDarkThreshold, 1, 250);
+        if (apdsClear <= darkThr) {
+          apdsLightSinceMs = 0;
           if (apdsDarkSinceMs == 0) apdsDarkSinceMs = now;
           unsigned long darkDur = now - apdsDarkSinceMs;
           if (!apdsSleepingByDark) {
@@ -4955,20 +4964,28 @@ void updateApds9960(unsigned long now) {
               forceMood(MOOD_SLEEPY);
             }
           }
-        } else if (apdsClear > wakeThr) {
+        } else {
+          // Stessa soglia esatta per la sveglia (apdsClear > darkThr) con debounce 1,2s anti-sfarfallio!
           apdsDarkSinceMs = 0;
           if (apdsSleepingByDark) {
-            apdsSleepingByDark = false;
-            strncpy(apdsLastGesture, "LUCE!", sizeof(apdsLastGesture) - 1);
-            if (isSocialPeerReady()) macNetSend(MN_DARK_SYNC, 0, 0, 0); // #11: Sveglia insieme anche l'amico Piccolo!
-            if (oledIsOff) setOledPower(true);
-            lastInteractionTime = now;
-            forceMood(MOOD_HAPPY);
-            triggerSound(SND_VOICE_GREET, 540);
+            if (apdsLightSinceMs == 0) apdsLightSinceMs = now;
+            if (now - apdsLightSinceMs >= 1200UL) {
+              apdsSleepingByDark = false;
+              apdsLightSinceMs = 0;
+              strncpy(apdsLastGesture, "LUCE!", sizeof(apdsLastGesture) - 1);
+              if (isSocialPeerReady()) macNetSend(MN_DARK_SYNC, 0, 0, 0); // #11: Sveglia insieme anche l'amico Piccolo!
+              if (oledIsOff) setOledPower(true);
+              lastInteractionTime = now;
+              forceMood(MOOD_HAPPY);
+              triggerSound(SND_VOICE_GREET, 540);
+            }
+          } else {
+            apdsLightSinceMs = 0;
           }
         }
       } else {
         apdsDarkSinceMs = 0;
+        apdsLightSinceMs = 0;
         apdsSleepingByDark = false;
       }
     }
@@ -5675,6 +5692,19 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
       }
       break;
 
+    case MN_SOCIAL_INT: {
+      // Sincronizza l'intervallo giochi 2x spontanei modificato dalla Dashboard dell'amico!
+      int newInt = (pkt.arg1 <= 0) ? 0 : constrain((int)pkt.arg1, 15, 3600);
+      if (newInt != socialGameIntervalSec) {
+        socialGameIntervalSec = newInt;
+        lastSocialChatter = now;
+        preferences.begin("mac-pet", false);
+        preferences.putInt("soc_int", socialGameIntervalSec);
+        preferences.end();
+      }
+      break;
+    }
+
     default: break;
   }
 }
@@ -5713,10 +5743,10 @@ void updateMacNet(unsigned long now) {
     macNetSend(MN_HEARTBEAT, 0, 0, 0);
   }
 
-  // 4. Mazzo Mescolato (Shuffle Bag) di TUTTI i 10 Giochi 2x Spontanei ogni ~65 secondi (zero ripetizioni!)
-  if (isSocialPeerReady() && !oledIsOff && !alarmRinging && holdStage == 0 &&
+  // 4. Mazzo Mescolato (Shuffle Bag) di TUTTI i 10 Giochi 2x Spontanei all'intervallo configurato (default ~65s, 0=Solo manuale!)
+  if (socialGameIntervalSec > 0 && isSocialPeerReady() && !oledIsOff && !alarmRinging && holdStage == 0 &&
       (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) &&
-      (myNodeId < peerNodeId) && (now - lastSocialChatter >= 65000UL)) {
+      (myNodeId < peerNodeId) && (now - lastSocialChatter >= (unsigned long)socialGameIntervalSec * 1000UL)) {
     lastSocialChatter = now;
     static const uint8_t SOCIAL_BAG_LEN = 10;
     static uint8_t socialBag[SOCIAL_BAG_LEN] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -7108,10 +7138,111 @@ class MacNusRxCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+static BLECharacteristic *pBleMfgChar = nullptr;
+
+String getEffectiveBleName() {
+  if (bleCustomName[0] != '\0') return String(bleCustomName);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "MacPet-%04X", (unsigned)myNodeId);
+  return String(buf);
+}
+
+void applyBleAdvertisingData(const String &bleName, bool updateGapName) {
+  BLEAdvertising *pAdv = BLEDevice::getAdvertising();
+  if (!pAdv) return;
+  pAdv->stop();
+  delay(80); // Attende fermo completo dello stack NimBLE prima di riscrivere i pacchetti ADV/SCAN_RSP!
+
+  if (updateGapName) {
+#if defined(CONFIG_NIMBLE_ENABLED)
+    ble_svc_gap_device_name_set(bleName.c_str());
+#elif defined(CONFIG_BLUEDROID_ENABLED)
+    esp_ble_gap_set_device_name(bleName.c_str());
+#endif
+    if (pBleMfgChar) pBleMfgChar->setValue(bleName.c_str());
+  }
+
+  // Advertising principale con Apple ANCS Service Solicitation (AD type 0x15) + Appearance Watch (0x00C0)
+  // così iPhone ANCS+AMS continua a funzionare al 100%!
+  BLEAdvertisementData advData;
+  advData.setFlags(0x06); // LE General Discoverable + BR/EDR Not Supported
+  advData.setAppearance(0x00C0); // Generic Watch
+  char ancsSol[18] = {
+    0x11, 0x15, // Length 17, AD Type 0x15 (128-bit Service Solicitation UUID)
+    (char)0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, (char)0xA4,
+    (char)0x99, 0x4E, (char)0xCE, (char)0xB5, 0x31, (char)0xF4, 0x05, 0x79
+  };
+  advData.addData(ancsSol, sizeof(ancsSol));
+  pAdv->setAdvertisementData(advData);
+
+  // Scan Response (max 31 byte): nome visibile in abbinamento + UUID Nordic UART (18B) se nome <= 11 char!
+  BLEAdvertisementData scanResp;
+  scanResp.setName(bleName);
+  if (bleName.length() <= 11) {
+    scanResp.setCompleteServices(BLEUUID(NUS_SVC_UUID_STR));
+  }
+  pAdv->setScanResponseData(scanResp);
+  pAdv->setMinInterval(0x0080); // 80 ms (amichevole con WiFi/ESP-NOW)
+  pAdv->setMaxInterval(0x0100); // 160 ms
+  pAdv->start();
+}
+
+void unpairBleDevice() {
+  if (!bleStackActive) {
+    triggerBleNotify(NICON_BELL, "BLUETOOTH", "BT non attivo!", 3500UL);
+    return;
+  }
+  Serial.println(F("BLE: Dissociazione e reset chiavi di bonding in corso..."));
+#if defined(CONFIG_NIMBLE_ENABLED)
+  if (ancsConnHandle != BLE_HS_CONN_HANDLE_NONE) {
+    ble_gap_terminate(ancsConnHandle, BLE_ERR_REM_USER_CONN_TERM);
+    delay(160);
+  }
+  ble_store_clear();
+  ancsConnHandle = BLE_HS_CONN_HANDLE_NONE;
+#elif defined(CONFIG_BLUEDROID_ENABLED)
+  if (pBleServer && bleIphoneConnected) {
+    pBleServer->disconnect(pBleServer->getConnId());
+    delay(160);
+  }
+  int devNum = esp_ble_get_bond_device_num();
+  if (devNum > 0) {
+    esp_ble_bond_dev_t *devList = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * devNum);
+    if (devList) {
+      if (esp_ble_get_bond_device_list(&devNum, devList) == ESP_OK) {
+        for (int i = 0; i < devNum; i++) {
+          esp_ble_remove_bond_device(devList[i].bd_addr);
+        }
+      }
+      free(devList);
+    }
+  }
+#endif
+  bleIphoneConnected = false;
+  bleAncsReady = false;
+  bleAmsReady = false;
+  bleAndroidMode = false;
+  bleChronosMode = false;
+  amsPlaying = false;
+  ancsWaitingData = false;
+  ancsUnreadCount = 0;
+  bleEverConnected = false;
+  bleDisconnectedAt = 0;
+  ancsDisconnPending = true;
+  if (ancsTaskHandle) xTaskNotifyGive(ancsTaskHandle);
+
+  String btName = getEffectiveBleName();
+  applyBleAdvertisingData(btName, true);
+  Serial.printf("BLE: Bonding azzerato! Pronto ad abbinare '%s'.\n", btName.c_str());
+  String msg = "Abbina " + btName;
+  triggerBleNotify(NICON_BELL, "BT DISSOCIATO!", msg.c_str(), 5000UL);
+}
+
 void setupBleAncs() {
   if (!bleEnabled || bleStackActive) return;
 
-  BLEDevice::init("MacPlus-Pet");
+  String btName = getEffectiveBleName();
+  BLEDevice::init(btName);
   BLEDevice::setSecurityCallbacks(new MacBleSecurityCallbacks());
 
   BLESecurity::setAuthenticationMode(true, false, true); // Bonding + Secure Connections (Just Works)
@@ -7130,8 +7261,8 @@ void setupBleAncs() {
 
   // Servizio 1: Device Information (0x180A) gradito da iOS e Android
   BLEService *pDevInfo = pBleServer->createService(BLEUUID((uint16_t)0x180A));
-  BLECharacteristic *pMfg = pDevInfo->createCharacteristic(BLEUUID((uint16_t)0x2A29), BLECharacteristic::PROPERTY_READ);
-  pMfg->setValue("MacPlus-Pet");
+  pBleMfgChar = pDevInfo->createCharacteristic(BLEUUID((uint16_t)0x2A29), BLECharacteristic::PROPERTY_READ);
+  pBleMfgChar->setValue(btName.c_str());
   pDevInfo->start();
 
   // Servizio 2 (Android): Alert Notification Service standard Bluetooth SIG (0x1811 / New Alert 0x2A46)
@@ -7157,33 +7288,11 @@ void setupBleAncs() {
   pNusTxChar->setValue("READY");
   pNus->start();
 
-  // Advertising invariato con Apple ANCS Service Solicitation (AD type 0x15) + Appearance Watch (0x00C0)
-  // così iPhone ANCS+AMS continua a funzionare al 100% e Android vede/usa i servizi GATT ANS+NUS!
-  BLEAdvertising *pAdv = BLEDevice::getAdvertising();
-  BLEAdvertisementData advData;
-  advData.setFlags(0x06); // LE General Discoverable + BR/EDR Not Supported
-  advData.setAppearance(0x00C0); // Generic Watch
-  char ancsSol[18] = {
-    0x11, 0x15, // Length 17, AD Type 0x15 (128-bit Service Solicitation UUID)
-    (char)0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, (char)0xA4,
-    (char)0x99, 0x4E, (char)0xCE, (char)0xB5, 0x31, (char)0xF4, 0x05, 0x79
-  };
-  advData.addData(ancsSol, sizeof(ancsSol));
-  pAdv->setAdvertisementData(advData);
-
-  BLEAdvertisementData scanResp;
-  scanResp.setName("MacPlus-Pet");
-  // Aggiunge Complete 128-bit UUID Nordic UART (18B + 13B nome = 31B esatti!) così l'app Android "Chronos"
-  // trova subito MacPlus-Pet nella scansione, senza toccare l'advertising principale Apple ANCS di iPhone!
-  scanResp.setCompleteServices(BLEUUID(NUS_SVC_UUID_STR));
-  pAdv->setScanResponseData(scanResp);
-  pAdv->setMinInterval(0x0080); // 80 ms (amichevole con WiFi/ESP-NOW)
-  pAdv->setMaxInterval(0x0100); // 160 ms
-  pAdv->start();
+  applyBleAdvertisingData(btName, false);
 
   xTaskCreate(ancsTask, "ancsTask", 6144, NULL, 1, &ancsTaskHandle);
   bleStackActive = true;
-  Serial.println(F("OK: Bluetooth BLE Dual (iPhone ANCS/AMS + Android ANS/NUS) avviato come 'MacPlus-Pet'!"));
+  Serial.printf("OK: Bluetooth BLE Dual (iPhone ANCS/AMS + Android ANS/NUS) avviato come '%s'!\n", btName.c_str());
 }
 
 String sanitizeOledText(const String &in, int maxLen) {
@@ -7676,11 +7785,12 @@ void handleWebRoot() {
   if (apdsConnected) {
     html += "<div class='kv'><span>Sensore APDS-9960</span><b>OK | " + String(apdsLastGesture) + " (#" + String(apdsGestureCount) + " &bull; Prox " + String(apdsProx) + " / Base " + String(apdsBaseProx) + ")</b></div>";
   }
+  String activeBtName = getEffectiveBleName();
   String bleStatusStr = !bleEnabled ? "Disattivo"
       : (bleAncsReady ? (String("iPhone (ANCS") + (bleAmsReady ? "+Musica" : "") + " &bull; Non lette: " + String((unsigned int)ancsUnreadCount) + ")")
          : (bleChronosMode ? "Android (Chronos BLE attivo!)"
             : (bleAndroidMode ? "Android (BLE Chronos/ANS/UART)"
-               : (bleIphoneConnected ? "Connesso (Rilevamento...)" : "Pronto: abbina \"MacPlus-Pet\""))));
+               : (bleIphoneConnected ? "Connesso (Rilevamento...)" : ("Pronto: abbina \"" + htmlEscape(activeBtName) + "\"")))));
   html += "<div class='kv'><span>Bluetooth Telefono</span><b>" + bleStatusStr + "</b></div>";
   if (amsPlaying && amsNowPlayingDisp[0] != '\0') {
     html += "<div class='kv'><span>In riproduzione</span><b>" + htmlEscape(String(amsNowPlayingDisp)) + "</b></div>";
@@ -8064,13 +8174,13 @@ void handleWebRoot() {
   html += "<label class='chk'><input type='checkbox' name='apds_dark' value='1'";
   if (apdsDarkSleep) html += " checked";
   html += F("> APDS-9960: Buio stanza = Modalit&agrave; Sonno automatica</label>");
-  int wakePreview = apdsDarkThreshold + max(15, apdsDarkThreshold / 2);
   html += "<label>Soglia Luce Sonno APDS: <span id='dv'>" + String(apdsDarkThreshold) +
-          "</span> (Sveglia &gt; <span id='dw'>" + String(wakePreview) + "</span>" +
+          "</span> (Dorme &le; <span id='dd'>" + String(apdsDarkThreshold) +
+          "</span> &bull; Sveglia &gt; <span id='dw'>" + String(apdsDarkThreshold) + "</span>" +
           (apdsConnected ? (" &bull; Luce ora: <b>" + String(apdsClear) + "</b>") : String("")) + ")</label>"
-          "<input type='range' name='apds_dth' min='5' max='250' step='1' value='" + String(apdsDarkThreshold) +
-          "' oninput=\"var v=+this.value;document.getElementById('dv').innerText=v;document.getElementById('dw').innerText=v+Math.max(15,Math.floor(v/2))\">"
-          "<div style='font-size:11px;color:#444;margin:-2px 0 6px'>5 = buio pesto &bull; 22 = default &bull; 80-150 = penombra / stanza poco illuminata</div>";
+          "<input type='range' name='apds_dth' min='1' max='250' step='1' value='" + String(apdsDarkThreshold) +
+          "' oninput=\"var v=+this.value;document.getElementById('dv').innerText=v;document.getElementById('dd').innerText=v;document.getElementById('dw').innerText=v\">"
+          "<div style='font-size:11px;color:#444;margin:-2px 0 6px'>1-5 = buio pesto &bull; 10-22 = penombra &bull; 80-150 = stanza poco illuminata (debounce 1,2s anti-sfarfallio)</div>";
   if (apdsConnected) {
     html += F("<label style='margin-top:8px'>Apprendimento Colori RGB (tieni la card a 2-4 cm dal floppy e premi: attendi 1,2s)</label>"
               "<div class='grid' style='grid-template-columns:repeat(3,1fr)'>");
@@ -8108,9 +8218,18 @@ void handleWebRoot() {
   html += F("> Solo se vicini (Prossimit&agrave; RSSI)</label>");
   html += "<label>Soglia Prossimit&agrave; RSSI: <span id='rv'>" + String(socialRssiMin) + "</span> dBm (pi&ugrave; alto = pi&ugrave; vicino)</label>"
           "<input type='range' name='soc_rssi' min='-75' max='-35' value='" + String(socialRssiMin) +
-          "' oninput=\"document.getElementById('rv').innerText=this.value\"></div>";
+          "' oninput=\"document.getElementById('rv').innerText=this.value\">";
+  html += "<label>Intervallo Giochi Spontanei tra MacPlus (secondi, 0=Solo manuale, 15-3600)</label>"
+          "<input type='number' name='soc_int' min='0' max='3600' step='5' value='" + String(socialGameIntervalSec) + "'>"
+          "<div style='font-size:11px;color:#444;margin:-2px 0 4px'>0 = solo da Dashboard &bull; 30 = frequente &bull; 65 = default (~1 min) &bull; 300 = 5 min &bull; 600 = 10 min (sincronizzato su entrambi!)</div></div>";
 
+  char defBtBuf[16];
+  snprintf(defBtBuf, sizeof(defBtBuf), "MacPet-%04X", (unsigned)myNodeId);
   html += F("<div class='card'><h3>Bluetooth (iPhone &amp; Android)</h3>");
+  html += "<div class='kv'><span>Nome BT in abbinamento</span><b>" + htmlEscape(activeBtName) + "</b></div>";
+  html += "<label>Nome Bluetooth personalizzato (vuoto = auto " + String(defBtBuf) + ")</label>"
+          "<input type='text' name='ble_name' maxlength='20' placeholder='Auto: " + String(defBtBuf) + "' value='" + htmlEscape(String(bleCustomName)) + "'>"
+          "<div style='font-size:11px;color:#444;margin:-2px 0 6px'>Al salvataggio il MacPlus si riavvia in 2s per applicare il nuovo nome BT (se il telefono lo ha gi&agrave; in cache, chiudi/riapri Bluetooth sul telefono). Entro 11 caratteri mantiene l'auto-ricerca Chronos.</div>";
   html += "<label class='chk'><input type='checkbox' name='ble_en' value='1'";
   if (bleEnabled) html += " checked";
   html += F("> Attiva notifiche &amp; musica via Bluetooth (iPhone ANCS + Android BLE)</label>");
@@ -8122,13 +8241,17 @@ void handleWebRoot() {
   html += F("> Notifiche solo SMS &amp; WhatsApp (ignora tutte le altre app)</label>");
   html += "<label>Contatti VIP (cuoricini, separati da virgola)</label>"
           "<input type='text' name='ble_vip' maxlength='63' placeholder='es. Maria, Mamma, Luca' value='" + htmlEscape(String(bleVipContacts)) + "'>";
-  html += F("<p style='font-size:12px;margin:6px 0 8px;color:#333'><b>iPhone:</b> abbina &quot;MacPlus-Pet&quot; (ANCS+Musica nativi). <b>Android:</b> usa l'app gratuita <b>Chronos</b> (Play Store, plug-and-play per notifiche, chiamate, ora e musica DJ!) oppure MacroDroid/Gadgetbridge (ANS <code>0x1811</code> / UART <code>6E400002</code>) o HTTP <code>/notify</code>.<br>Chiamata: <b>1x</b> Rifiuta &bull; <b>Hold</b> Rispondi. Musica DJ: <b>1x</b> Play/Pausa &bull; <b>2x</b> Succ.</p>"
+  html += "<p style='font-size:12px;margin:6px 0 8px;color:#333'><b>iPhone:</b> abbina &quot;<b>" + htmlEscape(activeBtName) + "</b>&quot; (ANCS+Musica nativi). <b>Android:</b> usa l'app gratuita <b>Chronos</b> (Play Store, plug-and-play) oppure MacroDroid/Gadgetbridge (ANS <code>0x1811</code> / UART <code>6E400002</code>) o HTTP <code>/notify</code>.<br>Chiamata: <b>1x</b> Rifiuta &bull; <b>Hold</b> Rispondi. Musica DJ: <b>1x</b> Play/Pausa &bull; <b>2x</b> Succ.</p>"
             "<div class='grid' style='grid-template-columns:repeat(3,1fr);margin-bottom:8px'>"
             "<a class='btn' href='/act?cmd=ams_prev'>&laquo; Prec</a>"
             "<a class='btn' href='/act?cmd=ams_play'>Play/Pausa</a>"
             "<a class='btn' href='/act?cmd=ams_next'>Succ &raquo;</a>"
             "</div>"
-            "<a class='btn' href='/act?cmd=test_ble'>Test Finestra Notifica</a></div>");
+            "<div class='grid' style='grid-template-columns:repeat(2,1fr)'>"
+            "<a class='btn' href='/act?cmd=test_ble'>Test Notifica</a>"
+            "<a class='btn' href='/act?cmd=ble_unpair' style='background:#000;color:#fff' onclick=\"return confirm('Dissociare il telefono e azzerare le chiavi Bluetooth? (Poi rimuovi il dispositivo anche dalle Impostazioni Bluetooth del telefono)')\">Dissocia BT</a>"
+            "</div>"
+            "<button class='btn btn-primary' type='submit' style='margin-top:8px'>Salva Nome &amp; Opzioni BT</button></div>";
 
   html += F("<div class='card'><h3>Audio &amp; Meteo</h3>");
   html += "<label>Volume Audio: <span id='vv'>" + String(savedVolume) + "</span>%</label>"
@@ -8232,9 +8355,23 @@ void handleWebSave() {
   }
   socialEnabled = localServer.hasArg("soc_en");
   socialProximityOnly = localServer.hasArg("soc_prox");
+  bool prevBleEnabled = bleEnabled;
+  String prevBleEffectiveName = getEffectiveBleName();
   bleEnabled = localServer.hasArg("ble_en");
   blePresenceAuto = localServer.hasArg("ble_pres");
   bleOnlySmsWa = localServer.hasArg("ble_sms_wa");
+  if (localServer.hasArg("ble_name")) {
+    String rawBt = localServer.arg("ble_name");
+    rawBt.trim();
+    String cleanBt;
+    for (unsigned int i = 0; i < rawBt.length() && cleanBt.length() < 20; i++) {
+      char c = rawBt.charAt(i);
+      if (c >= 32 && c <= 126) cleanBt += c;
+    }
+    cleanBt.trim();
+    strncpy(bleCustomName, cleanBt.c_str(), sizeof(bleCustomName) - 1);
+    bleCustomName[sizeof(bleCustomName) - 1] = '\0';
+  }
   if (localServer.hasArg("ble_vip")) {
     String v = localServer.arg("ble_vip");
     v.trim();
@@ -8243,6 +8380,14 @@ void handleWebSave() {
   }
   if (localServer.hasArg("soc_rssi")) {
     socialRssiMin = constrain(localServer.arg("soc_rssi").toInt(), -75, -35);
+  }
+  int prevSocInt = socialGameIntervalSec;
+  if (localServer.hasArg("soc_int")) {
+    int vInt = localServer.arg("soc_int").toInt();
+    socialGameIntervalSec = (vInt <= 0) ? 0 : constrain(vInt, 15, 3600);
+  }
+  if (socialGameIntervalSec != prevSocInt) {
+    lastSocialChatter = millis();
   }
   if (localServer.hasArg("desk_pos")) {
     myDeskPos = constrain(localServer.arg("desk_pos").toInt(), 0, 2);
@@ -8308,7 +8453,7 @@ void handleWebSave() {
   apdsEnabled = localServer.hasArg("apds_en");
   apdsDarkSleep = localServer.hasArg("apds_dark");
   if (localServer.hasArg("apds_dth")) {
-    apdsDarkThreshold = constrain(localServer.arg("apds_dth").toInt(), 5, 250);
+    apdsDarkThreshold = constrain(localServer.arg("apds_dth").toInt(), 1, 250);
   }
   if (localServer.hasArg("apds_rot")) {
     apdsRot = constrain(localServer.arg("apds_rot").toInt(), 0, 3);
@@ -8331,8 +8476,10 @@ void handleWebSave() {
   preferences.putBool("ble_en", bleEnabled);
   preferences.putBool("ble_pres", blePresenceAuto);
   preferences.putBool("ble_sms_wa", bleOnlySmsWa);
+  preferences.putString("ble_name", bleCustomName);
   preferences.putString("ble_vip", bleVipContacts);
   preferences.putInt("soc_rssi", socialRssiMin);
+  preferences.putInt("soc_int", socialGameIntervalSec);
   preferences.putInt("desk_pos", myDeskPos);
   preferences.putBool("chime_en", hourlyChimeEnabled);
   preferences.putBool("jb_auto_en", jukeboxAutoEnabled);
@@ -8356,6 +8503,18 @@ void handleWebSave() {
 
   if (oledType != prevOledType && !oledIsOff) {
     applyOledDriverConfig();
+  }
+
+  bool bleNameChanged = !getEffectiveBleName().equals(prevBleEffectiveName);
+  if (bleEnabled && !bleStackActive && !bleNameChanged) {
+    setupBleAncs();
+  } else if (bleStackActive && bleNameChanged) {
+    applyBleAdvertisingData(getEffectiveBleName(), true);
+  }
+  (void)prevBleEnabled;
+
+  if (socialGameIntervalSec != prevSocInt && peerOnline) {
+    macNetSend(MN_SOCIAL_INT, 0, (int16_t)socialGameIntervalSec, 0);
   }
 
   if (hostChanged && WiFi.status() == WL_CONNECTED) {
@@ -8382,6 +8541,12 @@ void handleWebSave() {
 
   localServer.sendHeader("Location", "/?saved=1", true);
   localServer.send(302, "text/plain", "");
+
+  if (bleNameChanged && bleEnabled) {
+    // Riavvio pulito (2s) così lo stack NimBLE/GAP riparte da zero col nuovo nome BLE senza cache residue!
+    delay(280);
+    ESP.restart();
+  }
 }
 
 void handleWebAction() {
@@ -8479,6 +8644,9 @@ void handleWebAction() {
     }
     else if (cmd == "test_ble")   {
       triggerBleNotify(NICON_MSG, "WHATSAPP", "Ciao! Bluetooth iPhone connesso e pronto!", 0);
+    }
+    else if (cmd == "ble_unpair") {
+      unpairBleDevice();
     }
     else if (cmd == "ams_play")   { sendAmsRemoteCommand(0x02); }
     else if (cmd == "ams_next")   { sendAmsRemoteCommand(0x03); }
@@ -9349,10 +9517,18 @@ void setup() {
   bleEnabled = preferences.getBool("ble_en", true);
   blePresenceAuto = preferences.getBool("ble_pres", true);
   bleOnlySmsWa = preferences.getBool("ble_sms_wa", true);
+  String btNameStr = preferences.getString("ble_name", "");
+  btNameStr.trim();
+  strncpy(bleCustomName, btNameStr.c_str(), sizeof(bleCustomName) - 1);
+  bleCustomName[sizeof(bleCustomName) - 1] = '\0';
   String vipStr = preferences.getString("ble_vip", "");
   strncpy(bleVipContacts, vipStr.c_str(), sizeof(bleVipContacts) - 1);
   bleVipContacts[sizeof(bleVipContacts) - 1] = '\0';
   socialRssiMin = constrain(preferences.getInt("soc_rssi", -55), -75, -35);
+  {
+    int savedSocInt = preferences.getInt("soc_int", 65);
+    socialGameIntervalSec = (savedSocInt <= 0) ? 0 : constrain(savedSocInt, 15, 3600);
+  }
   myDeskPos = constrain(preferences.getInt("desk_pos", 0), 0, 2);
   hourlyChimeEnabled = preferences.getBool("chime_en", true);
   jukeboxAutoEnabled = preferences.getBool("jb_auto_en", true);
@@ -9369,7 +9545,7 @@ void setup() {
   deskProEnabled = preferences.getBool("desk_pro", true);
   apdsEnabled = preferences.getBool("apds_en", true);
   apdsDarkSleep = preferences.getBool("apds_dark2", true);
-  apdsDarkThreshold = constrain(preferences.getInt("apds_dth", 22), 5, 250);
+  apdsDarkThreshold = constrain(preferences.getInt("apds_dth", 22), 1, 250);
   apdsRot = constrain(preferences.getInt("apds_rot", 1), 0, 3);
   savedWifiSsid = preferences.getString("wifi_ssid", "");
   savedWifiPass = preferences.getString("wifi_pass", "");
@@ -10271,8 +10447,8 @@ void checkSensors(unsigned long now) {
         // Anche se la calibrazione iniziale 5s non è ancora finita, consente subito lo sterzo giroscopio nei giochi!
         if (isAnyInteractiveGameMood(currentMood)) {
           float gRoll = gyInvertX ? -az : az;
-          if (fabs(gRoll) < 0.55f) gameTiltRoll = 0.0f;
-          else gameTiltRoll = constrain(-((gRoll > 0.0f) ? (gRoll - 0.55f) : (gRoll + 0.55f)) / 3.4f, -1.0f, 1.0f);
+          if (fabs(gRoll) < 0.42f) gameTiltRoll = 0.0f;
+          else gameTiltRoll = constrain(-((gRoll > 0.0f) ? (gRoll - 0.42f) : (gRoll + 0.42f)) / 3.2f, -1.0f, 1.0f);
         }
         return; // Non attivare reazioni finché lo zero non è calibrato
       }
@@ -10442,8 +10618,8 @@ void checkSensors(unsigned long now) {
       // Per Space Mac, Breakout e Acchiappa Floppy fornisce lo sterzo fluido tramite inclinazione Roll del GY-521!
       if (isAnyInteractiveGameMood(currentMood) || currentMood == MOOD_EIGHTBALL) {
         float gRoll = gyInvertX ? -(gravZ - baseAz) : (gravZ - baseAz);
-        if (fabs(gRoll) < 0.55f) gameTiltRoll = 0.0f;
-        else gameTiltRoll = constrain(-((gRoll > 0.0f) ? (gRoll - 0.55f) : (gRoll + 0.55f)) / 3.4f, -1.0f, 1.0f);
+        if (fabs(gRoll) < 0.42f) gameTiltRoll = 0.0f;
+        else gameTiltRoll = constrain(-((gRoll > 0.0f) ? (gRoll - 0.42f) : (gRoll + 0.42f)) / 3.2f, -1.0f, 1.0f);
         return;
       }
 
@@ -12628,7 +12804,9 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
         break;
       }
       float dtS = frameDtScale;
-      float steer = (gameTouchSteer != 0) ? ((float)gameTouchSteer * 2.1f) : (gameTiltRoll * 2.55f);
+      float tAbs = fabs(gameTiltRoll);
+      float spcGyroSteer = (gameTiltRoll * 3.1f) + (gameTiltRoll * tAbs * 2.8f);
+      float steer = (gameTouchSteer != 0) ? ((float)gameTouchSteer * 2.2f) : spcGyroSteer;
       spcShipX = constrain(spcShipX + steer * dtS, 10.0f, 118.0f);
       // Auto-fuoco laser rapido ogni 360 ms
       if (spcBulY < 10.0f && (now - spcLastShotMs >= 360UL)) {
@@ -12806,7 +12984,9 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
         break;
       }
       float dtS = frameDtScale;
-      float steer = (gameTouchSteer != 0) ? ((float)gameTouchSteer * 2.7f) : (gameTiltRoll * 3.2f);
+      float tAbs = fabs(gameTiltRoll);
+      float catGyroSteer = (gameTiltRoll * 3.5f) + (gameTiltRoll * tAbs * 3.2f);
+      float steer = (gameTouchSteer != 0) ? ((float)gameTouchSteer * 2.8f) : catGyroSteer;
       catX = constrain(catX + steer * dtS, 14.0f, 114.0f);
 
       float spdBoost = min(0.90f, (float)catScore * 0.015f);
