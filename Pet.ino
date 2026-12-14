@@ -7243,6 +7243,27 @@ void setupBleAncs() {
 
   String btName = getEffectiveBleName();
   BLEDevice::init(btName);
+#if defined(CONFIG_NIMBLE_ENABLED)
+  // Se è impostato un nome BT personalizzato, deriva un indirizzo BLE Static Random deterministico
+  // da (MAC + nome): evita al 100% la cache nome iOS/Android del vecchio "MacPet-XXXX" mantenendo
+  // il bonding ANCS/AMS fisso e stabile a ogni riavvio!
+  if (bleCustomName[0] != '\0') {
+    uint64_t h = 14695981039346656037ULL ^ ((uint64_t)myNodeId << 16);
+    for (const char *p = bleCustomName; *p; p++) {
+      h ^= (uint8_t)(*p);
+      h *= 1099511628211ULL;
+    }
+    uint8_t rndAddr[6];
+    for (int i = 0; i < 6; i++) rndAddr[i] = (uint8_t)((h >> (i * 8)) & 0xFF);
+    rndAddr[5] |= 0xC0;                      // Static Random Device Address (top 2 bit MSB = 11)
+    rndAddr[0] = (rndAddr[0] & 0xFC) | 0x02; // Evita pattern tutti 0 o tutti 1
+    if (BLEDevice::setOwnAddr(rndAddr)) {
+      BLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);
+      Serial.printf("BLE: Indirizzo Static Random per '%s': %02X:%02X:%02X:%02X:%02X:%02X\n",
+                    btName.c_str(), rndAddr[5], rndAddr[4], rndAddr[3], rndAddr[2], rndAddr[1], rndAddr[0]);
+    }
+  }
+#endif
   BLEDevice::setSecurityCallbacks(new MacBleSecurityCallbacks());
 
   BLESecurity::setAuthenticationMode(true, false, true); // Bonding + Secure Connections (Just Works)
@@ -8543,7 +8564,10 @@ void handleWebSave() {
   localServer.send(302, "text/plain", "");
 
   if (bleNameChanged && bleEnabled) {
-    // Riavvio pulito (2s) così lo stack NimBLE/GAP riparte da zero col nuovo nome BLE senza cache residue!
+    // Pulisce eventuali chiavi della vecchia identità e riavvia in 2s così iOS/Android vedono subito il nuovo nome BT!
+#if defined(CONFIG_NIMBLE_ENABLED)
+    if (bleStackActive) ble_store_clear();
+#endif
     delay(280);
     ESP.restart();
   }
