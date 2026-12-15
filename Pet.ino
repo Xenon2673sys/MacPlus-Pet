@@ -66,6 +66,9 @@ unsigned long touch1LastRiseMs = 0;
 unsigned long touch2LastRiseMs = 0;
 unsigned long lastDualSwipeMs = 0;
 int8_t dualSwipeDir = 0;       // +1 = SX->DX, -1 = DX->SX
+uint8_t cuddleLevel = 1;       // 1..3 intensità coccole progressive sul Big!
+unsigned long lastCuddleMs = 0;
+unsigned long touchApdsQuietUntil = 0; // Silenzia APDS frontale per 900 ms dopo tocco/carezza sulla testa!
 
 // --- Sensore Frontale APDS-9960 (Gesture UDLR + Prossimità + Luce Ambiente + RGB, 0x39 su I2C HW) ---
 bool apdsConnected = false;
@@ -346,6 +349,7 @@ uint16_t spaceHighScore = 0;    // Salvato su Preferences ("hi_spc")
 uint16_t breakoutHighScore = 0; // Salvato su Preferences ("hi_brk")
 uint16_t catchHighScore = 0;    // Salvato su Preferences ("hi_cat")
 uint8_t  petStatsDirtyCnt = 0;
+bool     petStatsNeedSave = false;
 bool     levelUpPending = false;
 uint32_t levelUpNewLv = 1;
 bool     bootAboutPending = false;
@@ -640,7 +644,8 @@ enum Mood {
   MOOD_DESK_PRO,
   MOOD_SPACE_MAC,
   MOOD_BREAKOUT,
-  MOOD_CATCH_GAME
+  MOOD_CATCH_GAME,
+  MOOD_CUDDLE
 };
 
 static inline bool isAnyInteractiveGameMood(enum Mood m) {
@@ -719,7 +724,9 @@ enum SoundEffect {
   SND_HOL_EASTER,
   SND_HOL_SUMMER,
   SND_HOL_HALLOWEEN,
-  SND_LEVEL_UP
+  SND_LEVEL_UP,
+  SND_CUDDLE_PURR,
+  SND_CUDDLE_COO
 };
 
 // --- Stato Bluetooth BLE iPhone (Apple ANCS + AMS Musica + Presenza) & Display Notifiche ---
@@ -2242,6 +2249,9 @@ void audioTask(void *pvParameters) {
       // Clip reale 16 kHz PCM "Clubbed to Death" (Rob Dougan): trasparente, punchy, zero eco artificiale!
       volQ15 = min<int32_t>(32767, (volQ15 * 185) / 100);
       lpAlphaQ8 = 232; echoMixQ8 = 0; echoFbQ8 = 0;
+    } else if (curSound == SND_CUDDLE_PURR || curSound == SND_CUDDLE_COO) {
+      // Suoni coccolosi vellutati: passa-basso caldo + riverbero soffice da carillon/fusa!
+      lpAlphaQ8 = 128; echoMixQ8 = 52; echoFbQ8 = 72;
     } else if (curSound == SND_HOURLY_CHIME || curSound == SND_MAC_CHIME || curSound == SND_SYNTH_NOTE || curSound == SND_BTTF || curSound == SND_STRANGER || curSound == SND_LEVEL_UP || (curSound >= SND_XMAS_JINGLE && curSound <= SND_HOL_HALLOWEEN)) {
       lpAlphaQ8 = 152; echoMixQ8 = 64; echoFbQ8 = 82;
     } else if (curSound == SND_KNOCK || curSound == SND_GLASS_CRACK || curSound == SND_WHIP || curSound == SND_SNEEZE) {
@@ -2556,6 +2566,57 @@ void audioTask(void *pvParameters) {
           phase2 += (330.0f * pitch) * INV_SR;
           phase3 += (440.0f * pitch) * INV_SR;
           sample = (fastSinTurns(phase1) * 0.28f + fastSinTurns(phase2) * 0.24f + fastSinTurns(phase3) * 0.16f + noise * 0.14f) * mod * 0.72f;
+          break;
+        }
+        case SND_CUDDLE_PURR: {
+          // Fusa vellutate ultra-leggere (ZERO divisioni float, zero picchi 155Hz/CPU su Priority 4!)
+          float fadeIn  = (progress < 0.08f) ? (progress * 12.5f) : 1.0f;
+          float fadeOut = (progress > 0.82f) ? ((1.0f - progress) * 5.556f) : 1.0f;
+          float breath  = 0.56f + 0.44f * fastSinTurns(t * 1.35f + 0.85f);
+          float flutter = 0.52f + 0.48f * fastSinTurns(t * 23.0f);
+          phase1 += (210.0f * pitch) * INV_SR;
+          phase2 += (315.0f * pitch) * INV_SR;
+          float purr = (fastSinTurns(phase1) * 0.28f + fastSinTurns(phase2) * 0.18f) * flutter * breath;
+          // Tenero mugolio ascendente liscio (A4 -> C#5 -> E5, moltiplicazioni pure senza divisioni!)
+          float coo = 0.0f;
+          if (progress >= 0.14f && progress <= 0.84f) {
+            float cp = (progress - 0.14f) * 1.4286f; // 0..1
+            float baseF = (cp < 0.45f) ? (440.0f + cp * 253.3f) : (554.0f + (cp - 0.45f) * 190.9f);
+            phase3 += (baseF * pitch) * INV_SR;
+            float cEnv = fastSinTurns(cp * 0.5f);
+            coo = fastSinTurns(phase3) * 0.34f * cEnv;
+          }
+          sample = (purr + coo) * fadeIn * fadeOut * 0.88f;
+          break;
+        }
+        case SND_CUDDLE_COO: {
+          // Doppio versetto tenerissimo "mhh~ aww~" + 3 campanellini carillon d'amore (E6-G#6-B6) su letto di fusa!
+          float fadeIn  = (progress < 0.04f) ? (progress * 25.0f) : 1.0f;
+          float fadeOut = (progress > 0.86f) ? ((1.0f - progress) * 7.143f) : 1.0f;
+          float flutter = 0.48f + 0.52f * (0.5f + 0.5f * fastSinTurns(t * 22.0f));
+          phase1 += (162.0f * pitch) * INV_SR;
+          float purrBed = (fastSinTurns(phase1) * 0.20f + fastSinTurns(phase1 * 1.5f) * 0.12f) * flutter * fadeIn;
+          float voice = 0.0f;
+          if (progress < 0.24f) {
+            float p = progress / 0.24f;
+            float f = (390.0f + p * 155.0f + fastSinTurns(t * 6.0f) * 8.0f) * pitch;
+            phase2 += f * INV_SR;
+            voice = (fastSinTurns(phase2) * 0.38f + fastSinTurns(phase2 * 2.0f) * 0.09f) * (0.5f - 0.5f * fastSinTurns(p + 0.25f));
+          } else if (progress >= 0.27f && progress < 0.58f) {
+            float p = (progress - 0.27f) / 0.31f;
+            float f = (587.0f + fastSinTurns(p * 0.5f) * 165.0f + fastSinTurns(t * 6.2f) * 11.0f) * pitch;
+            phase2 += f * INV_SR;
+            voice = (fastSinTurns(phase2) * 0.42f + fastSinTurns(phase2 * 2.0f) * 0.10f) * (0.5f - 0.5f * fastSinTurns(p + 0.25f));
+          } else if (progress >= 0.58f && progress < 0.96f) {
+            static const float loveBell[3] = {1318.51f, 1661.22f, 1975.53f}; // E6, G#6, B6
+            float pos = (progress - 0.58f) / 0.38f * 3.0f;
+            int bi = min(2, (int)pos);
+            float inB = pos - (float)bi;
+            phase3 += (loveBell[bi] * pitch) * INV_SR;
+            float bEnv = (1.0f - inB * 0.72f) * min(1.0f, inB * 10.0f);
+            voice = (fastSinTurns(phase3) * 0.30f + fastSinTurns(phase3 * 2.0f) * 0.07f) * bEnv;
+          }
+          sample = (purrBed + voice) * fadeOut;
           break;
         }
         case SND_DIZZY: {
@@ -3920,14 +3981,14 @@ void flushOledDisplay() {
     display.display();
     return;
   }
-  // Driver nativo SH1106 1.3" ULTRA-VELOCE (60+ FPS senza refresh verticale visibile!):
-  // 1) Bus I2C a 600 kHz durante il burst OLED (poi ripristina 400 kHz per APDS-9960)
+  // Driver nativo SH1106 1.3" ULTRA-VELOCE e anti-tearing (60+ FPS!):
+  // 1) Bus I2C a 500 kHz durante il burst OLED (immune EMI speaker, poi ripristina 400 kHz per APDS-9960)
   // 2) Dirty-page diffing (salta le pagine invariate)
-  // 3) 1 sola transazione da 128 byte per pagina (grazie a Wire.setBufferSize(256) in setup!)
+  // 3) Verifica ACK I2C: se un burst subisce disturbo, ritenta al frame successivo senza spezzare l'immagine!
   const uint8_t *buf = display.getBuffer();
   if (!buf) return;
   bool anySent = false;
-  Wire.setClock(600000UL);
+  Wire.setClock(500000UL);
   for (uint8_t page = 0; page < 8; page++) {
     const uint8_t *rowPtr = buf + ((uint16_t)page * 128U);
     uint8_t *prevPtr = lastOledBuf + ((uint16_t)page * 128U);
@@ -3943,14 +4004,16 @@ void flushOledDisplay() {
     Wire.write((uint8_t)(0xB0 | page)); // Pagina 0..7
     Wire.write(0x02);                   // Colonna bassa = 2 (offset hardware SH1106)
     Wire.write(0x10);                   // Colonna alta = 0
-    Wire.endTransmission();
+    uint8_t rcCmd = Wire.endTransmission();
 
     Wire.beginTransmission(0x3C);
     Wire.write(0x40);                   // Intera pagina (1 + 128 = 129 byte in 1 solo burst!)
     Wire.write(rowPtr, 128);
-    Wire.endTransmission();
+    uint8_t rcDat = Wire.endTransmission();
 
-    memcpy(prevPtr, rowPtr, 128);
+    if (rcCmd == 0 && rcDat == 0) {
+      memcpy(prevPtr, rowPtr, 128);
+    }
   }
   Wire.setClock(400000UL);
   oledForceFullFlush = false;
@@ -4531,6 +4594,7 @@ void updateApds9960(unsigned long now) {
   static bool wasApdsInhibited = false;
   static unsigned long lastInhibitFlushMs = 0;
   bool apdsInhibit = isPickedUp || pickupChillMode || isFallenSide || isTiltedNow || (handHoldSamples >= 1) ||
+                     (holdStage > 0) || ((long)(now - touchApdsQuietUntil) < 0) ||
                      ((long)(now - pickupCooldownUntil) < 0) || ((long)(now - apdsMotionLockUntil) < 0) || (gyroEnv > 18.0f) ||
                      currentMood == MOOD_EIGHTBALL || currentMood == MOOD_SLAM ||
                      (isAnyInteractiveGameMood(currentMood) && currentMood != MOOD_SIMON);
@@ -7652,6 +7716,7 @@ const char* getMoodLabel(enum Mood m) {
     case MOOD_SPACE_MAC: return "Space Mac!";
     case MOOD_BREAKOUT: return "Breakout Mac!";
     case MOOD_CATCH_GAME: return "Acchiappa Floppy!";
+    case MOOD_CUDDLE: return "Coccoloso!";
     default: return "Animazione";
   }
 }
@@ -9177,6 +9242,7 @@ const char* getPetRankTitle(uint32_t lv) {
 
 void savePetStatsNow() {
   petStatsDirtyCnt = 0;
+  petStatsNeedSave = false;
   preferences.begin("mac-pet", false);
   preferences.putUInt("pet_xp", petXp);
   preferences.putUInt("pet_pets", petTotalPets);
@@ -9210,7 +9276,7 @@ void losePetXp(uint16_t pts) {
   petXp = (petXp > pts) ? (petXp - pts) : 0;
   petStatsDirtyCnt++;
   if (petStatsDirtyCnt >= 4) {
-    savePetStatsNow();
+    petStatsNeedSave = true; // Salvataggio Flash differito a quiete (zero freeze su OLED/audio!)
   }
 }
 
@@ -9224,9 +9290,9 @@ void addPetXp(uint16_t pts, bool isPetAction) {
   if (newLv > oldLv) {
     levelUpPending = true;
     levelUpNewLv = newLv;
-    savePetStatsNow();
+    petStatsNeedSave = true; // Differito a quiete: zero freeze Flash durante animazioni/audio!
   } else if (petStatsDirtyCnt >= 6) {
-    savePetStatsNow();
+    petStatsNeedSave = true;
   }
 }
 
@@ -9916,10 +9982,51 @@ void checkSensors(unsigned long now) {
       (long)(now - touchCooldownUntil) >= 0) {
     bool rise1 = (touch1Now && !prevTouch1Raw);
     bool rise2 = (touch2Now && !lastTouch2State);
-    unsigned long swipeCooldownMs = (currentMood == MOOD_CLOCK || currentMood == MOOD_WEATHER || currentMood == MOOD_DESK_PRO) ? 380UL : 650UL;
+    if (touch1Now || touch2Now) {
+      touchApdsQuietUntil = now + 250UL; // Silenzia APDS solo durante il tocco + 250 ms di rilascio (ripristino immediato!)
+    }
+    unsigned long swipeCooldownMs = (currentMood == MOOD_CLOCK || currentMood == MOOD_WEATHER || currentMood == MOOD_DESK_PRO) ? 380UL : 680UL;
+    unsigned long swipeWinMs = (currentMood == MOOD_CLOCK || currentMood == MOOD_WEATHER || currentMood == MOOD_DESK_PRO) ? 460UL : 780UL;
+    auto startBigCuddle = [&](int8_t dir, bool twoHands) {
+      clockLauncherIdx = -1;
+      dualSwipeDir = dir;
+      if (twoHands) {
+        cuddleLevel = 3;
+        petIsSick = false;
+        petHappiness = min(100, petHappiness + 16);
+        addPetXp(6, false);
+      } else {
+        if (lastCuddleMs > 0 && (now - lastCuddleMs) < 4800UL) {
+          cuddleLevel = min<uint8_t>(3, cuddleLevel + 1);
+        } else {
+          cuddleLevel = 1;
+        }
+        if (cuddleLevel >= 3) petIsSick = false;
+        petHappiness = min(100, petHappiness + 11);
+        addPetXp(3, false);
+      }
+      lastCuddleMs = now;
+      petTotalPets++;
+      if (currentMood == MOOD_CUDDLE) {
+        stateStartTime = now;
+        stateDuration = (cuddleLevel >= 3) ? 4400UL : 3600UL;
+      } else {
+        forceMoodInstant(MOOD_CUDDLE);
+        stateDuration = (cuddleLevel >= 3) ? 4400UL : 3600UL;
+      }
+      targetX = (dir > 0) ? 7.0f : ((dir < 0) ? -7.0f : 0.0f);
+      if (twoHands) {
+        triggerSound(SND_CUDDLE_PURR, 1700);
+      } else if (dir > 0) {
+        triggerSound(SND_CUDDLE_COO, 1300);
+      } else {
+        triggerSound(SND_CUDDLE_PURR, 1500);
+      }
+      if (isSocialPeerReady()) macNetSend(MN_PETTING, peerNodeId, 0, 0);
+    };
     if (rise1) {
       touch1LastRiseMs = now;
-      if (touch2LastRiseMs > 0 && (now - touch2LastRiseMs) < 460UL && (now - lastDualSwipeMs) > swipeCooldownMs) {
+      if (touch2LastRiseMs > 0 && (now - touch2LastRiseMs) < swipeWinMs && (now - lastDualSwipeMs) > swipeCooldownMs) {
         lastDualSwipeMs = now;
         pendingTapCount = 0;
         pendingTapSide = 0;
@@ -9928,11 +10035,7 @@ void checkSensors(unsigned long now) {
         lastInteractionTime = now;
         if ((now - touch2LastRiseMs) < 55UL) {
           // Entrambi toccati insieme -> Super Coccole a 2 mani!
-          clockLauncherIdx = -1;
-          petIsSick = false;
-          petHappiness = min(100, petHappiness + 15);
-          forceMood(MOOD_OVERJOYED);
-          triggerSound(SND_VOICE_EXCITED, 620);
+          startBigCuddle(0, true);
         } else if (currentMood == MOOD_CLOCK) {
           // Swipe DX -> SX su Orologio: scorre indietro il carosello 6 giochi!
           if (clockLauncherIdx < 0) clockLauncherIdx = 5;
@@ -9952,12 +10055,8 @@ void checkSensors(unsigned long now) {
           stateDuration = 12000;
           triggerSound(SND_PING, 95);
         } else {
-          // Carezza da DESTRA verso SINISTRA (DX -> SX)!
-          dualSwipeDir = -1;
-          petHappiness = min(100, petHappiness + 10);
-          targetX = -11.0f;
-          forceMood(MOOD_PURR);
-          triggerSound(SND_PURR, 750);
+          // Carezza coccolosa da DESTRA verso SINISTRA (DX -> SX)!
+          startBigCuddle(-1, false);
         }
         touch1LastRiseMs = 0;
         touch2LastRiseMs = 0;
@@ -9965,7 +10064,7 @@ void checkSensors(unsigned long now) {
     }
     if (rise2) {
       touch2LastRiseMs = now;
-      if (touch1LastRiseMs > 0 && (now - touch1LastRiseMs) < 460UL && (now - lastDualSwipeMs) > swipeCooldownMs) {
+      if (touch1LastRiseMs > 0 && (now - touch1LastRiseMs) < swipeWinMs && (now - lastDualSwipeMs) > swipeCooldownMs) {
         lastDualSwipeMs = now;
         pendingTapCount = 0;
         pendingTapSide = 0;
@@ -9974,11 +10073,7 @@ void checkSensors(unsigned long now) {
         lastInteractionTime = now;
         if ((now - touch1LastRiseMs) < 55UL) {
           // Entrambi toccati insieme -> Super Coccole a 2 mani!
-          clockLauncherIdx = -1;
-          petIsSick = false;
-          petHappiness = min(100, petHappiness + 15);
-          forceMood(MOOD_OVERJOYED);
-          triggerSound(SND_VOICE_EXCITED, 620);
+          startBigCuddle(0, true);
         } else if (currentMood == MOOD_CLOCK) {
           // Swipe SX -> DX su Orologio: scorre avanti il carosello 6 giochi!
           if (clockLauncherIdx < 0) clockLauncherIdx = 0;
@@ -9998,12 +10093,8 @@ void checkSensors(unsigned long now) {
           stateDuration = 12000;
           triggerSound(SND_PING, 95);
         } else {
-          // Carezza da SINISTRA verso DESTRA (SX -> DX)!
-          dualSwipeDir = 1;
-          petHappiness = min(100, petHappiness + 10);
-          targetX = 11.0f;
-          forceMood(MOOD_LOVE);
-          triggerSound(SND_VOICE_AFFECTION, 700);
+          // Carezza coccolosa da SINISTRA verso DESTRA (SX -> DX)!
+          startBigCuddle(1, false);
         }
         touch1LastRiseMs = 0;
         touch2LastRiseMs = 0;
@@ -10102,7 +10193,7 @@ void checkSensors(unsigned long now) {
       wokeFromTouch = false;
       touchWaitRelease = true;
     }
-    else if (holdStage == 0 && holdDuration > 550 && !liftingOrTilting) {
+    else if (!swipeConsumedTouch && holdStage == 0 && holdDuration > 550 && !liftingOrTilting) {
       if (alarmRinging || currentMood == MOOD_ALARM) {
         // Pressione lunga sulla sveglia -> SPEGNE LA SVEGLIA!
         notifyHoldHandled = true;
@@ -10157,7 +10248,22 @@ void checkSensors(unsigned long now) {
         isBlinking = false;
         lidClose = 0.0f;
         // Una carezza lunga cura il raffreddore virtuale (stile EMO)!
-        if (petIsSick) {
+        if (dualTouchEnabled) {
+          // Sul Big (Doppio Touch): mano appoggiata sulla testa = coccola progressiva MOOD_CUDDLE!
+          if (petIsSick) {
+            petIsSick = false;
+            petHappiness = min(100, petHappiness + 15);
+          }
+          cuddleLevel = 1;
+          lastCuddleMs = now;
+          dualSwipeDir = (activeTouchSide == 2) ? 1 : ((activeTouchSide == 1) ? -1 : 0);
+          currentMood = MOOD_CUDDLE;
+          nextMood = MOOD_CUDDLE;
+          applyMoodTargets(MOOD_CUDDLE);
+          if (activeTouchSide == 2) triggerSound(SND_CUDDLE_COO, 1300);
+          else                      triggerSound(SND_CUDDLE_PURR, 1450);
+          if (isSocialPeerReady()) macNetSend(MN_PETTING, peerNodeId, 0, 0);
+        } else if (petIsSick) {
           petIsSick = false;
           petHappiness = min(100, petHappiness + 15);
           currentMood = MOOD_OVERJOYED;
@@ -10176,29 +10282,51 @@ void checkSensors(unsigned long now) {
     }
     else if (holdStage == 1 && holdDuration > 1600 && !liftingOrTilting) {
       holdStage = 2;
-      Mood stage2Pool[] = {MOOD_LOVE, MOOD_STARSTRUCK, MOOD_OVERJOYED};
-      currentMood = stage2Pool[random(3)];
-      nextMood = currentMood;
-      isTransitioning = false;
-      isBlinking = false;
-      lidClose = 0.0f;
-      applyMoodTargets(currentMood);
+      if (dualTouchEnabled) {
+        cuddleLevel = 2;
+        lastCuddleMs = now;
+        currentMood = MOOD_CUDDLE;
+        nextMood = MOOD_CUDDLE;
+        stateStartTime = now;
+        stateDuration = 4000;
+        triggerSound(SND_CUDDLE_COO, 1300);
+      } else {
+        Mood stage2Pool[] = {MOOD_LOVE, MOOD_STARSTRUCK, MOOD_OVERJOYED};
+        currentMood = stage2Pool[random(3)];
+        nextMood = currentMood;
+        isTransitioning = false;
+        isBlinking = false;
+        lidClose = 0.0f;
+        applyMoodTargets(currentMood);
+      }
     }
     else if (holdStage == 2 && holdDuration > 2800 && !liftingOrTilting) {
       holdStage = 3;
-      Mood stage3Pool[] = {MOOD_ELEVEN, MOOD_STARWARS, MOOD_LASER_EYES, MOOD_COOL};
-      currentMood = stage3Pool[random(4)];
-      nextMood = currentMood;
-      isTransitioning = false;
-      isBlinking = false;
-      lidClose = 0.0f;
-      applyMoodTargets(currentMood);
+      if (dualTouchEnabled) {
+        cuddleLevel = 3;
+        lastCuddleMs = now;
+        petIsSick = false;
+        petHappiness = min(100, petHappiness + 10);
+        currentMood = MOOD_CUDDLE;
+        nextMood = MOOD_CUDDLE;
+        stateStartTime = now;
+        stateDuration = 4600;
+        triggerSound(SND_CUDDLE_PURR, 1650);
+      } else {
+        Mood stage3Pool[] = {MOOD_ELEVEN, MOOD_STARWARS, MOOD_LASER_EYES, MOOD_COOL};
+        currentMood = stage3Pool[random(4)];
+        nextMood = currentMood;
+        isTransitioning = false;
+        isBlinking = false;
+        lidClose = 0.0f;
+        applyMoodTargets(currentMood);
+      }
     }
 
     if (holdStage >= 1) {
       stateStartTime = now;
       if (holdStage == 1 && activeSound == SND_NONE) {
-        triggerSound(SND_PURR, 600);
+        triggerSound(dualTouchEnabled ? SND_CUDDLE_PURR : SND_PURR, dualTouchEnabled ? 1300 : 600);
       }
     }
   }
@@ -10330,6 +10458,7 @@ void checkSensors(unsigned long now) {
   // 4. Risoluzione tap singolo dopo la finestra di 340 ms (440 ms in Theremin così il doppio tap su entrambi i tasti è comodissimo!)
   unsigned long tapWindowMs = (currentMood == MOOD_THEREMIN || thereminActive) ? 440UL : 340UL;
   if (pendingTapCount == 1 && (now - lastTapReleaseTime >= tapWindowMs)) {
+    uint8_t tapSide = pendingTapSide;
     pendingTapCount = 0;
     pendingTapSide = 0;
 
@@ -10399,6 +10528,16 @@ void checkSensors(unsigned long now) {
         Mood annoyedPool[] = {MOOD_EYEROLL, MOOD_SUSPICIOUS, MOOD_ANGRY, MOOD_GLITCH, MOOD_BOMB};
         forceMood(annoyedPool[random(5)]);
         if (petStreak >= 7) petStreak = 0;
+      } else if (dualTouchEnabled && tapSide == 1) {
+        // Big — 1 tap SOLO A SINISTRA: guarda a SX, giocoso/allegro con voce squillante distinta!
+        forceMoodInstant((petStreak % 2 == 0) ? MOOD_WINK : MOOD_HAPPY);
+        targetX = -9.0f;
+        triggerSound((petStreak % 2 == 0) ? SND_GIGGLE : SND_VOICE_GREET, 560);
+      } else if (dualTouchEnabled && tapSide == 2) {
+        // Big — 1 tap SOLO A DESTRA: guarda a DX, curioso/birichino con fischietto/versetto distinto!
+        forceMoodInstant((petStreak % 2 == 0) ? MOOD_STARSTRUCK : MOOD_SHY);
+        targetX = 9.0f;
+        triggerSound((petStreak % 2 == 0) ? SND_VOICE_WHISTLE : SND_CHATTER_CURIOUS, 580);
       } else if (petStreak >= 3) {
         Mood excitedPool[] = {MOOD_STARSTRUCK, MOOD_LOVE, MOOD_OVERJOYED, MOOD_SHY};
         forceMood(excitedPool[random(4)]);
@@ -11338,6 +11477,12 @@ void loop() {
     }
   }
 
+  // Salvataggio Flash NVS differito statistiche Tamagotchi SOLO quando silenzioso e fermo (zero scatti OLED/I2S!)
+  if (petStatsNeedSave && activeSound == SND_NONE && !jukeboxPlaying && !wavPlaying && !thereminActive &&
+      (currentMood == MOOD_IDLE || currentMood == MOOD_LOOK) && (now - lastInteractionTime > 4000UL)) {
+    savePetStatsNow();
+  }
+
   now = millis(); // Rileggi millis() DOPO checkSensors() e handleClient() per evitare underflow su elapsed!
   if (now - lastFrameTime < 16) return;
   unsigned long frameDtMs = now - lastFrameTime;
@@ -11719,6 +11864,7 @@ void applyMoodTargets(enum Mood m) {
       break;
     }
     case MOOD_PURR:       targetEyeW = 40; targetEyeH = 36; stateDuration = 2500; triggerSound(SND_PURR, 650); break;
+    case MOOD_CUDDLE:     targetEyeW = 40; targetEyeH = 34; stateDuration = 3600; break;
     case MOOD_OVERJOYED:  stateDuration = 3000; triggerSound((random(2) == 0) ? SND_VOICE_EXCITED : SND_GIGGLE, 740); break;
     case MOOD_LASER_EYES: targetEyeW = 34; targetEyeH = 30; stateDuration = 3800; triggerSound(SND_LASER_SABER, 1200); break;
     case MOOD_WINK:       stateDuration = 1850; triggerSound((random(2) == 0) ? SND_VOICE_WHISTLE : SND_VOICE_GREET, 560); break;
@@ -12274,6 +12420,13 @@ void updateMoodDynamics(unsigned long now, unsigned long elapsed) {
       targetX = sin(now / 260.0f) * 4.0f;
       targetY = -2.0f + cos(now / 180.0f) * 2.0f;
       break;
+    case MOOD_CUDDLE: {
+      // Si strofina morbidamente nella direzione della carezza (dondolio fluido senza strappi!)
+      float biasX = (float)dualSwipeDir * 4.0f;
+      targetX = biasX + sin(now / 520.0f) * (2.2f + cuddleLevel * 0.5f);
+      targetY = 0.0f;
+      break;
+    }
     case MOOD_OVERJOYED:
       targetY = sin(now / 140.0f) * 3.0f;
       break;
@@ -13445,6 +13598,82 @@ void renderFace(unsigned long now, unsigned long elapsed) {
       drawMusicNote(14, 24 - floatY);
       drawMusicNote(110, 28 - ((floatY + 7) % 14));
       drawHeart(64, 14 - (floatY / 2), 4);
+      break;
+    }
+
+    case MOOD_CUDDLE: {
+      // Animazione super coccolosa fluida anti-tearing su SH1106 1.3" (occhietti sopra y=31, bocca/guance sotto y=35!)
+      int leanX = constrain((int)round(lookX), -7, 7);
+      int bobY  = (int)round(sinf(now / 460.0f) * 1.2f);
+      int exL = 40 + leanX;
+      int exR = 88 + leanX;
+      int ey  = 30 + bobY;
+
+      // 1. Occhietti chiusi beati e morbidi ("⌒ ⌒" interamente nelle pagine 1..3, MAI spezzati!)
+      int rOut = (cuddleLevel >= 3) ? 16 : 15;
+      display.fillCircle(exL, ey, rOut, SSD1306_WHITE);
+      display.fillCircle(exR, ey, rOut, SSD1306_WHITE);
+      display.fillCircle(exL, ey + 6, rOut - 1, SSD1306_BLACK);
+      display.fillCircle(exR, ey + 6, rOut - 1, SSD1306_BLACK);
+      display.drawPixel(exL - rOut, ey + 1, SSD1306_WHITE);
+      display.drawPixel(exR + rOut, ey + 1, SSD1306_WHITE);
+
+      // 2. Guanciotte arrossite ("///") stabili e morbide (y = 38..43)
+      int by = 38 + bobY;
+      for (int k = 0; k < 3; k++) {
+        int bxL = exL - 15 + k * 4;
+        int bxR = exR + 7 + k * 4;
+        display.drawLine(bxL, by + 4, bxL + 2, by, SSD1306_WHITE);
+        display.drawLine(bxR, by + 4, bxR + 2, by, SSD1306_WHITE);
+      }
+
+      // 3. Boccuccia tenera a gattino ("w" che fa le fusa in sync con l'audio, y = 41..47)
+      int mx = 64 + leanX;
+      int my = 42 + bobY;
+      bool mouthPurr = (audioVizLevel > 20);
+      display.drawCircle(mx - 4, my, 4, SSD1306_WHITE);
+      display.drawCircle(mx + 4, my, 4, SSD1306_WHITE);
+      display.fillRect(mx - 9, my - 5, 19, 6, SSD1306_BLACK);
+      if (mouthPurr && cuddleLevel >= 2) {
+        display.fillCircle(mx, my + 4, 2, SSD1306_WHITE);
+      }
+
+      // 4. Ondine morbide di fusa ("~") ai lati del visino
+      int purrWave = (now / 220) % 2;
+      for (int s = -1; s <= 1; s += 2) {
+        int wx = (s < 0) ? (9 - purrWave) : (117 + purrWave);
+        int wy = 27 + bobY;
+        display.drawLine(wx, wy, wx + 2 * s, wy - 3, SSD1306_WHITE);
+        display.drawLine(wx + 2 * s, wy - 3, wx, wy - 6, SSD1306_WHITE);
+        if (cuddleLevel >= 2) {
+          display.drawLine(wx + 3 * s, wy + 5, wx + 5 * s, wy + 2, SSD1306_WHITE);
+          display.drawLine(wx + 5 * s, wy + 2, wx + 3 * s, wy - 1, SSD1306_WHITE);
+        }
+      }
+
+      // 5. Cuoricini fluttuanti fluidi e scintilline (1..3 livelli progressivi)
+      int rise1 = (now / 65) % 32;
+      int rise2 = ((now / 65) + 16) % 32;
+      int heartPulse = ((now / 300) % 2 == 0) ? 4 : 5;
+      drawHeart(64 + leanX / 2, 15, heartPulse);
+      drawHeart(16, 52 - rise1, 3 + (cuddleLevel >= 3 ? 1 : 0));
+      drawHeart(112, 54 - rise2, 3 + (cuddleLevel >= 2 ? 1 : 0));
+
+      if (cuddleLevel >= 2) {
+        bool spOn = ((now / 240) % 2 == 0);
+        int sx1 = spOn ? 22 : 106;
+        int sy1 = spOn ? 14 : 16;
+        display.drawFastHLine(sx1 - 2, sy1, 5, SSD1306_WHITE);
+        display.drawFastVLine(sx1, sy1 - 2, 5, SSD1306_WHITE);
+      }
+      if (cuddleLevel >= 3) {
+        int rise3 = ((now / 52) + 8) % 34;
+        drawHeart(32, 55 - rise3, 3);
+        drawHeart(96, 55 - ((rise3 + 17) % 34), 3);
+        int sx2 = 64 - leanX;
+        display.drawFastHLine(sx2 - 3, 56, 7, SSD1306_WHITE);
+        display.drawFastVLine(sx2, 53, 7, SSD1306_WHITE);
+      }
       break;
     }
 
