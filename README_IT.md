@@ -110,17 +110,20 @@ Tutti i file 3D pronti per la stampa del **MacPlus Piccolo (`0,96"`)**, del **Ma
 | :--- | :--- | :--- | :--- |
 | [`Macplus.stl`](MacintoshPlus/Macplus.stl) | **Piccolo `0,96"`** | Scocca frontale principale (OLED 0,96" SSD1306) | `37,5 × 52,9 × 26,6 mm` |
 | [`CoperchioMacplus.stl`](MacintoshPlus/CoperchioMacplus.stl) | **Piccolo `0,96"`** | Coperchio posteriore a incastro | `37,5 × 50,3 × 9,0 mm` |
-| [`Macplusmini.3mf`](MacintoshPlus/Macplusmini.3mf) | **Piccolo `0,96"`** | Progetto slicer completo pronto alla stampa | Progetto 3MF |
+| [`Macplusmini.3mf`](MacintoshPlus/Macplusmini.3mf) | **Piccolo `0,96"`** | Progetto Bambu Studio completo (**Bambu Lab H2S**) | Progetto 3MF |
 | [`MacPlusBig.stl`](MacintoshPlus/MacPlusBig.stl) | **Grande `1,3"` Big** | Scocca frontale maggiorata (OLED 1,3" SH1106 + APDS-9960) | `47,5 × 70,8 × 33,8 mm` |
 | [`CoperchioMacplusBig.stl`](MacintoshPlus/CoperchioMacplusBig.stl) | **Grande `1,3"` Big** | Coperchio posteriore maggiorato | `47,5 × 68,6 × 11,4 mm` |
-| [`MacplusBig.3mf`](MacintoshPlus/MacplusBig.3mf) | **Grande `1,3"` Big** | Progetto slicer completo pronto alla stampa | Progetto 3MF |
+| [`MacplusBig.3mf`](MacintoshPlus/MacplusBig.3mf) | **Grande `1,3"` Big** | Progetto Bambu Studio completo (**Bambu Lab H2S**) | Progetto 3MF |
 | [`Batterie.stl`](MacintoshPlus/Batterie.stl) | **Base Batteria** | Base porta-batteria LiPo & modulo ricarica | `53,7 × 21,2 × 45,2 mm` |
 | [`CopBatterie.stl`](MacintoshPlus/CopBatterie.stl) | **Base Batteria** | Coperchio inferiore vano batteria | `53,7 × 20,0 × 4,4 mm` |
 
-### Consigli rapidi di stampa FDM
-- **Filamento consigliato**: PLA **Beige / Crema / Avorio opaco** (*Warm Beige / Bone White*) per l'autentico look *Apple Platinum 1984*.
-- **Impostazioni**: ugello `0,4 mm`, altezza layer `0,16–0,20 mm`, riempimento `15–20%`, pareti `3`, supporti solo dove necessari nella finestra schermo / fessura floppy.
-- **Note sensore APDS-9960 (Big)**: posizionare il modulo dietro la fessura floppy in modo che il LED IR non venga schermato; i file `.3mf` contengono già l'orientamento consigliato.
+### Consigli di stampa FDM (Setup usato dall'autore)
+- **Stampante & file `.3mf`**: stampato su **Bambu Lab H2S** — i file `.3mf` (`Macplusmini.3mf` e `MacplusBig.3mf`) sono stati generati direttamente per **Bambu Lab H2S** *(se usi un'altra stampante, carica gli `.stl` oppure cambia profilo stampante nello slicer)*.
+- **Filamenti usati (tutti Bambu Lab)**:
+  - **Scocca principale**: **Bambu Lab PLA Bianco** *(in alternativa anche PLA Beige/Crema per il classico effetto Apple 1984)*.
+  - **Interfaccia Supporti (Support Interface)**: **Bambu Lab PETG** — poiché il PETG non si fonde col PLA, usato come interfaccia di supporto permette di staccare i supporti della finestra OLED e della fessura floppy in modo pulitissimo e senza segni!
+- **Impostazioni generali**: ugello `0,4 mm`, altezza layer `0,16–0,20 mm`, riempimento `15–20%`, pareti `3`.
+- **Note sensore APDS-9960 (Big)**: posizionare il modulo dietro la fessura floppy in modo che il LED IR non venga schermato; i file `.3mf` contengono già l'orientamento e i supporti collaudati.
 
 ---
 

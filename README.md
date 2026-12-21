@@ -110,17 +110,20 @@ All ready-to-print `.stl` and `.3mf` files for **MacPlus Small (`0.96"`)**, **Ma
 | :--- | :--- | :--- | :--- |
 | [`Macplus.stl`](MacintoshPlus/Macplus.stl) | **Small `0.96"`** | Main front shell (0.96" SSD1306 OLED) | `37.5 × 52.9 × 26.6 mm` |
 | [`CoperchioMacplus.stl`](MacintoshPlus/CoperchioMacplus.stl) | **Small `0.96"`** | Snap-fit rear cover | `37.5 × 50.3 × 9.0 mm` |
-| [`Macplusmini.3mf`](MacintoshPlus/Macplusmini.3mf) | **Small `0.96"`** | Complete ready-to-slice 3MF project | 3MF Project |
+| [`Macplusmini.3mf`](MacintoshPlus/Macplusmini.3mf) | **Small `0.96"`** | Complete Bambu Studio 3MF project (**Bambu Lab H2S**) | 3MF Project |
 | [`MacPlusBig.stl`](MacintoshPlus/MacPlusBig.stl) | **Big `1.3"`** | Enlarged front shell (1.3" SH1106 + APDS-9960) | `47.5 × 70.8 × 33.8 mm` |
 | [`CoperchioMacplusBig.stl`](MacintoshPlus/CoperchioMacplusBig.stl) | **Big `1.3"`** | Enlarged rear cover | `47.5 × 68.6 × 11.4 mm` |
-| [`MacplusBig.3mf`](MacintoshPlus/MacplusBig.3mf) | **Big `1.3"`** | Complete ready-to-slice 3MF project | 3MF Project |
+| [`MacplusBig.3mf`](MacintoshPlus/MacplusBig.3mf) | **Big `1.3"`** | Complete Bambu Studio 3MF project (**Bambu Lab H2S**) | 3MF Project |
 | [`Batterie.stl`](MacintoshPlus/Batterie.stl) | **Battery Base** | LiPo battery & charging module base | `53.7 × 21.2 × 45.2 mm` |
 | [`CopBatterie.stl`](MacintoshPlus/CopBatterie.stl) | **Battery Base** | Bottom battery compartment lid | `53.7 × 20.0 × 4.4 mm` |
 
-### FDM Printing Tips
-- **Recommended Filament**: Matte **Warm Beige / Cream / Bone White PLA** for the authentic *1984 Apple Platinum* look.
-- **Slicer Settings**: `0.4 mm` nozzle, `0.16–0.20 mm` layer height, `15–20%` infill, `3` walls, minimal supports around screen bezel / floppy slot.
-- **APDS-9960 Placement (Big)**: mount directly behind the floppy slot cutout with a clear view for the IR LED; the `.3mf` files already contain the recommended print orientation.
+### FDM Printing Tips (Author's Setup)
+- **Printer & `.3mf` Projects**: printed on a **Bambu Lab H2S** — both `.3mf` files (`Macplusmini.3mf` and `MacplusBig.3mf`) were generated directly for the **Bambu Lab H2S** (if you use a different printer, import the `.stl` files or switch printer profile in your slicer).
+- **Filaments Used (All Bambu Lab)**:
+  - **Main Shell**: **Bambu Lab PLA White** *(warm beige/cream PLA also looks great for a vintage 1984 look)*.
+  - **Support Interface**: **Bambu Lab PETG** — because PETG does not bond strongly to PLA, using it as the support interface layer gives super clean, effortless support removal around the recessed OLED bezel and floppy slot!
+- **General Settings**: `0.4 mm` nozzle, `0.16–0.20 mm` layer height, `15–20%` infill, `3` walls.
+- **APDS-9960 Placement (Big)**: mount directly behind the floppy slot cutout with an unobstructed view for the IR LED; the `.3mf` files already contain the tested print orientation and support setup.
 
 ---
 
