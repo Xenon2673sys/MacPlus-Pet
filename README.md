@@ -12,6 +12,7 @@
 [![Animations](https://img.shields.io/badge/OLED%2060%20FPS-70%2B%20Animations-22C55E?style=for-the-badge)](#-oled-expressions--animations)
 [![BLE](https://img.shields.io/badge/Bluetooth-iPhone%20ANCS%20%26%20Android-2563EB?style=for-the-badge&logo=bluetooth&logoColor=white)](#-bluetooth-iphone--android)
 [![ESP-NOW](https://img.shields.io/badge/2x%20Multiplayer-ESP--NOW%20MacNet-9333EA?style=for-the-badge)](#-macnet-2x-social-network-esp-now)
+[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-DC2626?style=for-the-badge)](#-license--copyright)
 
 <br>
 
@@ -190,3 +191,15 @@ arduino-cli compile --fqbn esp32:esp32:Geekble_ESP32C3:PartitionScheme=huge_app 
 - [`MacPlus-Pet_User_Manual.docx`](MacPlus-Pet_User_Manual.docx) — Full Illustrated User Manual (Italian)
 - [`MacPlus-Pet_Color_Cards.pdf`](MacPlus-Pet_Color_Cards.pdf) — Printable A4 Color Cards for APDS-9960 calibration
 - [`MEMORY.md`](MEMORY.md) — Technical state log, pinout & NVS parameter reference
+- [`LICENSE`](LICENSE) & [`MacintoshPlus/LICENSE-3D.md`](MacintoshPlus/LICENSE-3D.md) — Copyright & Noncommercial Licenses
+
+---
+
+## ⚖️ License & Copyright
+
+Copyright © 2026 **Xenon2673sys**.
+
+- **Source Code & Firmware** (`Pet.ino`, `jukebox_holidays.h`, `index.html`, scripts, prebuilt binaries): licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
+- **3D Models, Graphics & Documentation** (`MacintoshPlus/*.stl`, `*.3mf`, `assets/`, manual, color cards): licensed under **[Creative Commons CC BY-NC-SA 4.0](MacintoshPlus/LICENSE-3D.md)**.
+
+You are free to download, flash, 3D print, build, and modify **MacPlus-Pet** for **personal, educational, and non-commercial hobbyist use** with attribution to **Xenon2673sys**. **Any commercial use** (selling pre-assembled devices, selling 3D prints, or commercial redistribution) is strictly prohibited without prior written permission.

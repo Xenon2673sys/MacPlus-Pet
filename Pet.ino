@@ -1,3 +1,10 @@
+/*
+ * MacPlus-Pet — ESP32-C3 Desktop Pet Firmware (Small 0.96" & Big 1.3")
+ * Copyright (c) 2026 Xenon2673sys (https://github.com/Xenon2673sys/MacPlus-Pet)
+ * Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
+ * Personal / non-commercial use allowed with attribution; commercial use prohibited.
+ */
+
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiManager.h>

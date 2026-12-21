@@ -1,3 +1,5 @@
+// MacPlus-Pet — Seasonal 4-Voice / 8-Voice Chiptune Jukebox
+// Copyright (c) 2026 Xenon2673sys — PolyForm Noncommercial License 1.0.0 (see LICENSE)
 #pragma once
 #include <Arduino.h>
 
