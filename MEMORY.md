@@ -9,6 +9,9 @@
   - **`index.html`** + **`firmware/manifest.json`** + **`firmware/*.bin`** (`Pet.ino.bootloader.bin` `0x0`, `Pet.ino.partitions.bin` `0x8000`, `boot_app0.bin` `0xE000`, `Pet.ino.bin` `0x10000`, ~2,20 MB): Web Flasher stile Classic Mac OS basato su *ESP Web Tools* per flashare via browser Chrome/Edge su qualsiasi PC (Windows/macOS/Linux) da `https://xenon2673sys.github.io/MacPlus-Pet/` senza Arduino IDE né librerie (mantiene WiFi/NVS se *Erase* resta deselezionato).
   - **`flash_macplus.bat`**: programmatore Windows 1-Click portatile (auto-rileva/scarica `esptool.exe`, rileva porte COM, scelta Aggiorna vs Erase pulito).
   - **`firmware/update_bins.ps1`**: script rapido per aggiornare i `.bin` in `firmware/` dall'ultima compilazione prima di un nuovo push.
+- **Progetto Stampa 3D (`MacintoshPlus/`) & Asset Showcase GitHub (`assets/`)**:
+  - **`MacintoshPlus/`** (8 file, ~12 MB): `Macplus.stl` (`37,5×52,9×26,6 mm`), `CoperchioMacplus.stl`, `Macplusmini.3mf` (Piccolo `0,96"`), `MacPlusBig.stl` (`47,5×70,8×33,8 mm`), `CoperchioMacplusBig.stl`, `MacplusBig.3mf` (Grande `1,3"` Big), `Batterie.stl` (`53,7×21,2×45,2 mm`), `CopBatterie.stl` (Base batterie LiPo).
+  - **`assets/`** (4 immagini per `README.md`): `hero_macplus_duo.jpg` (banner fotografico duo Piccolo + Big), `oled_expressions_gallery.png` (griglia 3×3 espressioni OLED 128×64), `oled_games_widgets_gallery.png` (griglia 3×2 mini-giochi, multiplayer 2x e Scrivania Pro), `case_3d_preview.png` (render 3D Z-buffer reale in scala dei file `Macplus.stl` e `MacPlusBig.stl` con schermi OLED illuminati).
 
 ## Regole Operative Obbligatorie
 - **Programmazione Arduino diretta (`COM10`)**: l'utente ha autorizzato esplicitamente di compilare e caricare `Pet.ino` su ESP32-C3 (`COM10`) **direttamente senza chiedere conferma ogni volta** quando si implementa o corregge una richiesta sul firmware. Chiedere conferma solo prima di azioni distruttive, eliminazioni o operazioni fuori dalla normale richiesta.
