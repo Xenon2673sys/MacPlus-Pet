@@ -13,7 +13,7 @@
 
 <br>
 
-<img src="assets/hero_macplus_duo.jpg" alt="MacPlus-Pet Piccolo 0,96 e Grande 1,3 Big stampati in 3D" width="100%">
+<img src="assets/hero_macplus_duo_v2.jpg" alt="MacPlus-Pet Piccolo 0,96 e Grande 1,3 Big stampati in 3D" width="100%">
 
 <br>
 
@@ -33,6 +33,25 @@ Un **unico firmware universale** funziona su entrambi i modelli — **Piccolo (`
 - **6 Mini-Giochi interattivi** (Touch + Giroscopio) & **15 giochi/interazioni 2x senza WiFi** tra due MacPlus tramite **ESP-NOW (`MacNet`)**
 - **Bluetooth iPhone nativo** (notifiche SMS/WhatsApp ANCS, chiamate con rispondi/rifiuta, Now Playing Spotify/Apple Music AMS — *zero app*) e **Android plug-and-play** (*Chronos* / ANS / Nordic UART)
 - **Scrivania Pro** con meteo & **previsioni pioggia 6 ore** (*Open-Meteo* gratuito, zero API Key!), **Orologio Mac OS**, **Pomodoro**, **Sveglia**, **Tamagotchi XP/Livelli** e **Web Dashboard Classic Mac OS**
+
+---
+
+## 🆚 MacPlus Piccolo (`0,96"`) vs MacPlus Grande Big (`1,3"`)
+
+Entrambi montano lo **stesso identico firmware universale** su ESP32-C3 Super Mini, ma differiscono per **display, numero di sensori touch e presenza del sensore ottico RGB/Gesture (`APDS-9960`)**, con conseguenti differenze nelle interazioni software:
+
+| Caratteristica | MacPlus Piccolo (`0,96"`) | MacPlus Grande Big (`1,3"`) |
+| :--- | :--- | :--- |
+| **Display OLED (`128×64`, 60+ FPS)** | `0,96"` **SSD1306** *(default di fabbrica)* | `1,3"` **SH1106** *(selezionabile da Web Dashboard)* |
+| **Dimensioni scocca 3D** | `37,5 × 52,9 × 26,6 mm` (`Macplus.stl`) | `47,5 × 70,8 × 33,8 mm` (`MacPlusBig.stl`) |
+| **Sensori Touch Capacitivi (TTP223)** | **1 solo sensore** (`GPIO 3`) | **2 sensori** (`GPIO 3` Sinistra + `GPIO 1` Destra) |
+| **Sensore Ottico / Gesture / RGB** | **Non presente** *(zero overhead, disattivo in automatico)* | **APDS-9960 presente** *(auto-rilevato su `GPIO 8/9` dietro la fessura floppy)* |
+| **Interazioni Touch & Coccole** | • **1 tap**: saluto, play/pausa musica, rifiuta chiamata, lancia bomba<br>• **2 tap**: cicla *Meteo → Orologio → Pomodoro*<br>• **Pressione lunga**: fusa 3 stadi (`PURR`), cura raffreddore, rispondi chiamata | • **1 tap differenziato SX vs DX**: sguardo, espressione e suono dedicati per lato<br>• **Carezze `SX→DX`, `DX→SX` e 2 mani**: animazione esclusiva **Coccole Big (`MOOD_CUDDLE` 3 livelli)** + fusa vellutate<br>• **2 tap SX**: Orologio / Pomodoro · **2 tap DX**: Meteo Pro (4 pagine scorribili via swipe)<br>• **Swipe `SX↔DX` su Orologio**: apre e scorre il carosello giochi direttamente dal Mac |
+| **Controlli nei Mini-Giochi** | **Giroscopio GY-521 + 1 tap** *(salto in Arcade, sterzo a inclinazione in Space Mac / Breakout / Acchiappa; pressione lunga per uscire; lancio giochi da Web Dashboard)* | **Doppio Touch (`SX=A` / `DX=B`) + Giroscopio GY-521** *(in Arcade `SX=Salta` e `DX=Super-Dash`, sterzo sia touch che tilt; `SX+DX` per uscire; lancio diretto dal carosello su Orologio)* |
+| **Colori RGB, Gesture & Simon 5 Colori** | **Non disponibili** *(manca il sensore RGB APDS-9960)* | **Completi**: riconoscimento **5 colori RGB** (*Rosso, Verde, Blu, Giallo, Viola*) con apprendimento su OLED, gioco **Simon 5 Colori**, telecomando gesture a mezz'aria **DX/SX** (musica, chiamate, sveglia, giochi, meteo) e **occhiali da sole su flash/torcia** |
+| **Theremin** | **Theremin 6-DOF** tramite inclinazione fisica (`GY-521`) | **Air-Theremin senza contatto** avvicinando la mano (`1–16 cm` davanti al floppy) |
+| **Sonno Notturno & Buio** | Fascia oraria notturna automatica via WiFi/NTP *(se accoppiato via **MacNet ESP-NOW** a un Big vicino, si addormenta e si sveglia al buio in sincronia con lui!)* | **Buio → Sonno automatico** via sensore luce APDS-9960 con soglia regolabile (`1..250`) da Dashboard + fascia oraria notturna |
+| **Funzioni 100% Identiche su Entrambi** | ✅ **Fisica 6-DOF GY-521** (inclinazione, schianto, caduta di lato, sollevamento, **Magic 8-Ball**) · ✅ **Audio I2S MAX98357A** (Jukebox stagionale 33 brani, *Clubbed to Death*, clip WAV 5 filtri, Sveglia, Carillon) · ✅ **Bluetooth iPhone ANCS/AMS & Android Chronos** · ✅ **WiFi / Scrivania Pro / Open-Meteo 6h / Web Dashboard / Tamagotchi XP / 9 Festività** · ✅ **Tutti i 15 giochi & Orchestra Stereo 8 voci `MacNet` 2x** | ✅ **Tutte le stesse funzioni** del Piccolo + l'intera suite Doppio Touch & APDS-9960 |
 
 ---
 
