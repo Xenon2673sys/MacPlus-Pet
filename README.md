@@ -2,193 +2,191 @@
 
 # MacPlus-Pet
 
-**Il desktop pet interattivo in stile Macintosh Plus 1984, stampabile in 3D e programmabile in 1 click dal browser!**
+🇬🇧 **English** &nbsp;|&nbsp; [🇮🇹 **Italiano**](README_IT.md)
+
+**An interactive 1984 Macintosh Plus desktop pet — 3D-printable, powered by ESP32-C3, and flashable in 1 click from your browser!**
 
 [![ESP32-C3](https://img.shields.io/badge/MCU-ESP32--C3%20Super%20Mini-000000?style=for-the-badge&logo=espressif&logoColor=white)](https://github.com/Xenon2673sys/MacPlus-Pet)
 [![Web Flasher](https://img.shields.io/badge/Web%20Flasher-1--Click%20USB-0A84FF?style=for-the-badge&logo=googlechrome&logoColor=white)](https://xenon2673sys.github.io/MacPlus-Pet/)
-[![3D Printable](https://img.shields.io/badge/Stampa%203D-STL%20%26%203MF%20Inclusi-FF6B00?style=for-the-badge&logo=blender&logoColor=white)](#-stampa-3d-macintoshplus)
-[![Animations](https://img.shields.io/badge/OLED%2060%20FPS-70%2B%20Animazioni-22C55E?style=for-the-badge)](#-espressioni--animazioni-oled)
+[![3D Printable](https://img.shields.io/badge/3D%20Printable-STL%20%26%203MF%20Included-FF6B00?style=for-the-badge&logo=blender&logoColor=white)](#-3d-printing-macintoshplus)
+[![Animations](https://img.shields.io/badge/OLED%2060%20FPS-70%2B%20Animations-22C55E?style=for-the-badge)](#-oled-expressions--animations)
 [![BLE](https://img.shields.io/badge/Bluetooth-iPhone%20ANCS%20%26%20Android-2563EB?style=for-the-badge&logo=bluetooth&logoColor=white)](#-bluetooth-iphone--android)
-[![ESP-NOW](https://img.shields.io/badge/Multiplayer%202x-ESP--NOW%20MacNet-9333EA?style=for-the-badge)](#-rete-sociale-macnet-2x-esp-now)
+[![ESP-NOW](https://img.shields.io/badge/2x%20Multiplayer-ESP--NOW%20MacNet-9333EA?style=for-the-badge)](#-macnet-2x-social-network-esp-now)
 
 <br>
 
-<img src="assets/hero_macplus_duo_v2.jpg" alt="MacPlus-Pet Piccolo 0,96 e Grande 1,3 Big stampati in 3D" width="100%">
+<img src="assets/hero_macplus_duo_v2.jpg" alt="3D-Printed MacPlus-Pet Small 0.96 and Big 1.3 Desktop Pets" width="100%">
 
 <br>
 
-### [🚀 Programma subito dal Browser (Web Flasher 1-Click)](https://xenon2673sys.github.io/MacPlus-Pet/) &nbsp;&bull;&nbsp; [🖨️ Scarica i File 3D (`MacintoshPlus/`)](MacintoshPlus/) &nbsp;&bull;&nbsp; [📖 Manuale Utente (.docx)](MacPlus-Pet_User_Manual.docx)
+### [🚀 1-Click Browser Web Flasher](https://xenon2673sys.github.io/MacPlus-Pet/) &nbsp;&bull;&nbsp; [📦 Latest Release (`v1.0.0`)](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest) &nbsp;&bull;&nbsp; [🖨️ 3D Print Files (`MacintoshPlus/`)](MacintoshPlus/) &nbsp;&bull;&nbsp; [📖 User Manual (IT .docx)](MacPlus-Pet_User_Manual.docx)
 
 </div>
 
 ---
 
-## Cos'è MacPlus-Pet?
+## What is MacPlus-Pet?
 
-**MacPlus-Pet** trasforma un **ESP32-C3 Super Mini** (da pochi euro) in un compagno da scrivania espressivo ispirato al mitico **Macintosh Plus del 1984**.
-Un **unico firmware universale** funziona su entrambi i modelli — **Piccolo (`0,96"` SSD1306)** e **Grande Big (`1,3"` SH1106 + Doppio Touch + Sensore Ottico APDS-9960)** — e combina:
+**MacPlus-Pet** turns an affordable **ESP32-C3 Super Mini** into a charming, expressive desk companion inspired by the iconic **1984 Macintosh Plus**.
+A **single universal firmware** powers both hardware variants — **Small (`0.96"` SSD1306)** and **Big (`1.3"` SH1106 + Dual Touch + APDS-9960 Optical Sensor)** — packing:
 
-- **70+ animazioni a 60 FPS** con fisica 6-DOF reale (inclinazione, schianto contro il bordo, caduta di lato, sollevamento a 3 fasi e **Magic 8-Ball** autentica)
-- **Audio I2S polifonico** con Master DSP, **Jukebox stagionale da 33 brani** (4 voci / **Orchestra Stereo 8 voci** tra 2 Mac!), **Clubbed to Death** PCM reale su Matrix, **Air-Theremin** e clip vocali **WAV personalizzate** con filtri *Chipmunk / Elio / Vader / Robot*
-- **6 Mini-Giochi interattivi** (Touch + Giroscopio) & **15 giochi/interazioni 2x senza WiFi** tra due MacPlus tramite **ESP-NOW (`MacNet`)**
-- **Bluetooth iPhone nativo** (notifiche SMS/WhatsApp ANCS, chiamate con rispondi/rifiuta, Now Playing Spotify/Apple Music AMS — *zero app*) e **Android plug-and-play** (*Chronos* / ANS / Nordic UART)
-- **Scrivania Pro** con meteo & **previsioni pioggia 6 ore** (*Open-Meteo* gratuito, zero API Key!), **Orologio Mac OS**, **Pomodoro**, **Sveglia**, **Tamagotchi XP/Livelli** e **Web Dashboard Classic Mac OS**
+- **70+ animations at 60+ FPS** with real 6-DOF physics (2D eye tilt, inertial screen slam, side-fall reaction, 3-stage angry pickup, and an authentic **Magic 8-Ball**)
+- **Polyphonic I2S Audio** with Master DSP, a **33-song Seasonal Chiptune Jukebox** (4 voices solo / **8-Voice Stereo Orchestra** across 2 Macs!), real PCM *Clubbed to Death* clip on Matrix, **Air-Theremin**, and custom **WAV voice clips** with real-time *Chipmunk / Helium / Darth Vader / Robot* filters
+- **6 Interactive Mini-Games** (Touch + Gyro) & **15 WiFi-free 2x Multiplayer Games/Interactions** between two MacPlus units via **ESP-NOW (`MacNet`)**
+- **Native iPhone Bluetooth** (Apple ANCS SMS/WhatsApp notifications, incoming calls with answer/reject, Spotify/Apple Music AMS *Now Playing* — *zero companion app required!*) and **plug-and-play Android** (*Chronos* / ANS / Nordic UART)
+- **Desk Pro Mode** with free **6-hour rain forecast alerts** (*Open-Meteo*, no API key!), Classic Mac OS Clock, Pomodoro timer, Alarm, Tamagotchi XP/Levels, and a **Classic Mac OS Web Dashboard** *(UI currently in Italian)*
 
 ---
 
-## 🆚 MacPlus Piccolo (`0,96"`) vs MacPlus Grande Big (`1,3"`)
+## 🆚 MacPlus Small (`0.96"`) vs MacPlus Big (`1.3"`)
 
-Entrambi montano lo **stesso identico firmware universale** su ESP32-C3 Super Mini, ma differiscono per **display, numero di sensori touch e presenza del sensore ottico RGB/Gesture (`APDS-9960`)**, con conseguenti differenze nelle interazioni software:
+Both models run the **exact same universal firmware** on an ESP32-C3 Super Mini, but differ in **screen size, number of touch sensors, and presence of the optical RGB/Gesture sensor (`APDS-9960`)**, which unlocks additional software interactions on the Big version:
 
-| Caratteristica | MacPlus Piccolo (`0,96"`) | MacPlus Grande Big (`1,3"`) |
+| Feature | MacPlus Small (`0.96"`) | MacPlus Big (`1.3"`) |
 | :--- | :--- | :--- |
-| **Display OLED (`128×64`, 60+ FPS)** | `0,96"` **SSD1306** *(default di fabbrica)* | `1,3"` **SH1106** *(selezionabile da Web Dashboard)* |
-| **Dimensioni scocca 3D** | `37,5 × 52,9 × 26,6 mm` (`Macplus.stl`) | `47,5 × 70,8 × 33,8 mm` (`MacPlusBig.stl`) |
-| **Sensori Touch Capacitivi (TTP223)** | **1 solo sensore** (`GPIO 3`) | **2 sensori** (`GPIO 3` Sinistra + `GPIO 1` Destra) |
-| **Sensore Ottico / Gesture / RGB** | **Non presente** *(zero overhead, disattivo in automatico)* | **APDS-9960 presente** *(auto-rilevato su `GPIO 8/9` dietro la fessura floppy)* |
-| **Interazioni Touch & Coccole** | • **1 tap**: saluto, play/pausa musica, rifiuta chiamata, lancia bomba<br>• **2 tap**: cicla *Meteo → Orologio → Pomodoro*<br>• **Pressione lunga**: fusa 3 stadi (`PURR`), cura raffreddore, rispondi chiamata | • **1 tap differenziato SX vs DX**: sguardo, espressione e suono dedicati per lato<br>• **Carezze `SX→DX`, `DX→SX` e 2 mani**: animazione esclusiva **Coccole Big (`MOOD_CUDDLE` 3 livelli)** + fusa vellutate<br>• **2 tap SX**: Orologio / Pomodoro · **2 tap DX**: Meteo Pro (4 pagine scorribili via swipe)<br>• **Swipe `SX↔DX` su Orologio**: apre e scorre il carosello giochi direttamente dal Mac |
-| **Controlli nei Mini-Giochi** | **Giroscopio GY-521 + 1 tap** *(salto in Arcade, sterzo a inclinazione in Space Mac / Breakout / Acchiappa; pressione lunga per uscire; lancio giochi da Web Dashboard)* | **Doppio Touch (`SX=A` / `DX=B`) + Giroscopio GY-521** *(in Arcade `SX=Salta` e `DX=Super-Dash`, sterzo sia touch che tilt; `SX+DX` per uscire; lancio diretto dal carosello su Orologio)* |
-| **Colori RGB, Gesture & Simon 5 Colori** | **Non disponibili** *(manca il sensore RGB APDS-9960)* | **Completi**: riconoscimento **5 colori RGB** (*Rosso, Verde, Blu, Giallo, Viola*) con apprendimento su OLED, gioco **Simon 5 Colori**, telecomando gesture a mezz'aria **DX/SX** (musica, chiamate, sveglia, giochi, meteo) e **occhiali da sole su flash/torcia** |
-| **Theremin** | **Theremin 6-DOF** tramite inclinazione fisica (`GY-521`) | **Air-Theremin senza contatto** avvicinando la mano (`1–16 cm` davanti al floppy) |
-| **Sonno Notturno & Buio** | Fascia oraria notturna automatica via WiFi/NTP *(se accoppiato via **MacNet ESP-NOW** a un Big vicino, si addormenta e si sveglia al buio in sincronia con lui!)* | **Buio → Sonno automatico** via sensore luce APDS-9960 con soglia regolabile (`1..250`) da Dashboard + fascia oraria notturna |
-| **Funzioni 100% Identiche su Entrambi** | ✅ **Fisica 6-DOF GY-521** (inclinazione, schianto, caduta di lato, sollevamento, **Magic 8-Ball**) · ✅ **Audio I2S MAX98357A** (Jukebox stagionale 33 brani, *Clubbed to Death*, clip WAV 5 filtri, Sveglia, Carillon) · ✅ **Bluetooth iPhone ANCS/AMS & Android Chronos** · ✅ **WiFi / Scrivania Pro / Open-Meteo 6h / Web Dashboard / Tamagotchi XP / 9 Festività** · ✅ **Tutti i 15 giochi & Orchestra Stereo 8 voci `MacNet` 2x** | ✅ **Tutte le stesse funzioni** del Piccolo + l'intera suite Doppio Touch & APDS-9960 |
+| **OLED Display (`128×64`, 60+ FPS)** | `0.96"` **SSD1306** *(factory default)* | `1.3"` **SH1106** *(selectable live from Web Dashboard)* |
+| **3D-Printed Enclosure Size** | `37.5 × 52.9 × 26.6 mm` (`Macplus.stl`) | `47.5 × 70.8 × 33.8 mm` (`MacPlusBig.stl`) |
+| **Capacitive Touch Sensors (TTP223)** | **Single sensor** (`GPIO 3`) | **Dual sensors** (`GPIO 3` Left + `GPIO 1` Right) |
+| **Optical RGB / Gesture / Light Sensor** | **Not installed** *(auto-disabled, zero overhead)* | **APDS-9960 installed** *(auto-detected on `GPIO 8/9` behind floppy slot)* |
+| **Touch & Petting Interactions** | • **1 tap**: greet, play/pause music, reject call, throw bomb<br>• **2 taps**: cycles *Weather → Clock → Pomodoro*<br>• **Long press**: 3-stage purr, cure cold, answer call | • **Distinct L vs R single tap**: directional gaze, expression & sound per side<br>• **`L→R`, `R→L` strokes & 2-hand petting**: exclusive **Big Cuddles (`MOOD_CUDDLE` 3 levels)** + soft purr audio<br>• **2x Left tap**: Clock / Pomodoro · **2x Right tap**: 4-page Pro Weather (swipeable)<br>• **`L↔R` swipe on Clock**: opens & scrolls the built-in Game Carousel |
+| **Mini-Game Controls** | **GY-521 Gyroscope + 1 tap** *(tap to jump in Arcade, tilt to steer in Space Mac / Breakout / Catch; long press to exit; launch games from Web Dashboard)* | **Dual Touch (`L=A` / `R=B`) + GY-521 Gyroscope** *(Arcade `L=Jump` & `R=Super-Dash`, touch or tilt steering; hold `L+R` to exit; launch directly from the Clock carousel)* |
+| **RGB Colors, Gestures & Simon** | **Unavailable** *(no APDS-9960 sensor)* | **Full suite**: **5 RGB Color recognition** (*Red, Green, Blue, Yellow, Purple*) with on-OLED calibration, **5-Color Simon Says**, mid-air **Left/Right gestures** (music, calls, alarm, games, weather) & **sunglasses on bright flash/torch** |
+| **Theremin** | **6-DOF Tilt Theremin** (`GY-521`) | **Contactless Air-Theremin** (wave hand `1–16 cm` in front of floppy slot) |
+| **Night & Dark Sleep** | Scheduled night hours via WiFi/NTP *(automatically syncs dark-sleep & wake if paired via **MacNet ESP-NOW** with a nearby Big!)* | **Auto Dark → Sleep** via APDS-9960 ambient light sensor with adjustable threshold (`1..250`) + scheduled night hours |
+| **100% Shared Core Features** | ✅ **6-DOF GY-521 Physics** (tilt, slam, side-fall, pickup, **Magic 8-Ball**) · ✅ **I2S Audio (`MAX98357A`)** (33-song seasonal Jukebox, *Clubbed to Death*, custom WAV clips w/ 5 voice filters, Alarm, Hourly Chime) · ✅ **iPhone ANCS/AMS & Android BLE** · ✅ **WiFi / Desk Pro / Free Open-Meteo 6h / Web Dashboard / Tamagotchi XP / 9 Holidays** · ✅ **All 15 `MacNet` 2x Games & 8-Voice Stereo Orchestra** | ✅ **Every feature of the Small model** + the complete Dual Touch & APDS-9960 suite |
 
 ---
 
-## ⚡ Programmazione 1-Click (Senza Arduino IDE)
+## ⚡ 1-Click Flashing (No Arduino IDE Needed)
 
-> **Firmware universale unico** per **MacPlus Piccolo (`0,96"`)** e **MacPlus Grande (`1,3"` Big)**: non devi installare nulla!
+> **One universal firmware binary** works for both **Small (`0.96"`)** and **Big (`1.3"`)**!
 
-| Metodo | Piattaforme | Come fare |
+| Method | Supported OS | How to Flash |
 | :--- | :--- | :--- |
-| **[🌐 Web Flasher 1-Click](https://xenon2673sys.github.io/MacPlus-Pet/)** *(Consigliato)* | Windows, macOS, Linux *(Chrome / Edge)* | Apri la pagina, collega il MacPlus via **USB-C dati**, clicca **Programma MacPlus-Pet via USB** e scegli la porta seriale. |
-| **[🪟 `flash_macplus.bat`](flash_macplus.bat)** *(Portatile offline)* | Windows 10 / 11 | Scarica il repository (`Code → Download ZIP`), estrailo e fai doppio click su `flash_macplus.bat`: rileva la COM e carica tutto in 10 s. |
+| **[🌐 1-Click Web Flasher](https://xenon2673sys.github.io/MacPlus-Pet/)** *(Recommended)* | Windows, macOS, Linux *(Chrome / Edge)* | Open the page, plug in your MacPlus via a **USB-C data cable**, click **Flash MacPlus-Pet via USB**, and select the serial port. |
+| **[🪟 `flash_macplus.bat`](flash_macplus.bat)** *(Portable Offline)* | Windows 10 / 11 | Download [`MacPlus-Pet_v1.0.0_Windows_Flasher.zip`](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest), unzip, and double-click `flash_macplus.bat` (auto-detects COM port and fetches `esptool` if needed). |
 
-> **Consiglio utile:** se stai **aggiornando** un MacPlus già configurato, lascia **deselezionata** l'opzione *Erase device* per conservare WiFi, nome Bluetooth, XP Tamagotchi, calibrazione colori APDS e clip WAV.
+> **Updating an existing unit?** Leave *Erase device* **unchecked** to keep your WiFi credentials, custom Bluetooth name, Tamagotchi XP, APDS color calibration, and saved WAV clips intact.
 
-### Configurazione dopo il caricamento
-- **MacPlus Piccolo (`0,96"`)**: pronto subito al primo avvio (`SSD1306 0,96"`, Touch Singolo).
-- **MacPlus Grande (`1,3"` Big)**: connetti il WiFi (AP `MacPlus-Pet` → `192.168.4.1`), apri `http://macplus.local` → **Hardware & Sensori** → seleziona **`SH1106 1,3"`** e spunta **`Doppio Touch Testa`** → **Salva Impostazioni** *(il sensore APDS-9960 viene rilevato automaticamente)*.
+### Quick Post-Flash Setup
+- **MacPlus Small (`0.96"`)**: ready out of the box (`SSD1306 0.96"`, Single Touch).
+- **MacPlus Big (`1.3"`)**: connect WiFi (AP `MacPlus-Pet` → `192.168.4.1`), open `http://macplus.local` → **Hardware & Sensori** → choose **`SH1106 1,3"`** and enable **`Doppio Touch Testa`** → **Salva Impostazioni** *(the APDS-9960 sensor is detected automatically)*.
 
 ---
 
-## 🎨 Espressioni & Animazioni OLED
+## 🎨 OLED Expressions & Animations
 
-Oltre **70 animazioni fluide a ~60 FPS** con *Shuffle Bag*, motore emotivo (Umore / Energia / Raffreddore), **8 mini-storie recitate**, **Coccole esclusive Big a 3 livelli** con fusa vellutate, **9 festività automatiche** (Capodanno, Befana, Compleanno Mac 1984, San Valentino, Carnevale, Pasqua, Estate, Halloween, Natale) e reazioni ai **5 colori RGB** davanti alla fessura floppy!
+Over **70 smooth animations at ~60 FPS** with a Fisher-Yates *Shuffle Bag*, emotional state engine (Happiness / Energy / Virtual Cold), **8 multi-scene stories**, **3-level Big Cuddles** with soft purring, **9 automatic seasonal holidays** (New Year, Epiphany, 1984 Mac Birthday, Valentine's Day, Carnival, Easter, Summer, Halloween, Christmas), and **5 RGB color reactions** at the floppy slot!
 
 <p align="center">
-  <img src="assets/oled_expressions_gallery.png" alt="Galleria Espressioni e Animazioni OLED 128x64 MacPlus-Pet" width="100%">
+  <img src="assets/oled_expressions_gallery_en.png" alt="MacPlus-Pet 128x64 OLED Expressions and Animations Gallery" width="100%">
 </p>
 
 ---
 
-## 🎮 Mini-Giochi, Multiplayer 2x & Widget Scrivania Pro
+## 🎮 Mini-Games, 2x Multiplayer & Desk Pro Widgets
 
-Dalla schermata **Orologio** (o dalla Web Dashboard) puoi scorrere il **carosello a 6 giochi** direttamente sui sensori touch o con gesture a mezz'aria: **Arcade A/B**, **Space Mac (Invaders)**, **Breakout Mac (Arkanoid)**, **Acchiappa Floppy!**, **Simon 5 Colori** e **Magic 8-Ball**.
-In modalità **Scrivania Pro**, il MacPlus ti avvisa automaticamente con l'**ombrellino animato** se è prevista pioggia nelle prossime 6 ore!
+Scroll through the **6-game launcher** directly from the Clock screen (or launch from the Web Dashboard): **Arcade A/B**, **Space Mac (Invaders)**, **Breakout Mac (Arkanoid)**, **Catch the Floppy!**, **5-Color Simon**, and **Magic 8-Ball**.
+In **Desk Pro** mode, your MacPlus periodically shows an animated **umbrella rain alert** whenever rain is forecast within the next 6 hours!
 
 <p align="center">
-  <img src="assets/oled_games_widgets_gallery.png" alt="Galleria Mini-Giochi, Multiplayer 2x e Widget Scrivania Pro MacPlus-Pet" width="100%">
+  <img src="assets/oled_games_widgets_gallery_en.png" alt="MacPlus-Pet Mini-Games, 2x Multiplayer and Desk Pro Widgets Gallery" width="100%">
 </p>
 
 ---
 
-## 🖨️ Stampa 3D (`MacintoshPlus/`)
+## 🖨️ 3D Printing (`MacintoshPlus/`)
 
-Tutti i file 3D pronti per la stampa del **MacPlus Piccolo (`0,96"`)**, del **MacPlus Grande (`1,3"` Big)** e della **Base Batterie LiPo** sono inclusi nella cartella **[`MacintoshPlus/`](MacintoshPlus/)**.
+All ready-to-print `.stl` and `.3mf` files for **MacPlus Small (`0.96"`)**, **MacPlus Big (`1.3"`)**, and the **LiPo Battery Base** are included in **[`MacintoshPlus/`](MacintoshPlus/)** (also bundled as a single ZIP in [Releases](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest)).
 
 <p align="center">
-  <img src="assets/case_3d_preview.png" alt="Render 3D reale in scala di Macplus.stl e MacPlusBig.stl con schermi OLED" width="100%">
+  <img src="assets/case_3d_preview_en.png" alt="True-to-scale 3D CAD render of Macplus.stl and MacPlusBig.stl with glowing OLED screens" width="100%">
 </p>
 
-### File 3D inclusi
+### Included 3D Files
 
-| File | Versione | Descrizione | Dimensioni (L × H × P) |
+| File | Variant | Description | Dimensions (W × H × D) |
 | :--- | :--- | :--- | :--- |
-| [`Macplus.stl`](MacintoshPlus/Macplus.stl) | **Piccolo `0,96"`** | Scocca frontale principale (OLED 0,96" SSD1306) | `37,5 × 52,9 × 26,6 mm` |
-| [`CoperchioMacplus.stl`](MacintoshPlus/CoperchioMacplus.stl) | **Piccolo `0,96"`** | Coperchio posteriore a incastro | `37,5 × 50,3 × 9,0 mm` |
-| [`Macplusmini.3mf`](MacintoshPlus/Macplusmini.3mf) | **Piccolo `0,96"`** | Progetto slicer completo pronto alla stampa | Progetto 3MF |
-| [`MacPlusBig.stl`](MacintoshPlus/MacPlusBig.stl) | **Grande `1,3"` Big** | Scocca frontale maggiorata (OLED 1,3" SH1106 + APDS-9960) | `47,5 × 70,8 × 33,8 mm` |
-| [`CoperchioMacplusBig.stl`](MacintoshPlus/CoperchioMacplusBig.stl) | **Grande `1,3"` Big** | Coperchio posteriore maggiorato | `47,5 × 68,6 × 11,4 mm` |
-| [`MacplusBig.3mf`](MacintoshPlus/MacplusBig.3mf) | **Grande `1,3"` Big** | Progetto slicer completo pronto alla stampa | Progetto 3MF |
-| [`Batterie.stl`](MacintoshPlus/Batterie.stl) | **Base Batteria** | Base porta-batteria LiPo & modulo ricarica | `53,7 × 21,2 × 45,2 mm` |
-| [`CopBatterie.stl`](MacintoshPlus/CopBatterie.stl) | **Base Batteria** | Coperchio inferiore vano batteria | `53,7 × 20,0 × 4,4 mm` |
+| [`Macplus.stl`](MacintoshPlus/Macplus.stl) | **Small `0.96"`** | Main front shell (0.96" SSD1306 OLED) | `37.5 × 52.9 × 26.6 mm` |
+| [`CoperchioMacplus.stl`](MacintoshPlus/CoperchioMacplus.stl) | **Small `0.96"`** | Snap-fit rear cover | `37.5 × 50.3 × 9.0 mm` |
+| [`Macplusmini.3mf`](MacintoshPlus/Macplusmini.3mf) | **Small `0.96"`** | Complete ready-to-slice 3MF project | 3MF Project |
+| [`MacPlusBig.stl`](MacintoshPlus/MacPlusBig.stl) | **Big `1.3"`** | Enlarged front shell (1.3" SH1106 + APDS-9960) | `47.5 × 70.8 × 33.8 mm` |
+| [`CoperchioMacplusBig.stl`](MacintoshPlus/CoperchioMacplusBig.stl) | **Big `1.3"`** | Enlarged rear cover | `47.5 × 68.6 × 11.4 mm` |
+| [`MacplusBig.3mf`](MacintoshPlus/MacplusBig.3mf) | **Big `1.3"`** | Complete ready-to-slice 3MF project | 3MF Project |
+| [`Batterie.stl`](MacintoshPlus/Batterie.stl) | **Battery Base** | LiPo battery & charging module base | `53.7 × 21.2 × 45.2 mm` |
+| [`CopBatterie.stl`](MacintoshPlus/CopBatterie.stl) | **Battery Base** | Bottom battery compartment lid | `53.7 × 20.0 × 4.4 mm` |
 
-### Consigli rapidi di stampa FDM
-- **Filamento consigliato**: PLA **Beige / Crema / Avorio opaco** (*Warm Beige / Bone White*) per l'autentico look *Apple Platinum 1984*.
-- **Impostazioni**: ugello `0,4 mm`, altezza layer `0,16–0,20 mm`, riempimento `15–20%`, pareti `3`, supporti solo dove necessari nella finestra schermo / fessura floppy.
-- **Note sensore APDS-9960 (Big)**: posizionare il modulo dietro la fessura floppy in modo che il LED IR non venga schermato; i file `.3mf` contengono già l'orientamento consigliato.
+### FDM Printing Tips
+- **Recommended Filament**: Matte **Warm Beige / Cream / Bone White PLA** for the authentic *1984 Apple Platinum* look.
+- **Slicer Settings**: `0.4 mm` nozzle, `0.16–0.20 mm` layer height, `15–20%` infill, `3` walls, minimal supports around screen bezel / floppy slot.
+- **APDS-9960 Placement (Big)**: mount directly behind the floppy slot cutout with a clear view for the IR LED; the `.3mf` files already contain the recommended print orientation.
 
 ---
 
-## 🔌 Hardware & Schema Cablaggio
+## 🔌 Hardware & Wiring Diagram
 
-Un solo schema pulito su **ESP32-C3 Super Mini**, con bus I2C separato per il giroscopio (zero conflitti, zero freeze!). Le linee **continue** riguardano entrambi i modelli (Piccolo + Big), mentre i moduli con bordo **tratteggiato** (`Touch DX` e `APDS-9960`) sono opzionali per il **MacPlus Grande Big (`1,3"`)**:
+Clean single-board layout on **ESP32-C3 Super Mini**, with a **dedicated isolated software I2C bus** for the MPU-6050 (zero display freezes, zero bus lockups!). **Solid wires** apply to both models (Small + Big), while **dashed boxes** (`Touch #2 Right` and `APDS-9960`) are optional for the **Big (`1.3"`)** build:
 
 <p align="center">
-  <img src="assets/wiring_esp32c3.png" alt="Schema Elettrico e Piedinatura ESP32-C3 Super Mini per MacPlus-Pet Piccolo e Grande Big" width="100%">
+  <img src="assets/wiring_esp32c3_en.png" alt="ESP32-C3 Super Mini Pinout and Complete Wiring Diagram for MacPlus-Pet Small and Big" width="100%">
 </p>
 
-| Componente | Modello | Pin ESP32-C3 | Note |
+| Component | Module | ESP32-C3 Pins | Notes |
 | :--- | :--- | :--- | :--- |
-| **Microcontrollore** | ESP32-C3 Super Mini (`4 MB`) | USB-C `5V` | Scheda `Geekble Mini ESP32-C3`, partizione `Huge APP` |
-| **Display OLED** | `0,96"` SSD1306 *(Piccolo)* o `1,3"` SH1106 *(Big)* | `GPIO 8` (SDA) · `GPIO 9` (SCL) | `0x3C`, `3,3V`, 60+ FPS con dirty-page diffing |
-| **IMU 6-DOF** | GY-521 / MPU-6050 | `GPIO 7` (SDA) · `GPIO 10` (SCL) | `0x68`, bus I2C SW isolato a 100 Hz |
-| **Amplificatore I2S** | MAX98357A + speaker `4Ω / 8Ω 3W` | `GPIO 4` (BCLK) · `GPIO 5` (LRC) · `GPIO 6` (DIN) | `5V` consigliati, fili speaker intrecciati |
-| **Touch Capacitivo** | 1× o 2× TTP223 | `GPIO 3` (SX / Singolo) · `GPIO 1` (DX opz. Big) | `3,3V`, consigliato condensatore `100 nF` su VCC-GND |
-| **Sensore Ottico** *(Opz. Big)* | APDS-9960 / GY-9960 | `GPIO 8` (SDA) · `GPIO 9` (SCL) | `0x39`, `3,3V` (auto-rilevato, chiudere `PS` su cloni viola) |
+| **Microcontroller** | ESP32-C3 Super Mini (`4 MB`) | USB-C `5V` | Board `Geekble Mini ESP32-C3`, partition `Huge APP` |
+| **OLED Display** | `0.96"` SSD1306 *(Small)* or `1.3"` SH1106 *(Big)* | `GPIO 8` (SDA) · `GPIO 9` (SCL) | `0x3C`, `3.3V`, 60+ FPS with dirty-page diffing |
+| **6-DOF IMU** | GY-521 / MPU-6050 | `GPIO 7` (SDA) · `GPIO 10` (SCL) | `0x68`, isolated SW I2C bus @ 100 Hz |
+| **I2S Amplifier** | MAX98357A + `4Ω / 8Ω 3W` speaker | `GPIO 4` (BCLK) · `GPIO 5` (LRC) · `GPIO 6` (DIN) | `5V` recommended, twist speaker wires |
+| **Capacitive Touch** | 1× or 2× TTP223 | `GPIO 3` (Left / Single) · `GPIO 1` (Right, Big opt.) | `3.3V`, `100 nF` ceramic cap across VCC-GND recommended |
+| **Optical Sensor** *(Big opt.)* | APDS-9960 / GY-9960 | `GPIO 8` (SDA) · `GPIO 9` (SCL) | `0x39`, `3.3V` (auto-detected; bridge `PS` on purple clones) |
 
 ---
 
-## ✨ Tutte le Funzionalità Principali
+## ✨ Highlighted Features
 
-### 🤝 Rete Sociale `MacNet` 2x (ESP-NOW)
-Metti due MacPlus vicini sulla scrivania (anche **senza WiFi** grazie all'auto-scan sui canali 1–13!) e si riconoscono automaticamente con soglia prossimità RSSI:
-- **Tennis 2x Cross-Screen** al meglio dei 3 punti con **1-tap SMASH**
-- **Battaglia Laser 2x** con scudo energetico, contrattacco e KO
-- **Patata Bollente / Bomba 2x** (1 tap per lanciarla subito prima che esploda!)
-- **Tiro alla Fune 2x**, **Sfida Dadi 2x**, **Morra Cinese 2x**, **Copycat (Scimmieggia)**, **Mosca Cross-Screen**
-- **Concerto Orchestra Stereo `4+4 = 8 Voci` 2x**: il Mac Sinistro suona 4 strumenti melodici (*Lead, Glockenspiel, Arpeggio, Shaker*) e il Mac Destro i 4 strumenti d'accompagnamento (*Pad, Accordo 5ª, Sub-Basso, Batteria*) in perfetta sincronia!
-- **Effetto Domino GY-521**, **DJ Party 2x**, **Sbadiglio/Starnuto contagioso**, **Gelosia**, **Sync Buio→Sonno & Festività**
+### 🤝 `MacNet` 2x Social Network (ESP-NOW)
+Place two MacPlus pets side-by-side (even **without WiFi** thanks to automatic channel 1–13 scanning!) and they pair automatically using RSSI proximity:
+- **2x Cross-Screen Tennis** (first to 3 points + **1-tap SMASH**)
+- **2x Laser Duel** with energy shields, counter-shots & KO
+- **2x Hot Potato / 1984 Bomb** (1 tap to toss it back before detonation!)
+- **2x Tug of War**, **Dice Duel**, **Rock-Paper-Scissors**, **Copycat**, **Cross-Screen Fly**
+- **2x `4+4 = 8-Voice` Stereo Orchestra Concert**: Left Mac plays 4 melodic voices (*Lead, Glockenspiel, Arpeggiator, Shaker*) while Right Mac plays 4 accompaniment voices (*Pad, 5th Chord, Sub-Bass, Drums*) in tight sync!
+- **GY-521 Domino Slam**, **2x DJ Party**, **Contagious Yawn & Sneeze**, **Jealousy**, **Synced Dark-Sleep & Holidays**
 
-### 🎵 Audio Studio I2S, Jukebox Stagionale & Clip WAV
-- **Jukebox 4 Voci da 33 brani**: 6 classici sempre pronti (*Marcia Imperiale, Popcorn, Stranger Things, Indiana Jones, Super Mario, Tetris*) + **27 brani dedicati alle 9 festività** che cambiano automaticamente in base al periodo dell'anno!
-- **Matrix + *Clubbed to Death***: pioggia full-screen accompagnata dalla clip PCM originale (`16 kHz`).
-- **Clip WAV su Flash (`1 MB LittleFS`)**: carica dal browser qualsiasi audio/voce e riproducilo con **5 filtri in tempo reale** (*Normale, Chipmunk, Elio, Darth Vader, Robot*) oppure impostalo come **Sveglia personalizzata**.
-- **Air-Theremin** senza contatto (APDS-9960) / **Theremin 6-DOF** (inclinazione) + **Mini Tastiera Web**.
+### 🎵 I2S Audio Studio, Seasonal Jukebox & Custom WAV Clips
+- **33-Song 4-Voice Jukebox**: 6 all-time classics (*Imperial March, Popcorn, Stranger Things, Indiana Jones, Super Mario, Tetris*) + **27 holiday tracks** across all 9 holidays that appear automatically in season!
+- **Matrix + *Clubbed to Death***: full-screen Matrix rain with real `16 kHz` PCM audio clip.
+- **1 MB Flash WAV Clips (`LittleFS`)**: upload any sound/voice from your browser and play it with **5 real-time voice filters** (*Normal, Chipmunk, Helium, Darth Vader, Robot*) or assign it as a **custom Alarm**.
+- **Contactless Air-Theremin** (Big) / **6-DOF Tilt Theremin** (Small) + **Web Mini-Keyboard**.
 
 ### 📱 Bluetooth iPhone & Android
-- **Nome univoco automatico** (`MacPet-XXXX` dal MAC) personalizzabile live da Dashboard + tasto **Dissocia BT** con indirizzo BLE Static Random deterministico (aggira la cache Bluetooth di iOS/Android).
-- **iPhone nativo (ANCS + AMS)**: zero app — notifiche SMS & WhatsApp (filtro configurabile), contatti VIP con cuoricino, chiamate con **Rispondi/Rifiuta** dal touch o gesture a mezz'aria, **Now Playing** DJ Mode con Play/Pausa/Avanti e **Presenza Automatica** (*Auto-Away* & *Bentornato!*).
-- **Android**: plug-and-play con **Chronos** (notifiche, chiamate, musica, ora offline), **ANS (`0x1811`)**, **Nordic UART** (*MacroDroid / Tasker*) e endpoint HTTP `/notify` & `/media`.
-
-### 🐣 Tamagotchi, Sensori & Web Dashboard Classic Mac OS
-- **Sistema Crescita & Livelli**: accumula XP con coccole, caffè/snack e giochi fino a festeggiare il **`LEVEL UP!`** con fanfara; schermata **`About Mac`** automatica al boot.
-- **APDS-9960 Pro**: telecomando gesture **DX/SX**, ispezione & apprendimento guidato **5 Colori RGB** ([`MacPlus-Pet_Color_Cards.pdf`](MacPlus-Pet_Color_Cards.pdf) incluse!), **occhiali da sole su flash/torcia** e **Buio → Sonno** con soglia regolabile da Dashboard.
-- **Web Dashboard Classic Mac OS** (`http://macplus.local`): controllo completo di animazioni, Tamagotchi, Jukebox, WAV, Sveglia, Meteo Pro, Bluetooth, Rete MacNet, calibrazione GY-521 e diagnostica live `/debug`.
+- **Unique MAC-based name** (`MacPet-XXXX`), customizable live from the Dashboard + **Unpair BT** button using a deterministic BLE Static Random Address (bypasses iOS/Android Bluetooth name caching).
+- **Native iPhone (ANCS + AMS)**: zero app — SMS & WhatsApp notifications (configurable filter), VIP heart contacts, call **Answer/Reject** from touch or gestures, *Now Playing* DJ Mode controls, and **Auto-Presence** (*Auto-Away* & *Welcome Back!*).
+- **Android**: plug-and-play with **Chronos** (notifications, calls, music, offline time sync), **ANS (`0x1811`)**, **Nordic UART** (*MacroDroid / Tasker*), and local HTTP `/notify` & `/media` endpoints.
 
 ---
 
-## 🛠️ Compilazione da Sorgenti (`arduino-cli`)
+## 🛠️ Building from Source (`arduino-cli`)
 
-Per chi vuole personalizzare il codice sorgente (`Pet.ino`, `jukebox_holidays.h`, `matrix_audio.h/.cpp`):
+To compile and flash directly from source (`Pet.ino`, `jukebox_holidays.h`, `matrix_audio.h/.cpp`):
 
 ```powershell
 arduino-cli compile --fqbn esp32:esp32:Geekble_ESP32C3:PartitionScheme=huge_app . --upload -p COM10
 ```
 
-*(Dopo una nuova compilazione, esegui [`firmware/update_bins.ps1`](firmware/update_bins.ps1) per aggiornare i binari del Web Flasher e di `flash_macplus.bat`.)*
+*(After compiling, run [`firmware/update_bins.ps1`](firmware/update_bins.ps1) to refresh the prebuilt binaries for the Web Flasher and `flash_macplus.bat`.)*
 
 ---
 
-## 📂 Struttura del Repository
+## 📂 Repository Map
 
-- [`index.html`](index.html) — Web Flasher 1-Click Classic Mac OS (*ESP Web Tools*) per GitHub Pages
-- [`flash_macplus.bat`](flash_macplus.bat) — Programmatore Windows 1-Click portatile
-- [`MacintoshPlus/`](MacintoshPlus/) — **File 3D `.stl` e `.3mf`** per Piccolo `0,96"`, Grande `1,3"` Big e Base Batterie
-- [`firmware/`](firmware/) — Binari precompilati (`Huge APP`), `manifest.json` e `update_bins.ps1`
-- [`assets/`](assets/) — Immagini showcase, gallerie OLED 128×64 e render 3D STL
-- [`Pet.ino`](Pet.ino), [`jukebox_holidays.h`](jukebox_holidays.h), [`matrix_audio.h`](matrix_audio.h), [`matrix_audio.cpp`](matrix_audio.cpp) — Sorgenti completi ESP32-C3
-- [`MacPlus-Pet_User_Manual.docx`](MacPlus-Pet_User_Manual.docx) — Manuale utente completo illustrato
-- [`MacPlus-Pet_Color_Cards.pdf`](MacPlus-Pet_Color_Cards.pdf) — Card colori A4 stampabili per il sensore APDS-9960
-- [`MEMORY.md`](MEMORY.md) — Documentazione tecnica dettagliata di stato, pinout e parametri
+- [`index.html`](index.html) — Bilingual (`EN/IT`) Classic Mac OS 1-Click Web Flasher (*ESP Web Tools*) for GitHub Pages
+- [`flash_macplus.bat`](flash_macplus.bat) — Portable 1-Click Windows flasher script
+- [`MacintoshPlus/`](MacintoshPlus/) — **3D-printable `.stl` & `.3mf` files** for Small `0.96"`, Big `1.3"`, and Battery Base
+- [`firmware/`](firmware/) — Prebuilt `Huge APP` binaries, `manifest.json`, and `update_bins.ps1`
+- [`assets/`](assets/) — Showcase photography, OLED galleries, 3D renders, and ESP32-C3 wiring diagrams (`EN` & `IT`)
+- [`Pet.ino`](Pet.ino), [`jukebox_holidays.h`](jukebox_holidays.h), [`matrix_audio.h`](matrix_audio.h), [`matrix_audio.cpp`](matrix_audio.cpp) — Full ESP32-C3 firmware source code
+- [`README_IT.md`](README_IT.md) — Documentazione completa in Italiano
+- [`MacPlus-Pet_User_Manual.docx`](MacPlus-Pet_User_Manual.docx) — Full Illustrated User Manual (Italian)
+- [`MacPlus-Pet_Color_Cards.pdf`](MacPlus-Pet_Color_Cards.pdf) — Printable A4 Color Cards for APDS-9960 calibration
+- [`MEMORY.md`](MEMORY.md) — Technical state log, pinout & NVS parameter reference

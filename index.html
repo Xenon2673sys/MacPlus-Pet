@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="it">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>MacPlus-Pet — Web Flasher 1-Click (Grande &amp; Piccolo)</title>
+  <title>MacPlus-Pet — 1-Click Web Flasher (Small &amp; Big)</title>
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
   <style>
     * { box-sizing: border-box; }
@@ -22,7 +22,7 @@
       color: #111;
     }
     .win {
-      max-width: 680px;
+      max-width: 700px;
       margin: 0 auto;
       background: #fff;
       border: 2px solid #000;
@@ -41,7 +41,7 @@
         #fff 1px, #fff 3px
       );
     }
-    .titlebar span {
+    .titlebar .wtitle {
       background: #fff;
       padding: 1px 12px;
       font-weight: 800;
@@ -55,6 +55,26 @@
       height: 13px;
       background: #fff;
       border: 1.5px solid #000;
+    }
+    .lang-switch {
+      position: absolute;
+      right: 10px;
+      display: flex;
+      background: #fff;
+      border: 1.5px solid #000;
+    }
+    .lang-btn {
+      border: 0;
+      background: #fff;
+      color: #000;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 7px;
+      cursor: pointer;
+    }
+    .lang-btn.active {
+      background: #000;
+      color: #fff;
     }
     .content { padding: 18px; }
     .hero {
@@ -198,13 +218,23 @@
       padding-top: 10px;
       margin-top: 6px;
     }
+    .lang-it { display: none; }
+    body.is-it .lang-en { display: none; }
+    body.is-it .lang-it { display: initial; }
+    body.is-it div.lang-it, body.is-it p.lang-it, body.is-it ol.lang-it, body.is-it h1.lang-it, body.is-it h2.lang-it, body.is-it h3.lang-it { display: block; }
+    body.is-it .grid2.lang-it { display: grid; }
+    body.is-it .badges.lang-it { display: flex; }
   </style>
 </head>
 <body>
   <div class="win">
     <div class="titlebar">
       <div class="closebox"></div>
-      <span>MacPlus-Pet Installer 1984</span>
+      <span class="wtitle">MacPlus-Pet Installer 1984</span>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button id="btn-en" class="lang-btn active" onclick="setLang('en')">EN</button>
+        <button id="btn-it" class="lang-btn" onclick="setLang('it')">IT</button>
+      </div>
     </div>
     <div class="content">
       <div class="hero">
@@ -213,26 +243,48 @@
           <div class="mac-led"></div>
           <div class="mac-slot"></div>
         </div>
-        <h1>MacPlus-Pet — Web Flasher 1-Click</h1>
-        <p class="sub">Firmware universale unico per <b>MacPlus Piccolo (0,96&quot;)</b> e <b>MacPlus Grande (1,3&quot; Big)</b> su ESP32-C3 Super Mini.</p>
-        <div class="badges">
+
+        <h1 class="lang-en">MacPlus-Pet — 1-Click Web Flasher</h1>
+        <h1 class="lang-it">MacPlus-Pet — Web Flasher 1-Click</h1>
+
+        <p class="sub lang-en">Single universal firmware for <b>MacPlus Small (0.96&quot;)</b> and <b>MacPlus Big (1.3&quot;)</b> on ESP32-C3 Super Mini.</p>
+        <p class="sub lang-it">Firmware universale unico per <b>MacPlus Piccolo (0,96&quot;)</b> e <b>MacPlus Grande (1,3&quot; Big)</b> su ESP32-C3 Super Mini.</p>
+
+        <div class="badges lang-en">
           <span class="badge">ESP32-C3 (4 MB Huge APP)</span>
-          <span class="badge">Build 2026.12.15</span>
+          <span class="badge">Release v1.0.0</span>
+          <span class="badge">No Arduino IDE</span>
+          <span class="badge">Windows / Mac / Linux</span>
+        </div>
+        <div class="badges lang-it">
+          <span class="badge">ESP32-C3 (4 MB Huge APP)</span>
+          <span class="badge">Release v1.0.0</span>
           <span class="badge">Zero Arduino IDE</span>
           <span class="badge">Windows / Mac / Linux</span>
         </div>
 
         <esp-web-install-button manifest="firmware/manifest.json">
-          <button slot="activate" class="flash-btn">Programma MacPlus-Pet via USB</button>
+          <button slot="activate" class="flash-btn">
+            <span class="lang-en">Flash MacPlus-Pet via USB</span>
+            <span class="lang-it">Programma MacPlus-Pet via USB</span>
+          </button>
           <span slot="unsupported">
-            <b>Browser non supportato!</b> Apri questa pagina con <b>Google Chrome</b> o <b>Microsoft Edge</b> su PC/Mac/Linux (oppure usa <code>flash_macplus.bat</code> su Windows).
+            <span class="lang-en"><b>Unsupported browser!</b> Open this page in <b>Google Chrome</b> or <b>Microsoft Edge</b> on desktop (or use <code>flash_macplus.bat</code> on Windows).</span>
+            <span class="lang-it"><b>Browser non supportato!</b> Apri questa pagina con <b>Google Chrome</b> o <b>Microsoft Edge</b> su PC/Mac/Linux (oppure usa <code>flash_macplus.bat</code> su Windows).</span>
           </span>
           <span slot="not-allowed">
-            <b>HTTPS richiesto:</b> apri questa pagina dal link <b>GitHub Pages</b> (<code>https://...</code>) oppure usa <code>flash_macplus.bat</code> in locale.
+            <span class="lang-en"><b>HTTPS required:</b> open this page via <b>GitHub Pages</b> (<code>https://...</code>) or use <code>flash_macplus.bat</code> locally.</span>
+            <span class="lang-it"><b>HTTPS richiesto:</b> apri questa pagina dal link <b>GitHub Pages</b> (<code>https://...</code>) oppure usa <code>flash_macplus.bat</code> in locale.</span>
           </span>
         </esp-web-install-button>
 
-        <div class="warn">
+        <div class="warn lang-en">
+          <b>Update vs Clean Install:</b>
+          when prompted with <b>Erase device</b>:
+          <br>&bull; <b>Leave it UNCHECKED</b> to update an already-configured MacPlus (keeps WiFi, Bluetooth name, Tamagotchi XP, APDS colors &amp; WAV clips!).
+          <br>&bull; <b>Check it</b> only on a brand-new ESP32-C3 board or to wipe all settings.
+        </div>
+        <div class="warn lang-it">
           <b>Aggiornamento vs Prima Installazione:</b>
           quando compare l'opzione <b>Erase device (Cancella dispositivo)</b>:
           <br>&bull; <b>Lasciala DESELEZIONATA</b> per aggiornare un MacPlus gi&agrave; configurato (mantiene WiFi, nome Bluetooth, XP Tamagotchi, colori APDS e clip WAV!).
@@ -241,8 +293,15 @@
       </div>
 
       <div class="card">
-        <h2>Come programmare da qualsiasi PC (in 10 secondi)</h2>
-        <ol>
+        <h2 class="lang-en">How to Flash from Any PC (in 10 Seconds)</h2>
+        <h2 class="lang-it">Come programmare da qualsiasi PC (in 10 secondi)</h2>
+        <ol class="lang-en">
+          <li>Connect your <b>MacPlus Small or Big</b> to your PC with a <b>USB-C data cable</b>.</li>
+          <li>Click <b>Flash MacPlus-Pet via USB</b> above and select the serial port (<code>USB JTAG/serial debug unit</code> / <code>COMx</code>).</li>
+          <li>Wait ~10–15 seconds until flashing completes and your MacPlus automatically reboots.</li>
+          <li><i>If a blank board does not enter bootloader mode:</i> hold <b>BOOT</b> on the ESP32-C3, tap <b>RST</b>, release <b>BOOT</b>, and retry.</li>
+        </ol>
+        <ol class="lang-it">
           <li>Collega il <b>MacPlus Piccolo o Grande</b> al PC con un cavo <b>USB-C dati</b>.</li>
           <li>Clicca <b>Programma MacPlus-Pet via USB</b> qui sopra e scegli la porta seriale (<code>USB JTAG/serial debug unit</code> / <code>COMx</code>).</li>
           <li>Attendi il completamento (~10–15 secondi) e il riavvio automatico del MacPlus.</li>
@@ -251,9 +310,27 @@
       </div>
 
       <div class="card">
-        <h2>Configurazione Grande vs Piccolo dopo il caricamento</h2>
-        <p style="margin:0 0 6px;font-size:13px">Il firmware &egrave; <b>identico per entrambi</b>! Dopo aver connesso il WiFi (AP <code>MacPlus-Pet</code> → <code>192.168.4.1</code>), apri la Web Dashboard (<code>http://macplus.local</code> o IP sullo schermo Orologio):</p>
-        <div class="grid2">
+        <h2 class="lang-en">Small vs Big Configuration After Flashing</h2>
+        <h2 class="lang-it">Configurazione Grande vs Piccolo dopo il caricamento</h2>
+        <p class="lang-en" style="margin:0 0 6px;font-size:13px">The firmware is <b>identical for both</b>! After joining WiFi (AP <code>MacPlus-Pet</code> → <code>192.168.4.1</code>), open the Web Dashboard (<code>http://macplus.local</code> or the IP shown on the Clock screen):</p>
+        <p class="lang-it" style="margin:0 0 6px;font-size:13px">Il firmware &egrave; <b>identico per entrambi</b>! Dopo aver connesso il WiFi (AP <code>MacPlus-Pet</code> → <code>192.168.4.1</code>), apri la Web Dashboard (<code>http://macplus.local</code> o IP sullo schermo Orologio):</p>
+        <div class="grid2 lang-en">
+          <div class="mini">
+            <h3>MacPlus Small (0.96&quot;)</h3>
+            &bull; Display: <code>SSD1306 0.96&quot;</code> (default)<br>
+            &bull; Touch: <code>Single (GPIO 3)</code> (default)<br>
+            &bull; APDS-9960 RGB sensor: <i>not installed</i><br>
+            &bull; Auto Bluetooth name: <code>MacPet-XXXX</code>
+          </div>
+          <div class="mini">
+            <h3>MacPlus Big (1.3&quot;)</h3>
+            &bull; Open <b>Hardware &amp; Sensori</b>:<br>
+            &bull; Display → <code>SH1106 1,3&quot;</code><br>
+            &bull; Enable <code>Doppio Touch Testa</code> (L+R)<br>
+            &bull; <b>APDS-9960 RGB/Gesture</b> auto-detected!
+          </div>
+        </div>
+        <div class="grid2 lang-it">
           <div class="mini">
             <h3>MacPlus Piccolo (0,96&quot;)</h3>
             &bull; Display: <code>SSD1306 0,96&quot;</code> (gi&agrave; default)<br>
@@ -272,19 +349,43 @@
       </div>
 
       <div class="card">
-        <h2>Alternativa Offline per Windows &amp; Risorse</h2>
-        <p style="margin:0 0 8px;font-size:13px">Puoi anche scaricare il repository da GitHub e fare doppio click su <b><code>flash_macplus.bat</code></b> su qualsiasi PC Windows (rileva la porta COM e scarica <code>esptool</code> automaticamente se manca).</p>
-        <a class="btn-link" href="https://github.com/Xenon2673sys/MacPlus-Pet" target="_blank" rel="noopener">Repository GitHub</a>
-        <a class="btn-link" href="https://github.com/Xenon2673sys/MacPlus-Pet/tree/main/MacintoshPlus" target="_blank" rel="noopener">File Stampa 3D (.STL / .3MF)</a>
-        <a class="btn-link" href="flash_macplus.bat" download>Scarica flash_macplus.bat</a>
-        <a class="btn-link" href="MacPlus-Pet_User_Manual.docx" download>Manuale Utente (.docx)</a>
-        <a class="btn-link" href="MacPlus-Pet_Color_Cards.pdf" download>Card Colori APDS (.pdf)</a>
+        <h2 class="lang-en">Offline Windows Flasher &amp; Downloads</h2>
+        <h2 class="lang-it">Alternativa Offline per Windows &amp; Risorse</h2>
+        <p class="lang-en" style="margin:0 0 8px;font-size:13px">Prefer offline flashing on Windows? Download the latest release ZIP and double-click <b><code>flash_macplus.bat</code></b> (auto-detects COM ports and fetches <code>esptool</code> if needed).</p>
+        <p class="lang-it" style="margin:0 0 8px;font-size:13px">Puoi anche scaricare il pacchetto Release da GitHub e fare doppio click su <b><code>flash_macplus.bat</code></b> su qualsiasi PC Windows (rileva la porta COM e scarica <code>esptool</code> automaticamente se manca).</p>
+        <a class="btn-link" href="https://github.com/Xenon2673sys/MacPlus-Pet" target="_blank" rel="noopener">GitHub Repo</a>
+        <a class="btn-link" href="https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest" target="_blank" rel="noopener">Releases (v1.0.0)</a>
+        <a class="btn-link" href="https://github.com/Xenon2673sys/MacPlus-Pet/tree/main/MacintoshPlus" target="_blank" rel="noopener">3D Print Files (.STL / .3MF)</a>
+        <a class="btn-link" href="flash_macplus.bat" download>flash_macplus.bat</a>
+        <a class="btn-link" href="MacPlus-Pet_User_Manual.docx" download>Manual (.docx)</a>
+        <a class="btn-link" href="MacPlus-Pet_Color_Cards.pdf" download>Color Cards (.pdf)</a>
       </div>
 
       <div class="foot">
-        MacPlus-Pet &bull; ESP32-C3 Super Mini (`Geekble_ESP32C3`, `Huge APP 3MB / 1MB LittleFS`) &bull; Powered by ESP Web Tools
+        MacPlus-Pet &bull; ESP32-C3 Super Mini (Geekble_ESP32C3, Huge APP 3MB / 1MB LittleFS) &bull; Powered by ESP Web Tools
       </div>
     </div>
   </div>
+  <script>
+    function setLang(lang) {
+      var isIt = (lang === 'it');
+      document.body.classList.toggle('is-it', isIt);
+      document.documentElement.lang = isIt ? 'it' : 'en';
+      document.getElementById('btn-en').classList.toggle('active', !isIt);
+      document.getElementById('btn-it').classList.toggle('active', isIt);
+      try { localStorage.setItem('macplus_lang', lang); } catch (e) {}
+    }
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem('macplus_lang'); } catch (e) {}
+      if (saved === 'it' || saved === 'en') {
+        setLang(saved);
+      } else if ((navigator.language || '').toLowerCase().startsWith('it')) {
+        setLang('it');
+      } else {
+        setLang('en');
+      }
+    })();
+  </script>
 </body>
 </html>
