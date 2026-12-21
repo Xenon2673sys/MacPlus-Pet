@@ -123,7 +123,11 @@ Tutti i file 3D pronti per la stampa del **MacPlus Piccolo (`0,96"`)**, del **Ma
 
 ## 🔌 Hardware & Schema Cablaggio
 
-Un solo schema pulito su **ESP32-C3 Super Mini**, con bus I2C separato per il giroscopio (zero conflitti, zero freeze!):
+Un solo schema pulito su **ESP32-C3 Super Mini**, con bus I2C separato per il giroscopio (zero conflitti, zero freeze!). Le linee **continue** riguardano entrambi i modelli (Piccolo + Big), mentre i moduli con bordo **tratteggiato** (`Touch DX` e `APDS-9960`) sono opzionali per il **MacPlus Grande Big (`1,3"`)**:
+
+<p align="center">
+  <img src="assets/wiring_esp32c3.png" alt="Schema Elettrico e Piedinatura ESP32-C3 Super Mini per MacPlus-Pet Piccolo e Grande Big" width="100%">
+</p>
 
 | Componente | Modello | Pin ESP32-C3 | Note |
 | :--- | :--- | :--- | :--- |
