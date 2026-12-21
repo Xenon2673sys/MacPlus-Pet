@@ -22,13 +22,33 @@ Desktop pet interattivo stile **Macintosh Plus 1984** basato su **ESP32-C3 Super
 - **Bluetooth BLE Duale**: Apple ANCS + AMS Musica nativo per iPhone (zero app) + Android plug-and-play (Chronos, ANS, Nordic UART)
 - **Web Dashboard Classic Mac OS** (`http://macplus.local` o IP locale) + pagina live `/debug`
 
-## Compilazione & Upload (`arduino-cli`)
+## Programmazione 1-Click da Qualsiasi PC (Grande 1,3" & Piccolo 0,96")
+Il firmware è **universale unico** per entrambi i modelli. Non serve installare Arduino IDE né librerie!
+
+### Metodo 1 — Web Flasher da Browser (Windows / macOS / Linux)
+1. Apri **[MacPlus-Pet Web Flasher](https://xenon2673sys.github.io/MacPlus-Pet/)** con **Google Chrome** o **Microsoft Edge** *(su GitHub: Settings → Pages → Source `Deploy from a branch` → Branch `main` / `/ (root)`)*.
+2. Collega il MacPlus (Grande o Piccolo) via cavo **USB-C dati**, clicca **Programma MacPlus-Pet via USB** e scegli la porta seriale.
+3. Lascia **deselezionata** l'opzione *Erase device* se stai aggiornando un MacPlus già configurato (mantiene WiFi, nome BT, XP e impostazioni); spuntala solo per una scheda nuova.
+
+### Metodo 2 — Script Windows 1-Click (`flash_macplus.bat`)
+Scarica il repository (Code → Download ZIP o `git clone`), estrailo e fai doppio click su **`flash_macplus.bat`**: rileva la porta COM, scarica automaticamente `esptool` portatile se non presente sul PC e programma il firmware in 10 secondi.
+
+### Configurazione Grande vs Piccolo dopo il flash
+- **Piccolo (`0,96"`)**: pronto subito di default (`SSD1306 0,96"`, Touch Singolo).
+- **Grande (`1,3"` Big)**: apri la Web Dashboard (`http://macplus.local` o IP sullo schermo Orologio) → **Hardware & Sensori** → seleziona **`SH1106 1,3"`** e **`Doppio Touch Testa`** → **Salva Impostazioni** (il sensore APDS-9960 viene rilevato automaticamente).
+
+## Compilazione da Sorgenti (`arduino-cli`)
 ```powershell
 arduino-cli compile --fqbn esp32:esp32:Geekble_ESP32C3:PartitionScheme=huge_app . --upload -p COM10
 ```
+*(Dopo una nuova compilazione, esegui `firmware/update_bins.ps1` per aggiornare i `.bin` pronti per GitHub.)*
 
 ## File nel Repository
-- `Pet.ino` — Firmware completo ESP32-C3
+- `index.html` — Web Flasher 1-Click Classic Mac OS (*ESP Web Tools*) per GitHub Pages
+- `flash_macplus.bat` — Programmatore Windows 1-Click offline/portatile
+- `firmware/` — Binari precompilati (`Pet.ino.bin`, bootloader, partizioni `Huge APP`, `boot_app0.bin`, `manifest.json`, `update_bins.ps1`)
+- `Pet.ino`, `jukebox_holidays.h`, `matrix_audio.h/.cpp` — Sorgenti completi del firmware ESP32-C3
 - `MacPlus-Pet_User_Manual.docx` — Manuale utente completo
+- `MacPlus-Pet_Color_Cards.pdf` — Card colori stampabili per APDS-9960
 - `MEMORY.md` — Documentazione tecnica di stato, pinout e parametri
 - `AGENTS.md` & `.agents/skills/macplus-pet-firmware/SKILL.md` — Runbook operativo firmware

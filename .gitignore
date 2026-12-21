@@ -1,9 +1,11 @@
 # Arduino / Build artifacts
 build/
 *.bin
+!firmware/*.bin
 *.elf
 *.map
 *.hex
+.tools/
 
 # OS & Editor files
 .DS_Store
