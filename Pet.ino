@@ -560,7 +560,15 @@ const unsigned long POMODORO_BREAK_MS = 5UL * 60UL * 1000UL;
 // --- Easter Egg Festività (Calendario NTP automatico + calcolo Pasqua/Carnevale!) ---
 unsigned long lastHolidayCameoTime = 0;
 int holidayCameoMins = 5;   // Salvato su Preferences ("hol_min"): 0=Spento, 1..180 min (default: ogni 5 minuti!)
-uint8_t holidayVariant = 0; // Cicla tra le animazioni della festività attiva
+uint8_t holidayVariant = 0; // Codifica: scene (0..4) + jingle (0..2)*5 (Natale); %2 per altre festività
+bool holidaySyncedVariantPending = false; // True quando holidayVariant arriva sincronizzato via MN_HOLIDAY_SYNC
+uint8_t holidayJingleBag[3] = {0, 1, 2};
+uint8_t holidayJinglePos = 3;
+uint8_t holidayLastJingle = 255;
+uint8_t holidaySceneBag[5] = {0, 1, 2, 3, 4};
+uint8_t holidayScenePos = 5;
+uint8_t holidayLastScene = 255;
+uint8_t holidayLastAlt2 = 255;
 uint8_t forcedHoliday = 0;  // 0 = automatico da calendario NTP, 1..9 = anteprima manuale da Dashboard
 
 // --- Motore Emotivo & Personalità stile EMO ---
@@ -855,6 +863,7 @@ bool getFastLocalTime(struct tm &timeinfo);
 bool isNightHours();
 uint8_t getActiveHoliday();
 const char* getHolidayName(uint8_t hol);
+uint8_t pickNextHolidayVariant(uint8_t hol);
 
 Mood currentMood = MOOD_HAPPY_MAC;
 Mood nextMood = MOOD_IDLE;
@@ -5757,8 +5766,8 @@ void handleMacNetPacket(const MacNetPacket &pkt, int8_t rssi, unsigned long now)
           currentMood != MOOD_HOLIDAY && currentMood != MOOD_SLAM) {
         lastHolidaySyncTime = now;
         forcedHoliday = (uint8_t)constrain(pkt.arg1, 1, 9);
-        holidayVariant = (uint8_t)pkt.arg2;
-        if (holidayVariant > 0) holidayVariant--; // Compensato dal ++ in applyMoodTargets!
+        holidayVariant = (uint8_t)constrain(pkt.arg2, 0, 14);
+        holidaySyncedVariantPending = true;
         forceMood(MOOD_HOLIDAY);
       }
       break;
@@ -11822,6 +11831,43 @@ void scheduleNextMood() {
   nextMood = (random(100) < 65) ? MOOD_LOOK : MOOD_IDLE;
 }
 
+uint8_t pickNextHolidayVariant(uint8_t hol) {
+  if (hol != 9) {
+    uint8_t v = (holidayLastAlt2 > 1) ? (uint8_t)(esp_random() & 1U) : (uint8_t)(1U - holidayLastAlt2);
+    holidayLastAlt2 = v;
+    return v;
+  }
+  // Natale: Fisher-Yates Shuffle Bag con TRNG hardware esp_random() separato per 3 jingle e 5 animazioni (mai stesso ordine al boot!)
+  if (holidayJinglePos >= 3) {
+    for (int i = 0; i < 3; i++) holidayJingleBag[i] = (uint8_t)i;
+    for (int i = 2; i > 0; i--) {
+      int j = (int)(esp_random() % (uint32_t)(i + 1));
+      uint8_t tmp = holidayJingleBag[i]; holidayJingleBag[i] = holidayJingleBag[j]; holidayJingleBag[j] = tmp;
+    }
+    if (holidayJingleBag[0] == holidayLastJingle) {
+      uint8_t tmp = holidayJingleBag[0]; holidayJingleBag[0] = holidayJingleBag[2]; holidayJingleBag[2] = tmp;
+    }
+    holidayJinglePos = 0;
+  }
+  uint8_t jPick = holidayJingleBag[holidayJinglePos++];
+  holidayLastJingle = jPick;
+
+  if (holidayScenePos >= 5) {
+    for (int i = 0; i < 5; i++) holidaySceneBag[i] = (uint8_t)i;
+    for (int i = 4; i > 0; i--) {
+      int j = (int)(esp_random() % (uint32_t)(i + 1));
+      uint8_t tmp = holidaySceneBag[i]; holidaySceneBag[i] = holidaySceneBag[j]; holidaySceneBag[j] = tmp;
+    }
+    if (holidaySceneBag[0] == holidayLastScene) {
+      uint8_t tmp = holidaySceneBag[0]; holidaySceneBag[0] = holidaySceneBag[4]; holidaySceneBag[4] = tmp;
+    }
+    holidayScenePos = 0;
+  }
+  uint8_t sPick = holidaySceneBag[holidayScenePos++];
+  holidayLastScene = sPick;
+  return (uint8_t)(sPick + jPick * 5);
+}
+
 void applyMoodTargets(enum Mood m) {
   display.invertDisplay(false); // Reset sicurezza contro inversione bloccata dopo temporale
   if (m != MOOD_RPS) {
@@ -11937,7 +11983,11 @@ void applyMoodTargets(enum Mood m) {
       }
       uint8_t holNow = (forcedHoliday > 0) ? forcedHoliday : getActiveHoliday();
       if (holNow == 0) holNow = 9;
-      holidayVariant++;
+      if (holidaySyncedVariantPending) {
+        holidaySyncedVariantPending = false;
+      } else {
+        holidayVariant = pickNextHolidayVariant(holNow);
+      }
       // #11: Sincronizza la stessa festività anche sull'altro MacPlus via MacNet (anti-loop 10s)!
       if (isSocialPeerReady() && (millis() - lastHolidaySyncTime > 10000UL)) {
         lastHolidaySyncTime = millis();
@@ -11953,8 +12003,8 @@ void applyMoodTargets(enum Mood m) {
         case 7: triggerSound(SND_HOL_SUMMER,    5800); break; // Estate / Ferragosto (Marimba tropicale)
         case 8: triggerSound(SND_HOL_HALLOWEEN, 6400); break; // Halloween (Toccata in Re minore organo gotico!)
         default: {
-          // Natale: ruota tra i 3 jingle completi (Jingle Bells, We Wish You, Deck the Halls)!
-          uint8_t jPick = holidayVariant % 3;
+          // Natale: estrazione casuale Shuffle Bag tra i 3 jingle completi (Jingle Bells, We Wish You, Deck the Halls)!
+          uint8_t jPick = (holidayVariant / 5) % 3;
           if (jPick == 0)      triggerSound(SND_XMAS_JINGLE, 5600);
           else if (jPick == 1) triggerSound(SND_XMAS_BELLS,  6000);
           else                 triggerSound(SND_XMAS_DECK,   5300);

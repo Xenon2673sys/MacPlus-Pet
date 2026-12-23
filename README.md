@@ -20,7 +20,7 @@
 
 <br>
 
-### [🚀 1-Click Browser Web Flasher](https://xenon2673sys.github.io/MacPlus-Pet/) &nbsp;&bull;&nbsp; [📦 Latest Release (`v1.0.0`)](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest) &nbsp;&bull;&nbsp; [🖨️ 3D Print Files (`MacintoshPlus/`)](MacintoshPlus/) &nbsp;&bull;&nbsp; [📖 User Manual (IT .docx)](MacPlus-Pet_User_Manual.docx)
+### [🚀 1-Click Browser Web Flasher](https://xenon2673sys.github.io/MacPlus-Pet/) &nbsp;&bull;&nbsp; [📦 Latest Release (`v1.1.0`)](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest) &nbsp;&bull;&nbsp; [🖨️ 3D Print Files (`MacintoshPlus/`)](MacintoshPlus/) &nbsp;&bull;&nbsp; [📖 User Manual (IT .docx)](MacPlus-Pet_User_Manual.docx)
 
 </div>
 
@@ -65,7 +65,7 @@ Both models run the **exact same universal firmware** on an ESP32-C3 Super Mini,
 | Method | Supported OS | How to Flash |
 | :--- | :--- | :--- |
 | **[🌐 1-Click Web Flasher](https://xenon2673sys.github.io/MacPlus-Pet/)** *(Recommended)* | Windows, macOS, Linux *(Chrome / Edge)* | Open the page, plug in your MacPlus via a **USB-C data cable**, click **Flash MacPlus-Pet via USB**, and select the serial port. |
-| **[🪟 `flash_macplus.bat`](flash_macplus.bat)** *(Portable Offline)* | Windows 10 / 11 | Download [`MacPlus-Pet_v1.0.0_Windows_Flasher.zip`](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest), unzip, and double-click `flash_macplus.bat` (auto-detects COM port and fetches `esptool` if needed). |
+| **[🪟 `flash_macplus.bat`](flash_macplus.bat)** *(Portable Offline)* | Windows 10 / 11 | Download [`MacPlus-Pet_v1.1.0_Windows_Flasher.zip`](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest), unzip, and double-click `flash_macplus.bat` (auto-detects COM port and fetches `esptool` if needed). |
 
 > **Updating an existing unit?** Leave *Erase device* **unchecked** to keep your WiFi credentials, custom Bluetooth name, Tamagotchi XP, APDS color calibration, and saved WAV clips intact.
 

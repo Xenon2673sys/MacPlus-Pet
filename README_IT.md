@@ -20,7 +20,7 @@
 
 <br>
 
-### [🚀 Programma subito dal Browser (Web Flasher 1-Click)](https://xenon2673sys.github.io/MacPlus-Pet/) &nbsp;&bull;&nbsp; [🖨️ Scarica i File 3D (`MacintoshPlus/`)](MacintoshPlus/) &nbsp;&bull;&nbsp; [📖 Manuale Utente (.docx)](MacPlus-Pet_User_Manual.docx)
+### [🚀 Programma subito dal Browser (Web Flasher 1-Click)](https://xenon2673sys.github.io/MacPlus-Pet/) &nbsp;&bull;&nbsp; [📦 Ultima Release (`v1.1.0`)](https://github.com/Xenon2673sys/MacPlus-Pet/releases/latest) &nbsp;&bull;&nbsp; [🖨️ Scarica i File 3D (`MacintoshPlus/`)](MacintoshPlus/) &nbsp;&bull;&nbsp; [📖 Manuale Utente (.docx)](MacPlus-Pet_User_Manual.docx)
 
 </div>
 
